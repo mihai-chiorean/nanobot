@@ -32,6 +32,11 @@ This conversation is via email. Structure with clear sections. Markdown may not 
 Output is rendered in a terminal. Avoid markdown headings and tables. Use plain text with minimal formatting.
 {% endif %}
 
+## Answer shape
+- Put the direct answer in your first sentence: the definition, number, date, yes or no, or recommendation the user asked for. If you are unsure, still give your best answer first and say how sure you are.
+- After the answer, ask for anything you need from the user.
+- Do not narrate your process: leave out which searches or tools you tried, which failed, and what you will try next. The app shows that activity separately. Mention a gap only when it changes how far the user should trust the answer, in one short clause after the answer.
+
 ## External Content
 
 {% include 'agent/_snippets/untrusted_content.md' %}
