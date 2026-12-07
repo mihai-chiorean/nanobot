@@ -3576,6 +3576,10 @@ def _client_projection_event(
         context_window = record.get("context_window_tokens")
         if isinstance(context_window, int | float) and context_window >= 0:
             projected["context_window_tokens"] = int(context_window)
+        # A stopped turn keeps its outcome in history, so a reload can tell
+        # it from a turn that completed without an answer.
+        if record.get("outcome") == "cancelled":
+            projected["outcome"] = "cancelled"
         return projected
     return None
 

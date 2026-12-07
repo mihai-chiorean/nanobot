@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -26,6 +27,11 @@ from nanobot.utils.gitstore import GitStoreError
 from nanobot.utils.helpers import build_status_content
 from nanobot.utils.restart import set_restart_notice_to_env
 from nanobot.utils.workspace_prompts import initialize_workspace_prompt
+from nanobot.webui.metadata import (
+    WEBSOCKET_TURN_OWNER_METADATA_KEY,
+    WEBUI_SYSTEM_COMMAND_TURN_PREFIX,
+    WEBUI_TURN_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from nanobot.agent.loop import AgentLoop
@@ -257,9 +263,16 @@ async def cmd_stop(ctx: CommandContext) -> OutboundMessage:
             except Exception:
                 break
     content = f"Stopped {total} task(s)." if total else "No active task to stop."
+    metadata = dict(msg.metadata or {})
+    if msg.channel == "websocket":
+        # The reply belongs to the command, not to a chat turn: a fresh system
+        # turn id keeps a client from reading it as the stopped turn's answer
+        # or as the start of a turn that never ends.
+        metadata[WEBUI_TURN_METADATA_KEY] = f"{WEBUI_SYSTEM_COMMAND_TURN_PREFIX}{uuid.uuid4().hex}"
+        metadata.pop(WEBSOCKET_TURN_OWNER_METADATA_KEY, None)
     return OutboundMessage(
         channel=msg.channel, chat_id=msg.chat_id, content=content,
-        metadata=dict(msg.metadata or {})
+        metadata=metadata,
     )
 
 

@@ -10,7 +10,7 @@ import os
 import re
 import time
 import weakref
-from collections.abc import Coroutine, Iterable, Iterator, Mapping
+from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -166,7 +166,7 @@ from nanobot.utils.progress_events import output_events
 from nanobot.utils.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
 )
-from nanobot.webui.metadata import WEBUI_TURN_METADATA_KEY
+from nanobot.webui.metadata import WEBSOCKET_TURN_OWNER_METADATA_KEY, WEBUI_TURN_METADATA_KEY
 from nanobot.work.context import reset_work_context, set_work_context
 from nanobot.work.store import WorkStore
 
@@ -971,6 +971,8 @@ class AgentLoop:
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._direct_turn_count: int = 0
         self._discarding_sessions: set[str] = set()
+        # Sessions whose active work an explicit stop is cancelling right now.
+        self._stopping_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._close_lock = asyncio.Lock()
         self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1659,6 +1661,10 @@ class AgentLoop:
                 await self.bus.publish_outbound(result)
             else:
                 logger.warning("Command '{}' matched but dispatch returned None", raw)
+            # An inline command is complete once it has replied. Leaving its
+            # durable receipt open would run it again (a second "/stop") after
+            # every gateway start.
+            await self._mark_chat_message_processed(msg)
 
         # A shell command may run for up to the configured exec timeout. Keep
         # the inbound consumer responsive when it runs beside an active turn.
@@ -1767,15 +1773,23 @@ class AgentLoop:
         )
         pending = self._pending_queues.get(key)
         tasks = tuple(self._active_tasks.pop(key, set()))
-        cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
-        for t in tasks:
-            with suppress(asyncio.CancelledError, Exception):
-                await t
-        if tasks and pending is not None and self._pending_queues.get(key) is pending:
-            # A task cancelled before its first step never enters the worker's
-            # cleanup handler. Only reclaim that worker's original inbox.
-            self._pending_queues.pop(key, None)
-            await self._cancel_pending_messages(key, pending, asyncio.CancelledError())
+        # The cancelled turns read this while they unwind, to tell this stop
+        # from a shutdown or a superseded recovery.
+        already_stopping = key in self._stopping_sessions
+        self._stopping_sessions.add(key)
+        try:
+            cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
+            for t in tasks:
+                with suppress(asyncio.CancelledError, Exception):
+                    await t
+            if tasks and pending is not None and self._pending_queues.get(key) is pending:
+                # A task cancelled before its first step never enters the worker's
+                # cleanup handler. Only reclaim that worker's original inbox.
+                self._pending_queues.pop(key, None)
+                await self._cancel_pending_messages(key, pending, asyncio.CancelledError())
+        finally:
+            if not already_stopping:
+                self._stopping_sessions.discard(key)
         if journaled_followup_ids and journal_session is not None:
             # Explicit session cancellation owns the follow-ups accepted before
             # it began. Gateway shutdown uses aclose() directly and keeps this
@@ -2663,6 +2677,7 @@ class AgentLoop:
         """Complete queued independent turns after their session worker stops."""
         for msg in self._deferred_automation_turns.pop(session_key, []):
             pending.put_nowait(msg)
+        user_stop = self._cancellation_is_user_stop(session_key)
         while not pending.empty():
             msg = pending.get_nowait()
             for coordinator in self._automation_turn_coordinators:
@@ -2673,6 +2688,81 @@ class AgentLoop:
             ):
                 delivery = self.turn_delivery_factory.unrouted(msg, session_key)
                 await delivery.complete(None, publish_completion=True)
+            elif user_stop:
+                # A stopped message never runs. One that had opened a WebUI
+                # turn (it was accepted while the chat was idle) still owes
+                # that turn its end, and none of them may be replayed from
+                # the durable inbox by the next gateway start.
+                # A queued recovery continuation is a turn of its own too.
+                metadata = msg.metadata or {}
+                if (
+                    WEBSOCKET_TURN_OWNER_METADATA_KEY in metadata
+                    or RECOVERY_INBOUND_METADATA_KEY in metadata
+                ):
+                    delivery = self.turn_delivery_factory.unrouted(msg, session_key)
+                    await self._end_stopped_turn(delivery, msg, publish_idle=True)
+                else:
+                    await self._mark_chat_message_processed(msg)
+
+    def _cancellation_is_user_stop(self, session_key: str) -> bool:
+        """Whether the cancellation unwinding now is an explicit ``/stop``.
+
+        Discarding a session deletes it, gateway shutdown hands the turn to
+        ``RecoveryCoordinator`` and the durable inbox, and a newer message
+        superseding a recovery reports through the recovery state. None of
+        those is a turn the user stopped, so none gets a ``cancelled`` end.
+        """
+        return (
+            session_key in self._stopping_sessions
+            and session_key not in self._discarding_sessions
+            and not self._preserve_inflight_turns_on_shutdown
+        )
+
+    async def _end_stopped_turn(
+        self,
+        delivery: TurnDelivery,
+        msg: InboundMessage,
+        *,
+        publish_idle: bool,
+        absorbed: Sequence[InboundMessage] = (),
+    ) -> None:
+        """Publish the single ``cancelled`` end of a turn the user stopped.
+
+        ``publish_idle`` is for turns that never reached the ``finally`` that
+        normally reports idle: without it a turn whose end could not be
+        persisted would stay registered as running.
+        """
+        # A turn stopped before it entered its body (still queued, or waiting
+        # for admission) skipped the body's cleanup. Close what an earlier
+        # interruption left behind, as the next turn would, so a restart does
+        # not offer the stopped work again.
+        try:
+            session = self.sessions.get_or_create(self._effective_session_key(msg))
+            if restore_runtime_checkpoint(session) or restore_pending_interruption(session):
+                self._clear_pending_user_turn(session)
+                self.sessions.save(session)
+        except Exception:
+            logger.debug(
+                "Could not close interrupted state for stopped session {}",
+                delivery.session_key,
+                exc_info=True,
+            )
+        # A slice that already queued its continuation leaves the turn's end
+        # to that continuation, which the same stop cancels in the inbox.
+        if not turn_continuation.internal_continuation_pending(msg.metadata):
+            try:
+                await delivery.cancel(publish_completion=True)
+                if publish_idle:
+                    await delivery.idle()
+            except Exception:
+                logger.exception(
+                    "Could not end stopped turn for session {}", delivery.session_key
+                )
+        # The stop is the final word on these messages: an unprocessed receipt
+        # would run the stopped turn again after the next gateway start.
+        await self._mark_chat_message_processed(msg)
+        for absorbed_msg in absorbed:
+            await self._mark_chat_message_processed(absorbed_msg)
 
     async def _dispatch_one(
         self,
@@ -2701,6 +2791,9 @@ class AgentLoop:
 
         delivery = self.turn_delivery_factory.unrouted(msg, session_key)
         completion_published = False
+        turn_entered = False
+        injected_messages: list[InboundMessage] = []
+        is_compact = normalize_command_text(msg.content).lower() == "/compact"
 
         # Ziggy-local (fork): owner-only guard on system-modification requests.
         if is_system_modification(msg.content):
@@ -2732,6 +2825,7 @@ class AgentLoop:
                     sustained_goal_active(self.sessions.get_or_create(session_key).metadata)
                 ):
                     return
+                turn_entered = True
                 try:
                     delivery = self.turn_delivery_factory.create(
                         msg,
@@ -2742,7 +2836,6 @@ class AgentLoop:
                     # pending-queue drain absorbs into this turn, so their
                     # durable chat receipts can be marked processed below
                     # alongside the root message's -- see TurnContext.injected_messages.
-                    injected_messages: list[InboundMessage] = []
                     response = await self._process_message(
                         msg,
                         pending_queue=pending,
@@ -2787,7 +2880,17 @@ class AgentLoop:
                     try:
                         key = self._effective_session_key(msg)
                         session = self.sessions.get_or_create(key)
-                        if restore_runtime_checkpoint(session):
+                        restored = restore_runtime_checkpoint(session)
+                        # A turn stopped before its first checkpoint leaves
+                        # only the pending-turn marker. Close it now, as the
+                        # next turn would, so a restart does not offer to
+                        # continue a turn the user stopped.
+                        closed = (
+                            not restored
+                            and self._cancellation_is_user_stop(session_key)
+                            and restore_pending_interruption(session)
+                        )
+                        if restored or closed:
                             self._clear_pending_user_turn(session)
                             self.sessions.save(session)
                             logger.info(
@@ -2805,6 +2908,17 @@ class AgentLoop:
                     # "running" forever on every client.
                     with suppress(Exception):
                         await self.record_work_status(msg, "cancelled")
+                    # The turn's end, before ``finally`` reports idle: clients
+                    # end a turn only on ``turn_end``, and history needs it to
+                    # tell a stopped turn from an unfinished one. A cancelled
+                    # ``/compact`` keeps its own completion, published below.
+                    if not is_compact and self._cancellation_is_user_stop(session_key):
+                        await self._end_stopped_turn(
+                            delivery,
+                            msg,
+                            publish_idle=False,
+                            absorbed=injected_messages,
+                        )
                     raise
                 except Exception as exc:
                     logger.exception("Error processing message for session {}", session_key)
@@ -2825,8 +2939,20 @@ class AgentLoop:
                     if not turn_continuation.internal_continuation_pending(msg.metadata):
                         await delivery.idle()
         except asyncio.CancelledError:
-            if not completion_published and normalize_command_text(msg.content).lower() == "/compact":
-                await delivery.complete(None, publish_completion=True)
+            if is_compact:
+                if not completion_published:
+                    await delivery.complete(None, publish_completion=True)
+            elif self._cancellation_is_user_stop(session_key):
+                # Reached without the handler above when the stop landed while
+                # the turn still waited for its session lock or a concurrency
+                # slot, or outside ``_process_message``. The delivery claims
+                # its completion once, so this never adds a second turn end.
+                await self._end_stopped_turn(
+                    delivery,
+                    msg,
+                    publish_idle=not turn_entered,
+                    absorbed=injected_messages,
+                )
             raise
         finally:
             if (
