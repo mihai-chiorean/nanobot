@@ -851,6 +851,59 @@ async def test_retried_version_outside_the_recent_list_is_read_from_current_vers
 
 
 @pytest.mark.asyncio
+async def test_version_missing_from_every_poll_is_reported_as_unconfirmed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    other = {"version_id": PREVIOUS_VERSION_ID, "status": "ready"}
+    session = _RecordingSession(
+        poll_result={"app": {"app_id": "app_" + "c" * 32}, "current_version": other, "versions": [other]}
+    )
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    _workspace(tmp_path)
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("nanobot.agent.tools.work_app_publish.asyncio.sleep", fake_sleep)
+    result = await tool.execute(**_publish_args())
+
+    payload = json.loads(str(result))
+    # Never the other version's "ready".
+    assert payload["status"] == "queued"
+    assert payload["version_id"] == VERSION_ID
+    assert "could not be confirmed" in payload["diagnostics"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_source_directory_fails_instead_of_publishing_a_partial_app(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import nanobot.agent.tools.work_app_publish as module
+
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    parts = workspace / "acquire-app" / "src" / "parts"
+    parts.mkdir()
+    (parts / "Row.tsx").write_bytes(b"export const Row = () => null")
+    real_open = module.os.open
+
+    def open_except_parts(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path == "parts":
+            raise PermissionError(13, "Permission denied", "parts")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "open", open_except_parts)
+    result = await tool.execute(**_publish_args())
+
+    assert str(result).startswith("Error:")
+    assert "src/parts" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
 async def test_poll_failures_are_reported_not_hidden(tmp_path: Path, monkeypatch) -> None:
     session = _RecordingSession()
     registry = _connector_registry(session)

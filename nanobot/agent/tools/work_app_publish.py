@@ -389,12 +389,14 @@ class WorkAppPublishTool(Tool):
                 "tool is registered, so the build state was not checked.",
             )
         poll_error = ""
+        seen = False
         for attempt in range(POLL_ATTEMPTS):
             poll_result = await self._call_connector(poll_tool, {"app_id": app_id})
             polled = _extract_build_state(poll_result, version_id)
             if polled is not None:
                 status, version_id, diagnostics = polled
                 poll_error = ""
+                seen = True
             elif isinstance(poll_result, ToolResult) and poll_result.is_error:
                 poll_error = str(poll_result)[:300]
             if status in _TERMINAL_BUILD_STATES:
@@ -414,6 +416,14 @@ class WorkAppPublishTool(Tool):
             diagnostics = (
                 f"The build state could not be read ({WORK_APP_POLL_TOOL} failed: "
                 f"{poll_error}). The status is the last one seen."
+            )
+        elif status not in _TERMINAL_BUILD_STATES and not seen:
+            # e.g. a retried older version that newer ones pushed out of the
+            # recent list: the status is only what the publish reply recorded.
+            diagnostics = (
+                f"{WORK_APP_POLL_TOOL} does not list this version, so its build "
+                "state could not be confirmed. The status is the one recorded "
+                "when the version was accepted."
             )
         return _result_json(app_id, version_id, status, diagnostics)
 
@@ -496,15 +506,21 @@ def _walk_source(
         raise WorkAppPublishError("source directories are nested too deeply.")
     for name in sorted(os.listdir(dir_fd)):
         relative = f"{prefix}/{name}"
+        # A real directory that cannot be opened, or an entry that vanished
+        # mid-walk, is an error: skipping it would publish an app with part
+        # of its source missing. (A symlinked directory is not S_ISDIR here
+        # and is left out on purpose.)
         try:
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise WorkAppPublishError(f"could not read {relative}: {exc}") from exc
         if stat.S_ISDIR(info.st_mode):
             try:
                 child_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise WorkAppPublishError(
+                    f"could not read directory {relative}: {exc}"
+                ) from exc
             try:
                 _walk_source(child_fd, relative, collected, depth=depth + 1)
             finally:
