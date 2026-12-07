@@ -194,6 +194,7 @@ class TurnDelivery:
     _stop_reason: str | None = field(init=False, default=None)
     _failure_error_kind: str | None = field(init=False, default=None)
     _retry_status: RetryStatusEvent | None = field(init=False, default=None)
+    _completion_claimed: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         self._routed_events = _bind_events(self.bus, self.route)
@@ -316,7 +317,7 @@ class TurnDelivery:
                     metadata=dict(self.lifecycle_message.metadata or {}),
                 )
             )
-        if publish_completion:
+        if publish_completion and self._claim_completion():
             outcome, failure_kind = _turn_outcome(stop_reason)
             await self.runtime_event_publisher.turn_completed(
                 channel=completed_channel,
@@ -342,7 +343,7 @@ class TurnDelivery:
                 metadata=dict(self.lifecycle_message.metadata or {}),
             )
         )
-        if publish_completion:
+        if publish_completion and self._claim_completion():
             await self.runtime_event_publisher.turn_completed(
                 channel=self.lifecycle_message.channel,
                 chat_id=self.lifecycle_message.chat_id,
@@ -351,6 +352,34 @@ class TurnDelivery:
                 outcome="failed",
                 failure_kind="internal",
             )
+
+    async def cancel(self, *, publish_completion: bool) -> bool:
+        """End a turn the user stopped; return whether this call ended it.
+
+        A stop can land after the turn already published its completion (the
+        natural end racing ``/stop``). The claim keeps that to one turn end.
+        """
+        if not publish_completion or not self._claim_completion():
+            return False
+        await self.runtime_event_publisher.turn_completed(
+            channel=self.lifecycle_message.channel,
+            chat_id=self.lifecycle_message.chat_id,
+            session_key=self.session_key,
+            metadata=self.lifecycle_message.metadata,
+            outcome="cancelled",
+        )
+        return True
+
+    def _claim_completion(self) -> bool:
+        """Claim the turn's single completion before it is published.
+
+        Claiming first means a cancellation that interrupts the publish cannot
+        produce a second turn end from the cancellation handler.
+        """
+        if self._completion_claimed:
+            return False
+        self._completion_claimed = True
+        return True
 
     async def idle(self) -> None:
         await self.runtime_event_publisher.run_status_changed(

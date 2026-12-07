@@ -718,7 +718,9 @@ class WebuiTurnCoordinator:
         )
         if self.recovery is not None:
             await self.recovery.turn_completed(event.context.session_key)
-        self._schedule_title_update_from_event(event)
+        if event.outcome != "cancelled":
+            # The user stopped this turn: do not spend a model call on it.
+            self._schedule_title_update_from_event(event)
 
     async def _handle_goal_state_changed(self, event: GoalStateChanged) -> None:
         if not self._is_websocket_event(event.context):
