@@ -596,6 +596,48 @@ async def test_directory_swapped_for_a_link_after_the_path_check_is_not_followed
 
 
 @pytest.mark.asyncio
+async def test_turn_project_swapped_for_a_link_to_a_sibling_is_not_followed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The turn's project directory itself becomes a link after the check.
+
+    The descriptor walk starts above the project, at the agent workspace, so
+    the project entry is opened with O_NOFOLLOW like every other component.
+    """
+    import nanobot.agent.tools.work_app_publish as module
+
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    project = workspace / "project"
+    sibling = workspace / "sibling"
+    for root, marker in ((project, b"mine"), (sibling, b"sibling")):
+        (root / "app" / "src").mkdir(parents=True)
+        (root / "app" / "src" / "App.tsx").write_bytes(b"export const who = '" + marker + b"';")
+        (root / "rows.json").write_bytes(b'{"who": "' + marker + b'"}')
+    real_open = module._open_workspace_dir
+
+    def swap_then_open(*args: Any, **kwargs: Any) -> int:
+        # Every path has been resolved and checked by now.
+        if not project.is_symlink():
+            project.rename(tmp_path / "moved-project")
+            project.symlink_to(sibling, target_is_directory=True)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(module, "_open_workspace_dir", swap_then_open)
+    token = bind_workspace_scope(build_workspace_scope(project, "restricted"))
+    try:
+        result = await tool.execute(**_publish_args(source_dir="app", data_path="rows.json"))
+    finally:
+        reset_workspace_scope(token)
+
+    assert project.is_symlink()
+    assert str(result).startswith("Error:")
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
 async def test_media_dir_is_not_a_publishable_root(tmp_path: Path, monkeypatch) -> None:
     """The shared path guard also admits the runtime media dir by default."""
     media = tmp_path / "media"

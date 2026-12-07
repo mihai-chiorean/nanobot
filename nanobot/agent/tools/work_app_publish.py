@@ -282,7 +282,7 @@ class WorkAppPublishTool(Tool):
         # component at a time with O_NOFOLLOW, starting at the boundary
         # root. A path check followed by an open by name could be raced:
         # swap a checked directory for a link and the open follows it.
-        workspace_root = boundary.resolve(strict=False)
+        workspace_root = self._walk_anchor(boundary)
         try:
             root_fd = _open_workspace_dir(workspace_root, root)
         except (OSError, ValueError) as exc:
@@ -336,7 +336,7 @@ class WorkAppPublishTool(Tool):
             raise WorkAppPublishError(
                 f"data_path is outside the workspace or cannot be resolved: {data_path}"
             ) from exc
-        workspace_root = boundary.resolve(strict=False)
+        workspace_root = self._walk_anchor(boundary)
         try:
             parent_fd = _open_workspace_dir(workspace_root, resolved.parent)
         except (OSError, ValueError) as exc:
@@ -354,6 +354,18 @@ class WorkAppPublishTool(Tool):
         if not _is_json_object(payload):
             raise WorkAppPublishError("data must be a JSON object (top-level {}).")
         return payload
+
+    def _walk_anchor(self, boundary: Path) -> Path:
+        """Where the descriptor walk starts for a path inside *boundary*.
+
+        A turn's project inside the agent workspace is itself an entry that
+        could be swapped for a link, so the walk starts at the agent
+        workspace and opens the project entry with O_NOFOLLOW too. A project
+        elsewhere has no trusted parent here and is opened directly.
+        """
+        resolved = boundary.resolve(strict=False)
+        workspace = self._workspace.resolve(strict=False)
+        return workspace if resolved.is_relative_to(workspace) else resolved
 
     # -- connector plumbing ----------------------------------------------------
 
