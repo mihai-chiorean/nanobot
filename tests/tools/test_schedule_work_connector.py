@@ -2,12 +2,15 @@
 
 ziggy-work is the only scheduler: ``schedule_work`` always forwards the
 approved plan to the connector's ``work_schedule_create`` MCP tool and never
-writes a runtime-local ``work_task`` cron job. Cover:
+writes a runtime-local ``work_task`` cron job or a runtime-local plan task
+(MIT-2272: the reconciler would import the plan task as a second, never-running
+shadow of the real schedule). Cover:
 
 * connector called with the mapped schedule (cron / @every / RFC3339 ``at``);
 * the turn's ``ziggy.dev/idempotency_key`` reaches the connector call (SR-11);
 * missing connector tool -> clear error, nothing written;
 * connector failure -> clear error, nothing written;
+* successful create -> no runtime-local Work task (MIT-2272);
 * intake still gates the connector call;
 * ``cron`` rejects the legacy ``work_task`` call shape; reminders unchanged.
 """
@@ -178,6 +181,46 @@ def _assert_unknown_outcome(result: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_connector_schedule_writes_no_local_work_task(tmp_path: Path) -> None:
+    """MIT-2272: a successful connector create writes nothing to the runtime
+    Work store — the reconciler would import a local "scheduled_plan" task as
+    a second, never-running shadow of the real schedule."""
+    connector = _FakeConnector(
+        result='{"schedule": {"schedule_id": "schedule_' + "a" * 32 + '"}}'
+    )
+    tool = _make_tool(tmp_path, connector=connector)
+
+    with _bind():
+        result = await tool.execute(**_complete_workflow())
+
+    text = str(result)
+    assert text == (
+        "Scheduled Work plan 'Daily digest' in ziggy-work "
+        f"(schedule id: schedule_{'a' * 32}). Schedule: cron 0 8 * * * "
+        "(America/Los_Angeles). Each run's result appears in the Inbox and in "
+        "Automations."
+    )
+    assert connector.calls, "the connector must still have been called"
+    assert tool._work_store.list_tasks() == []
+    assert tool._cron.list_jobs() == []
+
+
+@pytest.mark.asyncio
+async def test_connector_schedule_reply_omits_missing_schedule_id(tmp_path: Path) -> None:
+    """A connector reply without a parseable schedule id omits the id clause."""
+    connector = _FakeConnector()
+    tool = _make_tool(tmp_path, connector=connector)
+
+    with _bind():
+        result = await tool.execute(**_complete_workflow())
+
+    text = str(result)
+    assert text.startswith("Scheduled Work plan 'Daily digest' in ziggy-work. Schedule: ")
+    assert "(schedule id:" not in text
+    assert tool._work_store.list_tasks() == []
+
+
+@pytest.mark.asyncio
 async def test_schedule_work_calls_connector_and_skips_cron_store(tmp_path: Path) -> None:
     connector = _FakeConnector()
     tool = _make_tool(tmp_path, connector=connector)
@@ -197,10 +240,6 @@ async def test_schedule_work_calls_connector_and_skips_cron_store(tmp_path: Path
     assert "fire_time" not in call
     # The local cron store stays untouched: ziggy-work is the only scheduler.
     assert tool._cron.list_jobs() == []
-    # The plan task is still recorded for visibility.
-    tasks = tool._work_store.list_tasks()
-    assert len(tasks) == 1
-    assert tasks[0]["mode"] == "scheduled_plan"
 
 
 @pytest.mark.asyncio
@@ -247,23 +286,6 @@ async def test_schedule_work_maps_at_to_rfc3339_one_shot(tmp_path: Path) -> None
     assert "cron" not in call
     assert "fire_time" not in call
     assert tool._cron.list_jobs() == []
-
-
-@pytest.mark.asyncio
-async def test_schedule_work_records_connector_event_on_plan_task(tmp_path: Path) -> None:
-    connector = _FakeConnector()
-    tool = _make_tool(tmp_path, connector=connector)
-
-    with _bind():
-        await tool.execute(**_complete_workflow())
-
-    (task,) = tool._work_store.list_tasks()
-    events = tool._work_store.list_events(str(task["task_id"]))
-    created = [event for event in events if event.get("type") == "schedule.created"]
-    assert created, events
-    payload = created[-1]["payload"]
-    assert payload["connector_tool"] == CONNECTOR_REGISTERED_NAME
-    assert payload["schedule"]["kind"] == "cron"
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +390,7 @@ async def test_schedule_work_success_text_starting_with_error_is_not_a_failure(
         result = await tool.execute(**_complete_workflow())
 
     assert "Scheduled Work plan 'Daily digest' in ziggy-work" in str(result)
-    assert len(tool._work_store.list_tasks()) == 1
+    assert tool._work_store.list_tasks() == []
 
 
 # ---------------------------------------------------------------------------
@@ -558,43 +580,6 @@ async def test_connector_definite_refusal_says_nothing_was_scheduled(
     assert "ziggy-work rejected the schedule" in str(result)
     assert "Nothing was scheduled" in str(result)
     assert "unknown" not in str(result)
-
-
-@pytest.mark.asyncio
-async def test_local_record_failure_after_connector_success_reports_scheduled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The connector created the schedule, then the local Work-store write
-    failed (ENOSPC). The result must say it WAS scheduled, name the schedule
-    id, and forbid creating it again: a retry in a new turn carries a new
-    idempotency key and would create a second schedule."""
-    import errno
-    import json as _json
-
-    session = _RecordingSession(
-        success_text=_json.dumps(
-            {"schedule": {"schedule_id": "sch_01JABCDEF", "kind": "cron", "status": "active"}}
-        )
-    )
-    registry, _wrapper = _real_connector_wrapper(tmp_path, session)
-    tool = _make_tool(tmp_path, registry=registry)
-
-    def _enospc(*_args: Any, **_kwargs: Any) -> Any:
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    monkeypatch.setattr(tool._work_store, "create_task", _enospc)
-
-    with _bind(metadata={"client_message_id": "cm-42"}):
-        result = await tool.execute(**_complete_workflow())
-
-    text = str(result)
-    assert len(session.calls) == 1
-    assert "Scheduled Work plan 'Daily digest' in ziggy-work" in text
-    assert "sch_01JABCDEF" in text
-    assert "do not create it again" in text.lower()
-    assert "No space left on device" in text
-    assert "retry" not in text.lower()
-    assert "Nothing was scheduled" not in text
 
 
 # ---------------------------------------------------------------------------
