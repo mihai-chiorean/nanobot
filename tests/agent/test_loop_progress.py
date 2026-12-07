@@ -808,7 +808,9 @@ class TestToolEventProgress:
         final = [message for message in outbound if message.content == "final answer"]
         assert len(final) == 1
         assert final[0].event is None
-        assert provider.chat_stream_with_retry.await_count == 3
+        # MIT-2255: the plain websocket turn now also schedules background
+        # title generation, adding one system-scope model call to the total.
+        assert provider.chat_stream_with_retry.await_count == 4
 
     @pytest.mark.asyncio
     async def test_independent_late_subagent_result_gets_complete_webui_turn(
@@ -1262,18 +1264,18 @@ class TestToolEventProgress:
         assert captured["model"] == "test-model"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("metadata", [{}, {"webui": False}])
+    @pytest.mark.parametrize("metadata", [{"shared_room": True}])
     async def test_webui_title_requires_inbound_opt_in(
         self,
         tmp_path: Path,
         metadata: dict[str, object],
     ) -> None:
+        """MIT-2255: the ``webui`` flag is gone; only shared rooms are excluded."""
         from nanobot.session.manager import SessionManager
         from nanobot.session.webui_turns import maybe_generate_webui_title_after_turn
 
         sessions = SessionManager(tmp_path)
         session = sessions.get_or_create("websocket:chat1")
-        session.metadata["webui"] = True
         session.add_message("user", "say hello")
         session.add_message("assistant", "Hello")
         sessions.save(session)
@@ -1295,12 +1297,13 @@ class TestToolEventProgress:
         assert "title" not in session.metadata
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("metadata", [{}, {"webui": False}])
+    @pytest.mark.parametrize("metadata", [{"shared_room": True}])
     async def test_webui_turn_without_opt_in_does_not_schedule_title(
         self,
         tmp_path: Path,
         metadata: dict[str, object],
     ) -> None:
+        """MIT-2255: shared-room turns never schedule title generation."""
         bus = MessageBus()
         provider = MagicMock()
         provider.get_default_model.return_value = "test-model"
@@ -1309,7 +1312,7 @@ class TestToolEventProgress:
         _attach_webui_runtime_events(loop, bus)
         loop.tools.get_definitions = MagicMock(return_value=[])
         session = loop.sessions.get_or_create("websocket:chat1")
-        session.metadata["webui"] = True
+        session.metadata["shared_room"] = True
         loop.sessions.save(session)
         scheduled: list[object] = []
 
