@@ -485,6 +485,48 @@ async def test_symlinked_data_file_outside_workspace_is_rejected(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["source", "data"])
+async def test_directory_swapped_for_a_link_after_the_path_check_is_not_followed(
+    tmp_path: Path, monkeypatch, target: str
+) -> None:
+    """The path guard passes, then the checked directory becomes a symlink.
+
+    Opening by name after the check would follow the link into another
+    tenant's tree; the tool opens each component from its parent's descriptor
+    with O_NOFOLLOW instead.
+    """
+    import nanobot.agent.tools.work_app_publish as module
+
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    (workspace / "data").mkdir()
+    (workspace / "data" / "deals.json").write_bytes(b'{"deals": []}')
+    outside = tmp_path / "other-tenant"
+    (outside / "src").mkdir(parents=True)
+    (outside / "src" / "App.tsx").write_bytes(b"export const token = 'other tenant';")
+    (outside / "deals.json").write_bytes(b'{"token": "other tenant"}')
+    victim = workspace / ("acquire-app" if target == "source" else "data")
+    real_guard = module.resolve_workspace_path
+
+    def guard_then_swap(path: str, *args: Any, **kwargs: Any) -> Path:
+        resolved = real_guard(path, *args, **kwargs)
+        if victim.exists() and not victim.is_symlink() and victim in (resolved, resolved.parent):
+            victim.rename(tmp_path / f"moved-{target}")
+            victim.symlink_to(outside, target_is_directory=True)
+        return resolved
+
+    monkeypatch.setattr(module, "resolve_workspace_path", guard_then_swap)
+
+    result = await tool.execute(**_publish_args(data_path="data/deals.json"))
+
+    assert victim.is_symlink()
+    assert str(result).startswith("Error:")
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
 async def test_media_dir_is_not_a_publishable_root(tmp_path: Path, monkeypatch) -> None:
     """The shared path guard also admits the runtime media dir by default."""
     media = tmp_path / "media"
@@ -631,9 +673,11 @@ async def test_missing_poll_tool_still_reports_publication(tmp_path: Path) -> No
 
     result = await tool.execute(**_publish_args())
 
-    assert not str(result).startswith("Error:")
-    assert WORK_APP_POLL_TOOL in str(result)
-    assert "app_" in str(result)
+    payload = json.loads(str(result))
+    assert payload["app_id"] == "app_" + "c" * 32
+    assert payload["version_id"] == VERSION_ID
+    assert payload["status"] == "queued"
+    assert WORK_APP_POLL_TOOL in payload["diagnostics"]
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +697,41 @@ async def test_oversize_data_is_rejected_before_any_call(tmp_path: Path) -> None
 
     assert str(result).startswith("Error:")
     assert "2 MiB" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["source", "data"])
+async def test_oversize_file_is_refused_without_reading_it(
+    tmp_path: Path, monkeypatch, target: str
+) -> None:
+    """A huge file is refused from its size, never loaded into memory."""
+    import nanobot.agent.tools.work_app_publish as module
+
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    huge = (
+        workspace / "acquire-app" / "src" / "zz-huge.ts"
+        if target == "source"
+        else workspace / "deals.json"
+    )
+    with huge.open("wb") as handle:
+        handle.truncate(8 * 1024 * 1024 * 1024)  # sparse: 8 GiB, no blocks
+    huge_inode = huge.stat().st_ino
+    real_read = module.os.read
+
+    def read_unless_huge(fd: int, length: int) -> bytes:
+        assert module.os.fstat(fd).st_ino != huge_inode, "the oversize file was read"
+        return real_read(fd, length)
+
+    monkeypatch.setattr(module.os, "read", read_unless_huge)
+
+    result = await tool.execute(**_publish_args())
+
+    assert str(result).startswith("Error:")
+    assert ("512 KiB" if target == "source" else "2 MiB") in str(result)
     assert session.calls == []
 
 
@@ -678,9 +757,18 @@ async def test_more_than_32_source_files_is_rejected(tmp_path: Path) -> None:
     tool = _make_tool(tmp_path, registry=registry)
     workspace = _workspace(tmp_path)
     src = workspace / "acquire-app" / "src"
-    for index in range(33):
+    # The workspace starts with two files: 30 more make exactly 32.
+    for index in range(30):
         (src / f"mod{index:02}.ts").write_bytes(b"export const x = 1;")
 
+    at_limit = await tool.execute(**_publish_args())
+
+    assert json.loads(str(at_limit))["status"] == "ready"
+    (update_call,) = [call for call in session.calls if call["name"] == WORK_APP_UPDATE_TOOL]
+    assert len(update_call["arguments"]["source"]) == 32
+    session.calls.clear()
+
+    (src / "one-too-many.ts").write_bytes(b"export const x = 1;")
     result = await tool.execute(**_publish_args())
 
     assert str(result).startswith("Error:")
@@ -720,8 +808,78 @@ async def test_failed_build_surfaces_diagnostics(tmp_path: Path, monkeypatch) ->
     # The app's selected version is still the previous healthy one ("ready");
     # the tool must report the version it just published, which failed.
     assert isinstance(result, ToolResult) and result.is_error
-    assert "typecheck failed" in str(result)
-    assert VERSION_ID in str(result)
+    # A tool error for the model, still carrying the specified object.
+    text = str(result)
+    assert json.loads(text[text.index("{") :]) == {
+        "app_id": "app_" + "c" * 32,
+        "version_id": VERSION_ID,
+        "status": "failed",
+        "diagnostics": "typecheck failed",
+    }
+
+
+@pytest.mark.asyncio
+async def test_retried_version_outside_the_recent_list_is_read_from_current_version(
+    tmp_path: Path,
+) -> None:
+    """An idempotent retry returns an old version that newer failures pushed
+    out of the five recent versions, while it is still the selected one."""
+    newer = [
+        {"version_id": "appv_" + f"{index}" * 32, "status": "failed", "diagnostics": "later"}
+        for index in range(1, 6)
+    ]
+    session = _RecordingSession(
+        poll_result={
+            "app": {"app_id": "app_" + "c" * 32, "current_version_id": VERSION_ID},
+            "current_version": {"version_id": VERSION_ID, "status": "ready"},
+            "versions": newer,
+        }
+    )
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    _workspace(tmp_path)
+
+    result = await tool.execute(**_publish_args())
+
+    assert json.loads(str(result)) == {
+        "app_id": "app_" + "c" * 32,
+        "version_id": VERSION_ID,
+        "status": "ready",
+        "diagnostics": "",
+    }
+    assert len([c for c in session.calls if c["name"] == WORK_APP_POLL_TOOL]) == 1
+
+
+@pytest.mark.asyncio
+async def test_poll_failures_are_reported_not_hidden(tmp_path: Path, monkeypatch) -> None:
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    _workspace(tmp_path)
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("nanobot.agent.tools.work_app_publish.asyncio.sleep", fake_sleep)
+    original_call_tool = session.call_tool
+
+    async def call_tool(name, arguments=None, **kwargs):
+        if name == WORK_APP_POLL_TOOL:
+            session.calls.append({"name": name, "arguments": dict(arguments or {})})
+            return SimpleNamespace(
+                content=[mcp_types.TextContent(type="text", text="permission denied")],
+                isError=True,
+            )
+        return await original_call_tool(name, arguments=arguments, **kwargs)
+
+    monkeypatch.setattr(session, "call_tool", call_tool)
+    result = await tool.execute(**_publish_args())
+
+    payload = json.loads(str(result))
+    assert payload["status"] == "queued"
+    assert payload["version_id"] == VERSION_ID
+    assert "permission denied" in payload["diagnostics"]
+    assert "could not be read" in payload["diagnostics"]
 
 
 @pytest.mark.asyncio
@@ -772,8 +930,9 @@ async def test_poll_retries_until_terminal_state(tmp_path: Path, monkeypatch) ->
 
     payload = json.loads(str(result))
     assert payload["status"] == "ready"
-    assert len(sleeps) >= 1
-    assert all(seconds == 5.0 for seconds in sleeps)
+    # building, one 5 s wait, ready: polling stops at the terminal state.
+    assert sleeps == [5.0]
+    assert len([c for c in session.calls if c["name"] == WORK_APP_POLL_TOOL]) == 2
 
 
 def test_tool_is_discovered_and_gated_on_the_registry(tmp_path: Path) -> None:

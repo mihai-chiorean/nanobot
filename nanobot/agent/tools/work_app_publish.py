@@ -264,40 +264,32 @@ class WorkAppPublishTool(Tool):
             raise WorkAppPublishError(
                 f"source_dir is outside the workspace or cannot be resolved: {source_dir}"
             ) from exc
-        if not root.is_dir():
-            raise WorkAppPublishError(f"source_dir is not a directory: {source_dir}")
-
+        # Everything below is opened relative to directory descriptors, one
+        # component at a time with O_NOFOLLOW, starting at the workspace
+        # root. A path check followed by an open by name could be raced:
+        # swap a checked directory for a link and the open follows it.
         workspace_root = self._workspace.resolve(strict=False)
+        try:
+            root_fd = _open_workspace_dir(workspace_root, root)
+        except (OSError, ValueError) as exc:
+            raise WorkAppPublishError(
+                f"source_dir is not a directory inside the workspace: {source_dir}"
+            ) from exc
         collected: list[tuple[str, bytes]] = []
-        total = 0
-        src_root = root / "src"
-        if src_root.is_symlink():
-            raise WorkAppPublishError("src must be a real directory, not a symlink.")
-        # os.walk never descends into symlinked directories (followlinks is
-        # off), and every leaf is opened with O_NOFOLLOW, so a link planted in
-        # the workspace cannot pull a file from outside it into the app.
-        for directory, subdirectories, filenames in os.walk(src_root):
-            subdirectories.sort()
-            for filename in sorted(filenames):
-                path = Path(directory) / filename
-                if path.suffix.lower() not in SOURCE_EXTENSIONS:
-                    continue
-                relative = path.relative_to(root).as_posix()
-                if len(collected) >= MAX_SOURCE_FILES:
-                    raise WorkAppPublishError(
-                        f"source exceeds the {MAX_SOURCE_FILES}-file limit."
-                    )
-                # Mirrors the connector's per-entry accounting: name + contents.
-                name_bytes = len(relative.encode("utf-8"))
-                payload = _read_regular_file(
-                    path,
-                    workspace_root,
-                    limit=MAX_SOURCE_BYTES - total - name_bytes,
-                    label=relative,
-                    too_large="source exceeds the 512 KiB limit.",
-                )
-                total += name_bytes + len(payload)
-                collected.append((relative, payload))
+        try:
+            try:
+                src_fd = os.open("src", _DIR_FLAGS, dir_fd=root_fd)
+            except OSError as exc:
+                raise WorkAppPublishError(
+                    f"{source_dir}/src must be a real directory (not a symlink) "
+                    "holding the app source."
+                ) from exc
+            try:
+                _walk_source(src_fd, "src", collected, depth=0)
+            finally:
+                os.close(src_fd)
+        finally:
+            os.close(root_fd)
         if not collected:
             raise WorkAppPublishError(
                 f"no source files found under {source_dir}/src "
@@ -329,15 +321,21 @@ class WorkAppPublishTool(Tool):
             raise WorkAppPublishError(
                 f"data_path is outside the workspace or cannot be resolved: {data_path}"
             ) from exc
-        if not resolved.is_file():
-            raise WorkAppPublishError(f"data_path is not a file: {data_path}")
-        payload = _read_regular_file(
-            resolved,
-            self._workspace.resolve(strict=False),
-            limit=MAX_DATA_BYTES,
-            label="data file",
-            too_large="data exceeds the 2 MiB limit.",
-        )
+        workspace_root = self._workspace.resolve(strict=False)
+        try:
+            parent_fd = _open_workspace_dir(workspace_root, resolved.parent)
+        except (OSError, ValueError) as exc:
+            raise WorkAppPublishError(f"data_path is not a file: {data_path}") from exc
+        try:
+            payload = _read_regular_at(
+                parent_fd,
+                resolved.name,
+                limit=MAX_DATA_BYTES,
+                label="data file",
+                too_large="data exceeds the 2 MiB limit.",
+            )
+        finally:
+            os.close(parent_fd)
         if not _is_json_object(payload):
             raise WorkAppPublishError("data must be a JSON object (top-level {}).")
         return payload
@@ -378,38 +376,46 @@ class WorkAppPublishTool(Tool):
 
     async def _poll_build(self, app_id: str, publish_result: str) -> str:
         """Poll ``work_app_poll`` until the version is ready or failed."""
-        poll_tool = self._find_connector_tool(WORK_APP_POLL_TOOL)
-        if poll_tool is None:
-            return (
-                "Published the version (idempotency key protects retries), but no "
-                f"'{WORK_APP_POLL_TOOL}' connector tool is registered to check the "
-                f"build. app_id: {app_id}. Connector reply: {str(publish_result)[:300]}"
-            )
         status, version_id, diagnostics = _version_fields(
             _reply_body(publish_result).get("version"), "unknown"
         )
+        poll_tool = self._find_connector_tool(WORK_APP_POLL_TOOL)
+        if poll_tool is None:
+            return _result_json(
+                app_id,
+                version_id,
+                status,
+                f"The version was accepted, but no '{WORK_APP_POLL_TOOL}' connector "
+                "tool is registered, so the build state was not checked.",
+            )
+        poll_error = ""
         for attempt in range(POLL_ATTEMPTS):
             poll_result = await self._call_connector(poll_tool, {"app_id": app_id})
             polled = _extract_build_state(poll_result, version_id)
             if polled is not None:
                 status, version_id, diagnostics = polled
+                poll_error = ""
+            elif isinstance(poll_result, ToolResult) and poll_result.is_error:
+                poll_error = str(poll_result)[:300]
             if status in _TERMINAL_BUILD_STATES:
                 break
             if attempt < POLL_ATTEMPTS - 1:
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
-        payload: dict[str, Any] = {
-            "app_id": app_id,
-            "version_id": version_id,
-            "status": status,
-            "diagnostics": diagnostics,
-        }
         if status == "failed":
+            # Still the {app_id, version_id, status, diagnostics} object, but
+            # flagged as a tool error so the model repairs the source.
             return ToolResult.error(
-                "Error: the Work App build failed. Diagnostics: "
-                f"{diagnostics or '(none returned)'} "
-                f"(app_id {app_id}, version {version_id or 'unknown'})"
+                "Error: the Work App build failed. "
+                + _result_json(app_id, version_id, status, diagnostics or "(none returned)")
             )
-        return json.dumps(payload, ensure_ascii=False)
+        if status not in _TERMINAL_BUILD_STATES and poll_error:
+            # The last known state is stale: say why instead of implying the
+            # build is merely slow.
+            diagnostics = (
+                f"The build state could not be read ({WORK_APP_POLL_TOOL} failed: "
+                f"{poll_error}). The status is the last one seen."
+            )
+        return _result_json(app_id, version_id, status, diagnostics)
 
 
 # -- module-level helpers (kept pure for tests) ---------------------------------
@@ -434,28 +440,110 @@ def _is_json_object(payload: bytes) -> bool:
     return isinstance(parsed, dict)
 
 
-def _read_regular_file(
-    path: Path,
-    workspace_root: Path,
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+# O_NONBLOCK keeps a FIFO from stalling the open before fstat can refuse it.
+_FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+_MAX_SOURCE_DEPTH = 16
+
+
+def _result_json(app_id: str, version_id: str, status: str, diagnostics: str) -> str:
+    return json.dumps(
+        {
+            "app_id": app_id,
+            "version_id": version_id,
+            "status": status,
+            "diagnostics": diagnostics,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _open_workspace_dir(workspace_root: Path, directory: Path) -> int:
+    """Open *directory* by walking down from *workspace_root* without links.
+
+    Each component is opened relative to its parent's descriptor with
+    ``O_NOFOLLOW``, so a component swapped for a symlink after any earlier
+    path check fails to open instead of leading out of the workspace.
+    Raises ``ValueError`` when *directory* is not under *workspace_root*.
+    """
+    parts = directory.relative_to(workspace_root).parts
+    fd = os.open(workspace_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts:
+            next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _walk_source(
+    dir_fd: int,
+    prefix: str,
+    collected: list[tuple[str, bytes]],
+    *,
+    depth: int,
+) -> None:
+    """Collect eligible source files under *dir_fd* into *collected*.
+
+    Directories are entered through their descriptor with ``O_NOFOLLOW``; a
+    symlinked directory is skipped, and a symlinked file with a source
+    extension is an error rather than a silent omission.
+    """
+    if depth > _MAX_SOURCE_DEPTH:
+        raise WorkAppPublishError("source directories are nested too deeply.")
+    for name in sorted(os.listdir(dir_fd)):
+        relative = f"{prefix}/{name}"
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                _walk_source(child_fd, relative, collected, depth=depth + 1)
+            finally:
+                os.close(child_fd)
+            continue
+        if Path(name).suffix.lower() not in SOURCE_EXTENSIONS:
+            continue
+        if len(collected) >= MAX_SOURCE_FILES:
+            raise WorkAppPublishError(f"source exceeds the {MAX_SOURCE_FILES}-file limit.")
+        # Mirrors the connector's per-entry accounting: name + contents.
+        used = sum(len(path.encode("utf-8")) + len(body) for path, body in collected)
+        payload = _read_regular_at(
+            dir_fd,
+            name,
+            limit=MAX_SOURCE_BYTES - used - len(relative.encode("utf-8")),
+            label=relative,
+            too_large="source exceeds the 512 KiB limit.",
+        )
+        collected.append((relative, payload))
+
+
+def _read_regular_at(
+    dir_fd: int,
+    name: str,
     *,
     limit: int,
     label: str,
     too_large: str,
 ) -> bytes:
-    """Read one regular file inside *workspace_root*, at most *limit* bytes.
+    """Read the regular file *name* in *dir_fd*, at most *limit* bytes.
 
-    The leaf is opened with ``O_NOFOLLOW`` and its parent directory must
-    resolve inside the workspace, so neither a symlinked file nor a symlinked
-    directory can redirect the read to another tenant's files or the host.
-    The read is bounded, so an oversize file is refused without loading it.
+    The file is opened relative to an already-open directory with
+    ``O_NOFOLLOW``: neither a symlinked file nor a swapped parent directory
+    can redirect the read to another tenant's files or the host. The size is
+    checked on the open descriptor and the read is bounded, so an oversize
+    file is refused without loading it.
     """
     try:
-        path.parent.resolve(strict=True).relative_to(workspace_root)
-    except (OSError, ValueError) as exc:
-        raise WorkAppPublishError(f"{label} is outside the workspace.") from exc
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        fd = os.open(path, flags)
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
         raise WorkAppPublishError(
             f"could not read {label}: symlinks and special files are not published."
@@ -564,15 +652,19 @@ def _extract_build_state(poll_result: Any, version_id: str) -> tuple[str, str, s
     ``work_app_poll`` returns the app with its recent ``versions`` (newest
     first). The published version is matched by ID: the app's selected
     version is the wrong one to read, because a failed build leaves the last
-    healthy version selected. Returns ``None`` when the reply does not show
-    the version (an error reply, or a version no longer in the recent list).
+    healthy version selected. ``current_version`` counts only when it is the
+    published version. Returns ``None`` when the reply does not show the
+    version (an error reply, or a version no longer in the recent list).
     """
     body = _reply_body(poll_result)
     versions: Any = body.get("versions")
     candidates: list[Any] = list(cast(list[Any], versions)) if isinstance(versions, list) else []
-    single: Any = body.get("version")
-    if isinstance(single, dict):
-        candidates.append(single)
+    # An idempotent retry can return a version old enough to have left the
+    # recent list while still being the selected one.
+    for key in ("current_version", "version"):
+        single: Any = body.get(key)
+        if isinstance(single, dict):
+            candidates.append(single)
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
