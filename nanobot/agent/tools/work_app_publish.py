@@ -56,6 +56,7 @@ from nanobot.agent.tools.schema import (
     StringSchema,
     tool_parameters_schema,
 )
+from nanobot.security.workspace_access import current_tool_workspace
 
 if TYPE_CHECKING:
     from nanobot.agent.tools.context import ToolContext
@@ -241,6 +242,18 @@ class WorkAppPublishTool(Tool):
 
     # -- workspace collection -------------------------------------------------
 
+    def _boundary(self) -> Path:
+        """The directory this call may read from, and relative paths start at.
+
+        It is the active turn's project (a WebUI conversation can be bound to
+        one project inside the agent workspace), the same root the file tools
+        use, and the agent workspace when no turn scope is bound. Unlike the
+        file tools this tool stays inside it in every access mode: what it
+        reads leaves the host.
+        """
+        project = current_tool_workspace(self._workspace).project_path
+        return Path(project if project is not None else self._workspace).expanduser()
+
     def _collect_source(self, source_dir: str) -> tuple[dict[str, str], bytes]:
         """Read every eligible ``src/**`` file under *source_dir*.
 
@@ -251,13 +264,14 @@ class WorkAppPublishTool(Tool):
         """
         if not source_dir.strip():
             raise WorkAppPublishError("source_dir is required.")
+        boundary = self._boundary()
         try:
-            # allowed_dir pins the boundary to the workspace itself: the tool
-            # must never widen to media dirs or other extra roots.
+            # allowed_dir pins the boundary to the turn's project itself: the
+            # tool must never widen to media dirs or other extra roots.
             root = resolve_workspace_path(
                 source_dir,
-                self._workspace,
-                allowed_dir=self._workspace,
+                boundary,
+                allowed_dir=boundary,
                 include_media_dir=False,
             )
         except Exception as exc:
@@ -265,10 +279,10 @@ class WorkAppPublishTool(Tool):
                 f"source_dir is outside the workspace or cannot be resolved: {source_dir}"
             ) from exc
         # Everything below is opened relative to directory descriptors, one
-        # component at a time with O_NOFOLLOW, starting at the workspace
+        # component at a time with O_NOFOLLOW, starting at the boundary
         # root. A path check followed by an open by name could be raced:
         # swap a checked directory for a link and the open follows it.
-        workspace_root = self._workspace.resolve(strict=False)
+        workspace_root = boundary.resolve(strict=False)
         try:
             root_fd = _open_workspace_dir(workspace_root, root)
         except (OSError, ValueError) as exc:
@@ -310,18 +324,19 @@ class WorkAppPublishTool(Tool):
         """Read the data JSON file through the workspace guard."""
         if not data_path.strip():
             raise WorkAppPublishError("data_path is required.")
+        boundary = self._boundary()
         try:
             resolved = resolve_workspace_path(
                 data_path,
-                self._workspace,
-                allowed_dir=self._workspace,
+                boundary,
+                allowed_dir=boundary,
                 include_media_dir=False,
             )
         except Exception as exc:
             raise WorkAppPublishError(
                 f"data_path is outside the workspace or cannot be resolved: {data_path}"
             ) from exc
-        workspace_root = self._workspace.resolve(strict=False)
+        workspace_root = boundary.resolve(strict=False)
         try:
             parent_fd = _open_workspace_dir(workspace_root, resolved.parent)
         except (OSError, ValueError) as exc:
@@ -379,6 +394,19 @@ class WorkAppPublishTool(Tool):
         status, version_id, diagnostics = _version_fields(
             _reply_body(publish_result).get("version"), "unknown"
         )
+        if not version_id:
+            # Without the ID there is nothing to match in the poll: any
+            # version it lists could be someone else's build. The reply can
+            # go missing whole (the registry redacts token-shaped text).
+            return _result_json(
+                app_id,
+                "",
+                status,
+                "The connector's reply carried no version_id, so the build state "
+                "could not be confirmed: the version may or may not have been "
+                f"accepted. Check {WORK_APP_POLL_TOOL} for the app before "
+                "publishing again.",
+            )
         poll_tool = self._find_connector_tool(WORK_APP_POLL_TOOL)
         if poll_tool is None:
             return _result_json(
@@ -669,9 +697,13 @@ def _extract_build_state(poll_result: Any, version_id: str) -> tuple[str, str, s
     first). The published version is matched by ID: the app's selected
     version is the wrong one to read, because a failed build leaves the last
     healthy version selected. ``current_version`` counts only when it is the
-    published version. Returns ``None`` when the reply does not show the
-    version (an error reply, or a version no longer in the recent list).
+    published version. The match is exact: an unknown *version_id* or an
+    entry without an ID matches nothing. Returns ``None`` when the reply does
+    not show the version (an error reply, or a version no longer in the
+    recent list).
     """
+    if not version_id:
+        return None
     body = _reply_body(poll_result)
     versions: Any = body.get("versions")
     candidates: list[Any] = list(cast(list[Any], versions)) if isinstance(versions, list) else []
@@ -687,9 +719,9 @@ def _extract_build_state(poll_result: Any, version_id: str) -> tuple[str, str, s
         status, candidate_id, diagnostics = _version_fields(candidate, "")
         if not status:
             continue
-        if version_id and candidate_id and candidate_id != version_id:
+        if candidate_id != version_id:
             continue
-        return status, candidate_id or version_id, diagnostics
+        return status, version_id, diagnostics
     return None
 
 

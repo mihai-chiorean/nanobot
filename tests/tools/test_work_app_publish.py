@@ -34,6 +34,11 @@ from nanobot.agent.tools.work_app_publish import (
     WorkAppPublishTool,
     idempotency_key_for,
 )
+from nanobot.security.workspace_access import (
+    bind_workspace_scope,
+    build_workspace_scope,
+    reset_workspace_scope,
+)
 
 UPDATE_REGISTERED_NAME = "mcp_ziggy_connectors_work_app_update"
 CREATE_REGISTERED_NAME = "mcp_ziggy_connectors_work_app_create"
@@ -109,8 +114,10 @@ class _RecordingSession:
         poll_result: dict[str, Any] | None = None,
         fail: bool = False,
         error_text: str = "data should be object",
+        publish_text: str | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
+        self._publish_text = publish_text
         self._poll_result = poll_result or _poll_result("ready")
         self._fail = fail
         self._error_text = error_text
@@ -139,6 +146,8 @@ class _RecordingSession:
             )
         if is_poll:
             text = _envelope(self._poll_result)
+        elif self._publish_text is not None:
+            text = self._publish_text
         elif name == WORK_APP_CREATE_TOOL:
             # ziggy-work POST /api/work/apps -> {"app": ..., "version": ...}
             text = _envelope(
@@ -411,6 +420,66 @@ async def test_data_path_outside_workspace_is_rejected_without_mcp_call(
     assert str(result).startswith("Error:")
     assert "outside the workspace" in str(result)
     assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access_mode", ["restricted", "full"])
+async def test_turn_scope_narrower_than_the_workspace_bounds_both_paths(
+    tmp_path: Path, access_mode: str
+) -> None:
+    """A WebUI turn bound to one project must not publish its siblings.
+
+    The file tools refuse ``workspace/deals.json`` and ``workspace/acquire-app``
+    while the turn's scope is ``workspace/project``; this tool has to draw
+    the same line instead of falling back to the whole agent workspace.
+    """
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    project = workspace / "project"
+    project.mkdir()
+    token = bind_workspace_scope(build_workspace_scope(project, access_mode))
+    try:
+        data_result = await tool.execute(
+            **_publish_args(
+                source_dir=str(workspace / "acquire-app"),
+                data_path=str(workspace / "deals.json"),
+            )
+        )
+        relative_result = await tool.execute(
+            **_publish_args(source_dir="../acquire-app", data_path="../deals.json")
+        )
+    finally:
+        reset_workspace_scope(token)
+
+    for result in (data_result, relative_result):
+        assert str(result).startswith("Error:")
+        assert "outside the workspace" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_turn_scope_is_the_base_for_relative_paths(tmp_path: Path) -> None:
+    """Relative paths resolve against the turn's project, like the file tools."""
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    workspace = _workspace(tmp_path)
+    project = workspace / "project"
+    (project / "app" / "src").mkdir(parents=True)
+    (project / "app" / "src" / "App.tsx").write_bytes(b"export default () => null")
+    (project / "rows.json").write_bytes(b'{"scoped": true}')
+    token = bind_workspace_scope(build_workspace_scope(project, "restricted"))
+    try:
+        result = await tool.execute(**_publish_args(source_dir="app", data_path="rows.json"))
+    finally:
+        reset_workspace_scope(token)
+
+    assert json.loads(str(result))["status"] == "ready"
+    publish = next(c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL)
+    assert publish["arguments"]["source"] == {"src/App.tsx": "export default () => null"}
+    assert publish["arguments"]["data"] == {"scoped": True}
 
 
 @pytest.mark.asyncio
@@ -873,6 +942,56 @@ async def test_version_missing_from_every_poll_is_reported_as_unconfirmed(
     assert payload["status"] == "queued"
     assert payload["version_id"] == VERSION_ID
     assert "could not be confirmed" in payload["diagnostics"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "publish_text",
+    [
+        "[redacted]",
+        json.dumps({"result": {"version": {"status": "queued"}}}),
+    ],
+)
+async def test_publish_reply_without_a_version_id_never_adopts_another_version(
+    tmp_path: Path, monkeypatch, publish_text: str
+) -> None:
+    """A lost publish reply leaves no ID to match, so nothing may match.
+
+    The registry can redact a whole reply (a title that looks like a bearer
+    token). The poll then shows a newer ready version; reporting that one
+    would tell the model its publish succeeded when it may have failed.
+    """
+    newer = {"version_id": PREVIOUS_VERSION_ID, "status": "ready"}
+    session = _RecordingSession(
+        publish_text=publish_text,
+        poll_result={
+            "app": {"app_id": "app_" + "c" * 32},
+            "current_version": newer,
+            "versions": [newer],
+        },
+    )
+    registry = _connector_registry(session)
+    tool = _make_tool(tmp_path, registry=registry)
+    _workspace(tmp_path)
+
+    async def fake_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("nanobot.agent.tools.work_app_publish.asyncio.sleep", fake_sleep)
+    result = await tool.execute(**_publish_args())
+
+    payload = json.loads(str(result))
+    assert payload["status"] != "ready"
+    assert payload["version_id"] == ""
+    assert "could not be confirmed" in payload["diagnostics"]
+
+
+def test_poll_entry_without_an_id_is_not_the_published_version() -> None:
+    from nanobot.agent.tools.work_app_publish import _extract_build_state
+
+    poll = _envelope({"versions": [{"status": "ready"}], "current_version": {"status": "ready"}})
+    assert _extract_build_state(poll, VERSION_ID) is None
+    assert _extract_build_state(poll, "") is None
 
 
 @pytest.mark.asyncio
