@@ -24,6 +24,17 @@ MCP tools are located by ``_original_name`` (``work_app_update`` /
 ``schedule_work`` uses for ``work_schedule_create`` (SR-23), and called
 through the registry so the wrapper's ``ziggy.dev/idempotency_key`` meta and
 reconnect handling apply unchanged.
+
+Wire shapes (checked against the connector, not assumed):
+
+* the MCP input schema is closed (``additionalProperties: false``) and takes
+  the interactions as *flat* fields (``feedback_action_id``,
+  ``feedback_allow_comment``, ``open_url_action_id``, ``open_url_field``);
+  an ``actions`` array is rejected outright;
+* every reply is ``{"security_notice": ..., "result": {...}}``. ``create``
+  carries ``result.app.app_id`` and ``result.version``; ``update`` carries
+  ``result.version``; ``poll`` carries ``result.versions`` (newest first)
+  and no ``version`` key.
 """
 
 from __future__ import annotations
@@ -31,6 +42,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -104,7 +117,7 @@ _PARAMETERS = tool_parameters_schema(
     ),
     open_url_field=StringSchema(
         "Data field (dot path, e.g. deals.*.url) the open_url action may open. "
-        "Repeatable; required when open_url_action_id is set."
+        "Required when open_url_action_id is set."
     ),
     required=["title", "source_dir", "data_path"],
     description=(
@@ -163,23 +176,21 @@ class WorkAppPublishTool(Tool):
         feedback_action_id: str | None = None,
         feedback_allow_comment: bool = False,
         open_url_action_id: str | None = None,
-        open_url_field: str | list[str] | None = None,
+        open_url_field: str | None = None,
         **_: Any,
     ) -> str:
         try:
             source, source_bytes = self._collect_source(source_dir)
             data_bytes = self._read_data(data_path)
-            actions = self._build_actions(
+            actions = _action_arguments(
                 feedback_action_id=feedback_action_id,
                 feedback_allow_comment=bool(feedback_allow_comment),
                 open_url_action_id=open_url_action_id,
                 open_url_field=open_url_field,
-                data_bytes=data_bytes,
             )
         except WorkAppPublishError as exc:
             return ToolResult.error(f"Error: {exc}")
 
-        idempotency_key = f"wap-{hashlib.sha256(source_bytes + data_bytes).hexdigest()[:32]}"
         clean_title = " ".join((title or "").split())
         if not clean_title:
             return ToolResult.error("Error: title is required.")
@@ -190,15 +201,7 @@ class WorkAppPublishTool(Tool):
             tool = self._find_connector_tool(WORK_APP_UPDATE_TOOL)
             if tool is None:
                 return self._missing_connector_error(WORK_APP_UPDATE_TOOL)
-            arguments: dict[str, Any] = {
-                "app_id": app_id,
-                "title": clean_title,
-                "source": source,
-                "data": data_object(data_bytes),
-                "idempotency_key": idempotency_key,
-            }
-            if actions:
-                arguments["actions"] = actions
+            arguments: dict[str, Any] = {"app_id": app_id}
         else:
             tool = self._find_connector_tool(WORK_APP_CREATE_TOOL)
             if tool is None:
@@ -209,16 +212,19 @@ class WorkAppPublishTool(Tool):
                 return ToolResult.error(
                     "Error: workflow_ref and name are required when app_id is omitted."
                 )
-            arguments = {
-                "workflow_ref": workflow_ref,
-                "name": app_name,
-                "title": clean_title,
-                "source": source,
-                "data": data_object(data_bytes),
-                "idempotency_key": idempotency_key,
-            }
-            if actions:
-                arguments["actions"] = actions
+            arguments = {"workflow_ref": workflow_ref, "name": app_name}
+
+        arguments["title"] = clean_title
+        arguments.update(actions)
+        # ziggy-work keys idempotency per tenant and answers 409 when one key
+        # arrives with a different request, so the key covers the whole
+        # request (target, title, interactions), not only the file bytes:
+        # the same bytes under a new title or for another app are a new
+        # operation, and an identical retry replays the recorded version.
+        idempotency_key = idempotency_key_for(source_bytes, data_bytes, arguments)
+        arguments["source"] = source
+        arguments["data"] = data_object(data_bytes)
+        arguments["idempotency_key"] = idempotency_key
 
         result = await self._call_connector(tool, arguments)
         if isinstance(result, ToolResult) and result.is_error:
@@ -248,7 +254,12 @@ class WorkAppPublishTool(Tool):
         try:
             # allowed_dir pins the boundary to the workspace itself: the tool
             # must never widen to media dirs or other extra roots.
-            root = resolve_workspace_path(source_dir, self._workspace, allowed_dir=self._workspace)
+            root = resolve_workspace_path(
+                source_dir,
+                self._workspace,
+                allowed_dir=self._workspace,
+                include_media_dir=False,
+            )
         except Exception as exc:
             raise WorkAppPublishError(
                 f"source_dir is outside the workspace or cannot be resolved: {source_dir}"
@@ -256,38 +267,46 @@ class WorkAppPublishTool(Tool):
         if not root.is_dir():
             raise WorkAppPublishError(f"source_dir is not a directory: {source_dir}")
 
+        workspace_root = self._workspace.resolve(strict=False)
         collected: list[tuple[str, bytes]] = []
         total = 0
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            relative = path.relative_to(root).as_posix()
-            if not relative.startswith("src/"):
-                continue
-            if path.suffix.lower() not in SOURCE_EXTENSIONS:
-                continue
-            try:
-                payload = path.read_bytes()
-            except OSError as exc:
-                raise WorkAppPublishError(f"could not read {relative}: {exc}") from exc
-            # Mirrors the connector's per-entry accounting: name + contents.
-            entry_bytes = len(relative.encode("utf-8")) + len(payload)
-            total += entry_bytes
-            if total > MAX_SOURCE_BYTES:
-                raise WorkAppPublishError(
-                    f"source exceeds the 512 KiB limit (collected {total} bytes)."
+        src_root = root / "src"
+        if src_root.is_symlink():
+            raise WorkAppPublishError("src must be a real directory, not a symlink.")
+        # os.walk never descends into symlinked directories (followlinks is
+        # off), and every leaf is opened with O_NOFOLLOW, so a link planted in
+        # the workspace cannot pull a file from outside it into the app.
+        for directory, subdirectories, filenames in os.walk(src_root):
+            subdirectories.sort()
+            for filename in sorted(filenames):
+                path = Path(directory) / filename
+                if path.suffix.lower() not in SOURCE_EXTENSIONS:
+                    continue
+                relative = path.relative_to(root).as_posix()
+                if len(collected) >= MAX_SOURCE_FILES:
+                    raise WorkAppPublishError(
+                        f"source exceeds the {MAX_SOURCE_FILES}-file limit."
+                    )
+                # Mirrors the connector's per-entry accounting: name + contents.
+                name_bytes = len(relative.encode("utf-8"))
+                payload = _read_regular_file(
+                    path,
+                    workspace_root,
+                    limit=MAX_SOURCE_BYTES - total - name_bytes,
+                    label=relative,
+                    too_large="source exceeds the 512 KiB limit.",
                 )
-            collected.append((relative, payload))
-            if len(collected) > MAX_SOURCE_FILES:
-                raise WorkAppPublishError(
-                    f"source exceeds the {MAX_SOURCE_FILES}-file limit."
-                )
+                total += name_bytes + len(payload)
+                collected.append((relative, payload))
         if not collected:
             raise WorkAppPublishError(
                 f"no source files found under {source_dir}/src "
                 f"(looked for {', '.join(sorted(SOURCE_EXTENSIONS))} files)."
             )
-        payload_map = {relative: payload.decode("utf-8") for relative, payload in collected}
+        try:
+            payload_map = {relative: payload.decode("utf-8") for relative, payload in collected}
+        except UnicodeDecodeError as exc:
+            raise WorkAppPublishError("source files must be UTF-8 text.") from exc
         # Hash the canonical wire form so the key depends only on what would be
         # sent, not on filesystem order.
         canonical = json.dumps(
@@ -300,54 +319,28 @@ class WorkAppPublishTool(Tool):
         if not data_path.strip():
             raise WorkAppPublishError("data_path is required.")
         try:
-            resolved = resolve_workspace_path(data_path, self._workspace, allowed_dir=self._workspace)
+            resolved = resolve_workspace_path(
+                data_path,
+                self._workspace,
+                allowed_dir=self._workspace,
+                include_media_dir=False,
+            )
         except Exception as exc:
             raise WorkAppPublishError(
                 f"data_path is outside the workspace or cannot be resolved: {data_path}"
             ) from exc
         if not resolved.is_file():
             raise WorkAppPublishError(f"data_path is not a file: {data_path}")
-        try:
-            payload = resolved.read_bytes()
-        except OSError as exc:
-            raise WorkAppPublishError(f"could not read data file: {exc}") from exc
-        if len(payload) > MAX_DATA_BYTES:
-            raise WorkAppPublishError(
-                f"data exceeds the 2 MiB limit ({len(payload)} bytes)."
-            )
+        payload = _read_regular_file(
+            resolved,
+            self._workspace.resolve(strict=False),
+            limit=MAX_DATA_BYTES,
+            label="data file",
+            too_large="data exceeds the 2 MiB limit.",
+        )
         if not _is_json_object(payload):
             raise WorkAppPublishError("data must be a JSON object (top-level {}).")
         return payload
-
-    def _build_actions(
-        self,
-        *,
-        feedback_action_id: str | None,
-        feedback_allow_comment: bool,
-        open_url_action_id: str | None,
-        open_url_field: str | list[str] | None,
-        data_bytes: bytes,
-    ) -> list[dict[str, Any]]:
-        """Build the connector's ``actions`` array from the optional inputs."""
-        actions: list[dict[str, Any]] = []
-        if feedback_action_id:
-            actions.append({
-                "id": feedback_action_id.strip(),
-                "kind": "feedback",
-                "allow_comment": bool(feedback_allow_comment),
-            })
-        if open_url_action_id:
-            fields = _normalize_open_url_fields(open_url_field)
-            if not fields:
-                raise WorkAppPublishError(
-                    "open_url_field is required when open_url_action_id is set."
-                )
-            actions.append({
-                "id": open_url_action_id.strip(),
-                "kind": "open_url",
-                "allowed_url_fields": fields,
-            })
-        return actions
 
     # -- connector plumbing ----------------------------------------------------
 
@@ -392,14 +385,14 @@ class WorkAppPublishTool(Tool):
                 f"'{WORK_APP_POLL_TOOL}' connector tool is registered to check the "
                 f"build. app_id: {app_id}. Connector reply: {str(publish_result)[:300]}"
             )
-        status = "unknown"
-        version_id = ""
-        diagnostics = ""
+        status, version_id, diagnostics = _version_fields(
+            _reply_body(publish_result).get("version"), "unknown"
+        )
         for attempt in range(POLL_ATTEMPTS):
             poll_result = await self._call_connector(poll_tool, {"app_id": app_id})
-            status, version_id, diagnostics = _extract_build_state(
-                poll_result, publish_result
-            )
+            polled = _extract_build_state(poll_result, version_id)
+            if polled is not None:
+                status, version_id, diagnostics = polled
             if status in _TERMINAL_BUILD_STATES:
                 break
             if attempt < POLL_ATTEMPTS - 1:
@@ -441,36 +434,116 @@ def _is_json_object(payload: bytes) -> bool:
     return isinstance(parsed, dict)
 
 
-def _normalize_open_url_fields(value: str | list[str] | None) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        value = [value]
-    fields: list[str] = []
-    for item in value:
-        cleaned = str(item).strip()
-        if cleaned and cleaned not in fields:
-            fields.append(cleaned)
-    return fields
+def _read_regular_file(
+    path: Path,
+    workspace_root: Path,
+    *,
+    limit: int,
+    label: str,
+    too_large: str,
+) -> bytes:
+    """Read one regular file inside *workspace_root*, at most *limit* bytes.
+
+    The leaf is opened with ``O_NOFOLLOW`` and its parent directory must
+    resolve inside the workspace, so neither a symlinked file nor a symlinked
+    directory can redirect the read to another tenant's files or the host.
+    The read is bounded, so an oversize file is refused without loading it.
+    """
+    try:
+        path.parent.resolve(strict=True).relative_to(workspace_root)
+    except (OSError, ValueError) as exc:
+        raise WorkAppPublishError(f"{label} is outside the workspace.") from exc
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise WorkAppPublishError(
+            f"could not read {label}: symlinks and special files are not published."
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise WorkAppPublishError(f"{label} is not a regular file.")
+        if limit < 0 or info.st_size > limit:
+            raise WorkAppPublishError(too_large)
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining:
+            chunk = os.read(fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError as exc:
+        raise WorkAppPublishError(f"could not read {label}: {exc}") from exc
+    finally:
+        os.close(fd)
+    payload = b"".join(chunks)
+    if len(payload) > limit:
+        raise WorkAppPublishError(too_large)
+    return payload
+
+
+def _action_arguments(
+    *,
+    feedback_action_id: str | None,
+    feedback_allow_comment: bool,
+    open_url_action_id: str | None,
+    open_url_field: str | None,
+) -> dict[str, Any]:
+    """Build the connector's flat interaction fields from the optional inputs.
+
+    The connector's MCP schema is closed and has no ``actions`` array: it
+    takes these four fields and builds the declarations itself.
+    """
+    arguments: dict[str, Any] = {}
+    feedback_id = (feedback_action_id or "").strip()
+    if feedback_id:
+        arguments["feedback_action_id"] = feedback_id
+        if feedback_allow_comment:
+            arguments["feedback_allow_comment"] = True
+    elif feedback_allow_comment:
+        raise WorkAppPublishError("feedback_allow_comment requires feedback_action_id.")
+    open_url_id = (open_url_action_id or "").strip()
+    field = (open_url_field or "").strip() if isinstance(open_url_field, str) else ""
+    if bool(open_url_id) != bool(field):
+        raise WorkAppPublishError(
+            "open_url_action_id and open_url_field must be provided together."
+        )
+    if open_url_id:
+        arguments["open_url_action_id"] = open_url_id
+        arguments["open_url_field"] = field
+    return arguments
+
+
+def _reply_body(reply: Any) -> dict[str, Any]:
+    """Return the ``result`` object of a connector reply, or ``{}``.
+
+    Replies are ``{"security_notice": ..., "result": {...}}``; a bare object
+    (no envelope) is accepted too so a connector change cannot hide the build
+    state.
+    """
+    try:
+        parsed: Any = json.loads(str(reply))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    mapping = cast(dict[str, Any], parsed)
+    body: Any = mapping.get("result")
+    if isinstance(body, dict):
+        return cast(dict[str, Any], body)
+    return mapping
 
 
 def _extract_app_id(result: Any) -> str:
-    """Pull ``app_id`` out of the connector's structured reply."""
-    try:
-        parsed: Any = json.loads(str(result))
-    except (TypeError, ValueError):
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-    mapping = cast(dict[str, Any], parsed)
-    app: Any = mapping.get("app")
-    if isinstance(app, dict):
-        candidate = cast(dict[str, Any], app).get("app_id")
-        if isinstance(candidate, str) and candidate.startswith("app_"):
-            return candidate
-    candidate = mapping.get("app_id")
-    if isinstance(candidate, str) and candidate.startswith("app_"):
-        return candidate
+    """Pull ``app_id`` out of the connector's ``work_app_create`` reply."""
+    body = _reply_body(result)
+    for holder in (body.get("app"), body.get("version"), body):
+        if isinstance(holder, dict):
+            candidate = cast(dict[str, Any], holder).get("app_id")
+            if isinstance(candidate, str) and candidate.startswith("app_"):
+                return candidate
     return ""
 
 
@@ -485,35 +558,49 @@ def _version_fields(version: Any, default_status: str) -> tuple[str, str, str]:
     return status, version_id, diagnostics
 
 
-def _extract_build_state(poll_result: Any, fallback: Any) -> tuple[str, str, str]:
-    """Extract ``(status, version_id, diagnostics)`` from a poll reply.
+def _extract_build_state(poll_result: Any, version_id: str) -> tuple[str, str, str] | None:
+    """Extract ``(status, version_id, diagnostics)`` for the published version.
 
-    Falls back to the publish reply's own ``version.status`` while the first
-    polls still report a queued build the connector has not yet surfaced.
+    ``work_app_poll`` returns the app with its recent ``versions`` (newest
+    first). The published version is matched by ID: the app's selected
+    version is the wrong one to read, because a failed build leaves the last
+    healthy version selected. Returns ``None`` when the reply does not show
+    the version (an error reply, or a version no longer in the recent list).
     """
-    try:
-        parsed: Any = json.loads(str(poll_result))
-    except (TypeError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict):
-        status, version_id, diagnostics = _version_fields(
-            cast(dict[str, Any], parsed).get("version"), ""
-        )
-        if status:
-            return status, version_id, diagnostics
-    # The publish reply carries the queued version; use it until poll agrees.
-    try:
-        published: Any = json.loads(str(fallback))
-    except (TypeError, ValueError):
-        published = None
-    if isinstance(published, dict):
-        status, version_id, diagnostics = _version_fields(
-            cast(dict[str, Any], published).get("version"), "unknown"
-        )
-        return status, version_id, diagnostics
-    return "unknown", "", ""
+    body = _reply_body(poll_result)
+    versions: Any = body.get("versions")
+    candidates: list[Any] = list(cast(list[Any], versions)) if isinstance(versions, list) else []
+    single: Any = body.get("version")
+    if isinstance(single, dict):
+        candidates.append(single)
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        status, candidate_id, diagnostics = _version_fields(candidate, "")
+        if not status:
+            continue
+        if version_id and candidate_id and candidate_id != version_id:
+            continue
+        return status, candidate_id or version_id, diagnostics
+    return None
 
 
-def idempotency_key_for(source_bytes: bytes, data_bytes: bytes) -> str:
-    """``wap-<sha256(source bytes + data bytes)[:32]>`` per the issue contract."""
-    return f"wap-{hashlib.sha256(source_bytes + data_bytes).hexdigest()[:32]}"
+def idempotency_key_for(
+    source_bytes: bytes,
+    data_bytes: bytes,
+    request: dict[str, Any] | None = None,
+) -> str:
+    """``wap-<sha256(source bytes + data bytes [+ request])[:32]>``.
+
+    *request* is the rest of the connector call (target app, title,
+    interaction fields). It is part of the key because ziggy-work rejects one
+    key reused for a different request with a 409.
+    """
+    digest = hashlib.sha256(source_bytes + data_bytes)
+    if request:
+        digest.update(
+            json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+    return f"wap-{digest.hexdigest()[:32]}"
