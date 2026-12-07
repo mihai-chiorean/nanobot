@@ -66,25 +66,277 @@ def _session_with_exchange(
 # clean_generated_title guards -------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("Can you help me with ATR", ""),
-        ("Could you look at this?", ""),
-        ("Help me write a parser", ""),
-        ("Please review the diff", ""),
-        ("I need a new keyboard", ""),
-        ("I want to debug ziggy", ""),
-        ("How do I deploy wendy", ""),
-        ("How to cross-compile Swift", ""),
-        ("Question about the ATR deal", ""),
-        ("Request for quarterly numbers", ""),
-        ("ATR acquisition diligence.", "ATR acquisition diligence"),
-        ("\"ATR acquisition diligence.\"", "ATR acquisition diligence"),
-    ],
-)
-def test_clean_generated_title_rejects_request_shaped_titles(raw: str, expected: str) -> None:
-    assert clean_generated_title(raw) == expected
+_REQUEST_SHAPED = [
+    "Can you help me with ATR",
+    "can you help me work through the ATR deal diligence",
+    "Could you look at this?",
+    "Help me write a parser",
+    "Help with Berkeley permit lookup",
+    "Please review the diff",
+    "I need a new keyboard",
+    "I want to debug ziggy",
+    "How do I deploy wendy",
+    "How to cross-compile Swift",
+    "Question about the ATR deal",
+    "Request for quarterly numbers",
+    "Working through the diligence checklist for the ATR acquisition deal together",
+]
+
+_SUBJECT_SHAPED = [
+    ("ATR acquisition diligence.", "ATR acquisition diligence"),
+    ("\"ATR acquisition diligence.\"", "ATR acquisition diligence"),
+    ("Title: Jetson flash pipeline", "Jetson flash pipeline"),
+    # Whole-word matching: these start with a guarded prefix but are subjects.
+    ("Helpdesk migration plan", "Helpdesk migration plan"),
+    ("Requests library upgrade", "Requests library upgrade"),
+    ("Questionnaire design for testers", "Questionnaire design for testers"),
+    ("Pleasanton listing comps", "Pleasanton listing comps"),
+    ("Diligência da aquisição ATR", "Diligência da aquisição ATR"),
+]
+
+
+async def _generate(tmp_path, content: str, key: str = "websocket:abc"):
+    sessions = SessionManager(tmp_path)
+    provider = _FakeTitleProvider(content)
+    session = _session_with_exchange(sessions, key)
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key=key,
+        provider=provider,  # type: ignore[arg-type]
+        model="test-model",
+    )
+    return generated, session, provider, sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", _REQUEST_SHAPED)
+async def test_request_shaped_model_output_is_not_stored(tmp_path, raw: str) -> None:
+    generated, session, provider, _ = await _generate(tmp_path, raw)
+
+    assert len(provider.calls) == 1
+    assert generated is False
+    assert "title" not in session.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("raw", "expected"), _SUBJECT_SHAPED)
+async def test_subject_shaped_model_output_is_stored(tmp_path, raw: str, expected: str) -> None:
+    generated, session, _, _ = await _generate(tmp_path, raw)
+
+    assert generated is True
+    assert session.metadata["title"] == expected
+
+
+def test_clean_generated_title_only_sanitizes() -> None:
+    """The request guard applies to model output, not to this shared sanitizer:
+    forking reuses it for a title the user already had."""
+    assert clean_generated_title("How to bake sourdough.") == "How to bake sourdough"
+
+
+@pytest.mark.asyncio
+async def test_existing_request_shaped_title_is_kept_without_a_model_call(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    provider = _FakeTitleProvider("ATR acquisition diligence")
+    session = _session_with_exchange(
+        sessions, "websocket:legacy", metadata={"title": "How to bake sourdough"}
+    )
+
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key="websocket:legacy",
+        provider=provider,  # type: ignore[arg-type]
+        model="test-model",
+    )
+
+    assert generated is False
+    assert provider.calls == []
+    assert session.metadata["title"] == "How to bake sourdough"
+
+
+@pytest.mark.asyncio
+async def test_rejected_titles_stop_costing_a_call_after_three_turns(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    provider = _FakeTitleProvider("Can you help me with ATR")
+    session = _session_with_exchange(sessions, "websocket:abc")
+
+    for _ in range(6):
+        generated = await maybe_generate_webui_title(
+            sessions=sessions,
+            session_key="websocket:abc",
+            provider=provider,  # type: ignore[arg-type]
+            model="test-model",
+        )
+        assert generated is False
+
+    assert len(provider.calls) == 3
+    assert "title" not in session.metadata
+
+
+@pytest.mark.asyncio
+async def test_usable_title_after_a_rejection_is_stored(tmp_path) -> None:
+    generated, session, provider, sessions = await _generate(tmp_path, "Help me with ATR")
+    assert generated is False
+
+    provider.content = "ATR acquisition diligence"
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key="websocket:abc",
+        provider=provider,  # type: ignore[arg-type]
+        model="test-model",
+    )
+
+    assert generated is True
+    assert session.metadata["title"] == "ATR acquisition diligence"
+    assert "title_generation_attempts" not in session.metadata
+
+
+@pytest.mark.asyncio
+async def test_rename_during_generation_is_not_overwritten(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    session = _session_with_exchange(sessions, "websocket:abc")
+
+    class _RenamedMeanwhile(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            # The owner renames the chat while the title call is in flight.
+            assert sessions.set_session_title("websocket:abc", "Board agenda") == "updated"
+            return await super().chat_stream_with_retry(messages, **kwargs)
+
+    provider = _RenamedMeanwhile("ATR acquisition diligence")
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key="websocket:abc",
+        provider=provider,  # type: ignore[arg-type]
+        model="test-model",
+    )
+
+    assert generated is False
+    assert len(provider.calls) == 1
+    assert sessions.get_or_create("websocket:abc").metadata["title"] == "Board agenda"
+    assert session.metadata.get("title_user_defined") is True
+
+
+@pytest.mark.asyncio
+async def test_delete_during_generation_does_not_recreate_the_chat(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    _session_with_exchange(sessions, "websocket:abc")
+
+    class _DeletedMeanwhile(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            assert sessions.delete_session("websocket:abc") is True
+            return await super().chat_stream_with_retry(messages, **kwargs)
+
+    for content in ("ATR acquisition diligence", "Can you help me with ATR"):
+        _session_with_exchange(sessions, "websocket:abc")
+        await maybe_generate_webui_title(
+            sessions=sessions,
+            session_key="websocket:abc",
+            provider=_DeletedMeanwhile(content),  # type: ignore[arg-type]
+            model="test-model",
+        )
+        assert sessions.read_session_file("websocket:abc") is None
+
+
+@pytest.mark.asyncio
+async def test_overlapping_rejections_add_up(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    session = _session_with_exchange(sessions, "websocket:abc")
+    release = asyncio.Event()
+
+    class _Held(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            await release.wait()
+            return await super().chat_stream_with_retry(messages, **kwargs)
+
+    provider = _Held("Can you help me with ATR")
+    calls = [
+        asyncio.create_task(
+            maybe_generate_webui_title(
+                sessions=sessions,
+                session_key="websocket:abc",
+                provider=provider,  # type: ignore[arg-type]
+                model="test-model",
+            )
+        )
+        for _ in range(2)
+    ]
+    await asyncio.sleep(0)
+    release.set()
+    assert await asyncio.gather(*calls) == [False, False]
+
+    assert session.metadata["title_generation_attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_reload_then_rename_during_generation_is_not_overwritten(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    _session_with_exchange(sessions, "websocket:abc")
+
+    class _ReloadedAndRenamed(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            # Compaction drops the cached object; the rename lands on a new one.
+            sessions.invalidate("websocket:abc")
+            assert sessions.set_session_title("websocket:abc", "Board agenda") == "updated"
+            return await super().chat_stream_with_retry(messages, **kwargs)
+
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key="websocket:abc",
+        provider=_ReloadedAndRenamed("ATR acquisition diligence"),  # type: ignore[arg-type]
+        model="test-model",
+    )
+
+    assert generated is False
+    sessions.invalidate("websocket:abc")
+    assert sessions.get_or_create("websocket:abc").metadata["title"] == "Board agenda"
+
+
+@pytest.mark.asyncio
+async def test_fork_of_a_renamed_chat_gets_its_own_generated_title(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    _session_with_exchange(sessions, "websocket:abc")
+    assert sessions.set_session_title("websocket:abc", "Board agenda") == "updated"
+    forked = sessions.fork_session_before_user_index("websocket:abc", "websocket:fork", 1)
+    assert forked is not None
+    assert "title" not in forked.metadata
+    forked.add_message("user", "now the Meridian term sheet")
+    sessions.save(forked)
+
+    generated = await maybe_generate_webui_title(
+        sessions=sessions,
+        session_key="websocket:fork",
+        provider=_FakeTitleProvider("Meridian term sheet"),  # type: ignore[arg-type]
+        model="test-model",
+    )
+
+    assert generated is True
+    assert sessions.get_or_create("websocket:fork").metadata["title"] == "Meridian term sheet"
+
+
+@pytest.mark.asyncio
+async def test_provider_outage_does_not_count_as_an_attempt(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    session = _session_with_exchange(sessions, "websocket:abc")
+
+    class _Down(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            self.calls.append(messages)
+            return LLMResponse(content="Error: connection refused", finish_reason="error")
+
+    class _Raises(_FakeTitleProvider):
+        async def chat_stream_with_retry(self, messages, **kwargs):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    for provider in (_Down(""), _Raises("")):
+        generated = await maybe_generate_webui_title(
+            sessions=sessions,
+            session_key="websocket:abc",
+            provider=provider,  # type: ignore[arg-type]
+            model="test-model",
+        )
+        assert generated is False
+
+    assert "title" not in session.metadata
+    assert "title_generation_attempts" not in session.metadata
 
 
 def test_title_max_chars_is_48() -> None:
