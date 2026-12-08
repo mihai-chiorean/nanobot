@@ -270,7 +270,7 @@ class ScheduleWorkTool(Tool):
                 )
             )
 
-        session_key, channel, chat_id, request_metadata = self._request_route()
+        _session_key, channel, chat_id, request_metadata = self._request_route()
         if not channel or not chat_id:
             return ToolResult.error("Error: no session context (channel/chat_id)")
         plan = {
@@ -300,10 +300,6 @@ class ScheduleWorkTool(Tool):
             schedule=schedule,
             title=title,
             label=label,
-            deliverable=deliverable,
-            session_key=session_key,
-            channel=channel,
-            chat_id=chat_id,
             request_metadata=request_metadata,
         )
 
@@ -316,17 +312,13 @@ class ScheduleWorkTool(Tool):
         schedule: CronSchedule,
         title: str,
         label: str,
-        deliverable: str,
-        session_key: str,
-        channel: str,
-        chat_id: str,
         request_metadata: dict[str, Any],
     ) -> str:
         """Create the schedule in ziggy-work through the connector tool.
 
-        Nothing is written to the runtime-local cron store; the connector call
-        happens before any Work-store write so a missing or failing connector
-        leaves the runtime untouched.
+        Nothing is written to the runtime: no cron job, no Work-store task.
+        The ziggy-work reconciler would import a local "scheduled_plan" task
+        as a second, never-running shadow of the real schedule (MIT-2272).
         """
         connector = self._find_work_schedule_connector()
         if connector is None or self._tool_registry is None:
@@ -353,50 +345,17 @@ class ScheduleWorkTool(Tool):
                 "Error: ziggy-work rejected the schedule: "
                 f"{str(result)[:500]} Nothing was scheduled."
             )
-        # From here on the schedule exists in ziggy-work. A local bookkeeping
-        # failure must never read as "not scheduled": a retry in a new turn
-        # carries a new idempotency key and would create a second schedule.
+        # From here on the schedule exists in ziggy-work. No runtime-local plan
+        # task is written: the ziggy-work reconciler would import it as a
+        # second, never-running shadow of the real schedule (MIT-2272).
         schedule_id = self._connector_schedule_id(result)
-        scheduled = f"Scheduled Work plan '{title}' in ziggy-work via {connector.name}"
+        scheduled = f"Scheduled Work plan '{title}' in ziggy-work"
         if schedule_id:
             scheduled += f" (schedule id: {schedule_id})"
-        try:
-            plan_task_id = await self._record_plan_task(
-                plan=plan,
-                title=title,
-                instructions=plan["instructions"],
-                label=label,
-                deliverable=deliverable,
-                session_key=session_key,
-                chat_id=chat_id,
-            )
-            await self._work_store.run_io(
-                self._work_store.append_event,
-                plan_task_id,
-                "schedule.created",
-                {
-                    "connector_tool": connector.name,
-                    "schedule": plan["schedule"],
-                    "schedule_id": schedule_id,
-                    "connector_response": str(result)[:500],
-                },
-                actor="planner",
-            )
-            await self._work_store.run_io(
-                self._work_store.update_status,
-                plan_task_id,
-                "scheduled",
-                result_summary=f"Scheduled in ziggy-work: {label}. Deliverable: {deliverable}.",
-            )
-        except Exception as exc:
-            logger.exception("schedule created in ziggy-work but the local plan record failed")
-            return (
-                f"{scheduled}. Schedule: {label}. The schedule exists in ziggy-work; "
-                "do not create it again. Recording the local Work plan failed "
-                f"({type(exc).__name__}: {str(exc)[:200]}), so it may be missing "
-                "from the Work tab; work_schedule_list shows the schedule."
-            )
-        return f"{scheduled}. Plan task: {plan_task_id}. Schedule: {label}."
+        return (
+            f"{scheduled}. Schedule: {label}. Each run's result appears in the "
+            "Inbox and in Automations."
+        )
 
     @staticmethod
     def _connector_schedule_id(result: Any) -> str | None:
@@ -496,48 +455,6 @@ class ScheduleWorkTool(Tool):
             return result.is_error
         text = str(result)
         return text.startswith("Error") or text.startswith("(MCP")
-
-    async def _record_plan_task(
-        self,
-        *,
-        plan: dict[str, Any],
-        title: str,
-        instructions: str,
-        label: str,
-        deliverable: str,
-        session_key: str,
-        chat_id: str,
-    ) -> str:
-        """Create the runtime-local scheduled-plan Work task with its plan event
-        and ``work-plan.md`` artifact. Returns the plan task id."""
-        plan_task = await self._work_store.run_io(
-            self._work_store.create_task,
-            session_key=session_key,
-            chat_id=chat_id,
-            content=instructions,
-            mode="scheduled_plan",
-            title=title,
-            model=self._model_name,
-            status="scheduled",
-        )
-        plan_task_id = str(plan_task["task_id"])
-        await self._work_store.run_io(
-            self._work_store.append_event,
-            plan_task_id,
-            "plan.created",
-            {"plan": plan},
-            actor="planner",
-        )
-        await self._work_store.run_io(
-            self._work_store.add_artifact,
-            plan_task_id,
-            name="work-plan.md",
-            kind="markdown",
-            content=self._format_plan_markdown(plan),
-            summary=f"{label}; {deliverable}",
-        )
-        return plan_task_id
-
 
     @staticmethod
     def _clean(value: str | None, limit: int) -> str:
@@ -710,24 +627,4 @@ class ScheduleWorkTool(Tool):
             f"Success: {success_criteria}\nTools: {tools}\n"
             f"Assumptions: {assumption_text}\nContext confidence: {context_confidence}%\n"
             f"Risk: {risk_level} - {notes}"
-        )
-
-    @staticmethod
-    def _format_plan_markdown(plan: dict[str, Any]) -> str:
-        tools = ", ".join(plan.get("tools_needed") or []) or "None declared"
-        assumptions = "\n".join(
-            f"- {item}" for item in plan.get("assumptions") or []
-        ) or "None"
-        return (
-            f"# {plan['title']}\n\n## Goal\n{plan['goal']}\n\n"
-            f"## Schedule\n{plan['schedule']['label']}\n\n"
-            f"## Deliverable\n{plan['deliverable']}\n\n"
-            f"## Delivery\n{plan['delivery']}\n\n"
-            f"## Success Criteria\n{plan['success_criteria']}\n\n"
-            f"## Assumptions\n{assumptions}\n\n"
-            f"## Context Confidence\n{plan['context_confidence']}%\n\n"
-            f"## Tools\n{tools}\n\n"
-            f"## Risk\n{plan['risk_level']}: {plan.get('risk_notes') or 'No notes'}\n\n"
-            f"## Instructions\n{plan['instructions']}\n\n## JSON\n```json\n"
-            f"{json.dumps(plan, indent=2, ensure_ascii=False)}\n```\n"
         )
