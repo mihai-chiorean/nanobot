@@ -20,6 +20,7 @@ from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.base import Tool
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.channels.manager import ChannelManager
 from nanobot.channels.websocket.chat_inbox import ChatInboxStore
 from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
@@ -80,7 +81,7 @@ class _Rig:
     async def pump(self) -> None:
         """Deliver everything queued for the channel, as ChannelManager does."""
         while self.loop.bus.outbound_size:
-            await self.channel.send(await self.loop.bus.consume_outbound())
+            await ChannelManager._send_once(self.channel, await self.loop.bus.consume_outbound())
 
     def frames(self, event: str | None = None) -> list[dict[str, Any]]:
         sent = [json.loads(call.args[0]) for call in self.socket.send.await_args_list]
@@ -490,3 +491,70 @@ async def test_stop_of_a_queued_recovery_closes_the_interrupted_turn(rig: _Rig, 
     restarted = SessionManager(tmp_path)
     assert PENDING_USER_TURN_KEY not in restarted.get_or_create(KEY).metadata
     assert not RecoveryCoordinator._needs_recovery(restarted.get_or_create(KEY).metadata)
+
+
+def _park_mid_answer(rig: _Rig, chunks: tuple[str, ...] = ("The first half ", "of the answer")) -> asyncio.Event:
+    """Stream part of the answer, then park the model request."""
+    streamed = asyncio.Event()
+
+    async def chat(*, on_content_delta: Any = None, **_: Any) -> LLMResponse:
+        assert on_content_delta is not None
+        for chunk in chunks:
+            await on_content_delta(chunk)
+        streamed.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    rig.provider.chat_stream_with_retry = chat
+    return streamed
+
+
+async def test_stop_mid_answer_keeps_the_streamed_text_in_history(
+    rig: _Rig, tmp_path, monkeypatch,
+) -> None:
+    """A reload after Stop shows what had streamed, under the stopped turn."""
+    # This test reads the whole transcript: give it a directory of its own.
+    webui_dir = tmp_path / "webui"
+    webui_dir.mkdir()
+    monkeypatch.setattr("nanobot.webui.transcript.get_webui_dir", lambda: webui_dir)
+    streamed = _park_mid_answer(rig)
+    rig.loop._enqueue_session_message(rig.accept("write a long answer"))
+    await asyncio.wait_for(streamed.wait(), timeout=5)
+    await rig.pump()
+    assert "".join(frame["text"] for frame in rig.frames("delta")) == "The first half of the answer"
+
+    await rig.stop()
+
+    _assert_one_cancelled_end(rig)
+    # On the wire the stream closes before the turn ends.
+    order = [frame["event"] for frame in rig.frames()]
+    assert order.index("stream_end") < order.index("turn_end")
+
+    # On disk: the closed segment holds the streamed text, before the end.
+    records = [
+        (rec.get("event"), rec.get("turn_id"), rec.get("text"), rec.get("outcome"))
+        for rec in read_transcript_lines(KEY)
+        if rec.get("event") in {"stream_end", "turn_end"}
+    ]
+    assert records == [
+        ("stream_end", TURN, "The first half of the answer", None),
+        ("turn_end", TURN, None, "cancelled"),
+    ]
+
+    # The rows a reloading client reads: the partial answer under the stopped
+    # turn, then the command reply under its own system turn.
+    thread = rig.thread()
+    answers = [
+        (message.get("turnId"), message.get("content"), bool(message.get("isStreaming")))
+        for message in thread["messages"]
+        if message.get("role") == "assistant"
+    ]
+    assert answers[0] == (TURN, "The first half of the answer", False)
+    assert [content for _, content, _ in answers[1:]] == ["Stopped 1 task(s)."]
+    assert answers[1][0].startswith(WEBUI_SYSTEM_COMMAND_TURN_PREFIX)
+    events = rig.thread(projection="events")["events"]
+    assert [
+        (event.get("turn_id"), event.get("text"))
+        for event in events
+        if event.get("event") == "stream_end"
+    ] == [(TURN, "The first half of the answer")]
