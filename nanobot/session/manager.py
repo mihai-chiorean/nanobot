@@ -72,6 +72,8 @@ _FORK_VOLATILE_METADATA_KEYS = {
     "thread_goal",
     "title",
     "title_user_edited",
+    "title_generation_attempts",
+    "title_user_defined",
 }
 _WORKSPACE_STATE_DIR = ".nanobot"
 _WORKSPACE_ID_FILE = "workspace-id"

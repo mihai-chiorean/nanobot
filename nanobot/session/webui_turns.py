@@ -61,9 +61,29 @@ from nanobot.webui.transcript import append_session_message_input
 WEBUI_SESSION_METADATA_KEY = "webui"
 WEBUI_TITLE_METADATA_KEY = "title"
 WEBUI_TITLE_USER_EDITED_METADATA_KEY = "title_user_edited"
-TITLE_MAX_CHARS = 60
+TITLE_MAX_CHARS = 48
 TITLE_GENERATION_MAX_TOKENS = 96
 TITLE_GENERATION_REASONING_EFFORT = "none"
+
+# Generated titles that read like the user's request rather than the chat's
+# subject ("can you help me…", "how to…") are dropped instead of stored.
+_TITLE_REQUEST_PREFIXES = (
+    "can you",
+    "could you",
+    "help",
+    "please",
+    "i need",
+    "i want",
+    "how do i",
+    "how to",
+    "question",
+    "request",
+)
+_TITLE_MAX_WORDS = 8
+# A model that keeps answering with unusable titles must not cost one extra
+# call on every turn of the chat: stop asking after this many bad answers.
+WEBUI_TITLE_ATTEMPTS_METADATA_KEY = "title_generation_attempts"
+TITLE_GENERATION_MAX_ATTEMPTS = 3
 
 # Latest active turn projection per ``chat_id`` (websocket only). It survives browser refresh
 # while the gateway process stays up and is implicitly dropped on restart.
@@ -129,7 +149,45 @@ def mark_webui_session(session: Session, metadata: dict[str, Any]) -> bool:
     return True
 
 
-def clean_generated_title(raw: str | None) -> str:
+def _titleable(session_key: str, metadata: dict[str, Any]) -> bool:
+    """Whether a title may be generated for this session.
+
+    Any websocket-namespace chat qualifies — the ``webui`` opt-in flag is not
+    required because the 2.0 app never sends it. Shared-room sessions are
+    excluded: their titles belong to ziggy-control's mirror.
+    """
+    if not is_webui_session_key(session_key):
+        return False
+    return metadata.get("shared_room") is not True
+
+
+def _title_is_user_owned(session: Session) -> bool:
+    """True once the user named the chat (rename route or legacy WebUI edit)."""
+    return (
+        session.metadata.get(WEBUI_TITLE_USER_EDITED_METADATA_KEY) is True
+        or session.metadata.get("title_user_defined") is True
+    )
+
+
+def _title_attempts(session: Session) -> int:
+    attempts = session.metadata.get(WEBUI_TITLE_ATTEMPTS_METADATA_KEY)
+    if not isinstance(attempts, int) or isinstance(attempts, bool):
+        return 0
+    return attempts
+
+
+def _title_reads_like_request(title: str) -> bool:
+    """Reject titles that restate the request instead of naming the subject."""
+    text = title.casefold()
+    for prefix in _TITLE_REQUEST_PREFIXES:
+        # Whole words only: "Helpdesk migration" and "Requests library
+        # upgrade" are subjects, "Help me migrate" is a request.
+        if text.startswith(prefix) and not text[len(prefix) : len(prefix) + 1].isalnum():
+            return True
+    return len(text.split()) > _TITLE_MAX_WORDS
+
+
+def _sanitize_title(raw: str | None) -> str:
     text = (raw or "").strip()
     if not text:
         return ""
@@ -137,7 +195,11 @@ def clean_generated_title(raw: str | None) -> str:
     text = text.strip().strip("\"'`“”‘’")
     text = strip_think(text)
     text = re.sub(r"\s+", " ", text).strip()
-    text = text.rstrip("。.!！?？,，;；:")
+    return text.rstrip("。.!！?？,，;；:")
+
+
+def clean_generated_title(raw: str | None) -> str:
+    text = _sanitize_title(raw)
     if len(text) > TITLE_MAX_CHARS:
         text = text[: TITLE_MAX_CHARS - 1].rstrip() + "…"
     return text
@@ -215,12 +277,11 @@ async def maybe_generate_webui_title(
         target_session = routed_session
     else:
         target_session = sessions.get_or_create(target_session_key)
-    if (
-        routed_session.metadata.get(WEBUI_SESSION_METADATA_KEY) is not True
-        and target_session.metadata.get(WEBUI_SESSION_METADATA_KEY) is not True
+    if not _titleable(session_key, routed_session.metadata) and not _titleable(
+        target_session.key, target_session.metadata
     ):
         return False
-    if target_session.metadata.get(WEBUI_TITLE_USER_EDITED_METADATA_KEY) is True:
+    if _title_is_user_owned(target_session):
         return False
     current_title = target_session.metadata.get(WEBUI_TITLE_METADATA_KEY)
     if isinstance(current_title, str) and current_title.strip():
@@ -231,6 +292,8 @@ async def maybe_generate_webui_title(
                 sessions.save(target_session)
             return False
         target_session.metadata.pop(WEBUI_TITLE_METADATA_KEY, None)
+    if _title_attempts(target_session) >= TITLE_GENERATION_MAX_ATTEMPTS:
+        return False
 
     if target_is_routed:
         user_text, assistant_text = _title_inputs(routed_session)
@@ -242,13 +305,16 @@ async def maybe_generate_webui_title(
         return False
 
     prompt = (
-        "Generate a concise title for this chat.\n"
+        "Name the subject of this chat for a sidebar.\n"
         "Rules:\n"
-        "- Use the same language as the user when practical.\n"
-        "- 3 to 8 words.\n"
-        "- No quotes.\n"
-        "- No punctuation at the end.\n"
-        "- Return only the title.\n\n"
+        "- 2 to 5 words, a noun phrase, most specific term first (a company, "
+        "product, place, person or acronym from the chat).\n"
+        "- Name the topic, not the request: never start with Help, Question, "
+        "Request, Can you, How to, Please.\n"
+        "- Same language as the user. No quotes. No ending punctuation.\n"
+        "- Return only the title.\n"
+        "Example: \"can you help me work through the ATR deal diligence\" -> "
+        "ATR acquisition diligence\n\n"
         f"User: {truncate_text(user_text, 1_000)}"
     )
     if assistant_text:
@@ -278,14 +344,38 @@ async def maybe_generate_webui_title(
         logger.debug("Failed to generate webui session title for {}", session_key, exc_info=True)
         return False
 
+    # The model call can take seconds; a rename that landed meanwhile wins.
+    # Read the same session object again (the manager hands out one per key):
+    # fetching a fresh one here would recreate a chat deleted meanwhile.
+    # A different cached object means the session was reloaded meanwhile
+    # (compaction); this one is stale, so leave the title to the next turn.
+    cached = sessions.get_cached(target_session.key)
+    if cached is not None and cached is not target_session:
+        return False
+    if _title_is_user_owned(target_session):
+        return False
+    renamed = target_session.metadata.get(WEBUI_TITLE_METADATA_KEY)
+    if isinstance(renamed, str) and renamed.strip():
+        return False
+    # Judge the model's whole answer: truncation would hide an over-long one.
+    rejected = _title_reads_like_request(_sanitize_title(response.content))
     title = clean_generated_title(response.content)
-    if not title or title.lower().startswith("error"):
+    if not title or title.lower().startswith("error") or rejected:
         logger.debug(
             "WebUI title generation returned no usable title for {} (finish_reason={})",
             session_key,
             response.finish_reason,
         )
+        if response.finish_reason != "error":
+            # A provider outage is not the model's answer; only real answers
+            # count towards giving up.
+            # Count from the stored value: overlapping calls must add up.
+            target_session.metadata[WEBUI_TITLE_ATTEMPTS_METADATA_KEY] = (
+                _title_attempts(target_session) + 1
+            )
+            sessions.save(target_session)
         return False
+    target_session.metadata.pop(WEBUI_TITLE_ATTEMPTS_METADATA_KEY, None)
     target_session.metadata[WEBUI_TITLE_METADATA_KEY] = title
     sessions.save(target_session)
     return True
@@ -301,7 +391,9 @@ async def maybe_generate_webui_title_after_turn(
     provider: LLMProvider,
     model: str,
 ) -> bool:
-    if channel != "websocket" or metadata.get(WEBUI_SESSION_METADATA_KEY) is not True:
+    if channel != "websocket" or not _titleable(
+        f"{channel}:{chat_id}", metadata
+    ):
         return False
     origin_session_key = f"{channel}:{chat_id}"
     return await maybe_generate_webui_title(
@@ -803,7 +895,11 @@ class WebuiTurnCoordinator:
     def _schedule_title_update_from_event(self, event: TurnCompleted) -> None:
         title_context = _validated_llm_runtime(event.runtime)
         if (
-            event.context.metadata.get("webui") is not True
+            event.context.channel != "websocket"
+            or not _titleable(
+                f"{event.context.channel}:{event.context.chat_id}",
+                event.context.metadata,
+            )
             or title_context is None
         ):
             return

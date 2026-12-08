@@ -363,13 +363,21 @@ async def test_generate_webui_title_only_for_marked_webui_sessions(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_generate_webui_title_skips_plain_websocket_sessions(tmp_path: Path) -> None:
+async def test_generate_webui_title_now_covers_plain_websocket_sessions(
+    tmp_path: Path,
+) -> None:
+    """MIT-2255: the ``webui`` flag is no longer required for title generation.
+
+    A plain websocket session (the 2.0 app never sends the flag) now gets a
+    title from the same path as the old WebUI.
+    """
     loop = _make_full_loop(tmp_path)
     loop.provider.chat_stream_with_retry = AsyncMock(
-        return_value=LLMResponse(content="Plain websocket title", finish_reason="stop")
+        return_value=LLMResponse(content="Custom client", finish_reason="stop")
     )
     session = loop.sessions.get_or_create("websocket:custom-client")
     session.add_message("user", "hello from a custom websocket client")
+    session.add_message("assistant", "Hello there.")
     loop.sessions.save(session)
 
     generated = await maybe_generate_webui_title(
@@ -379,9 +387,8 @@ async def test_generate_webui_title_skips_plain_websocket_sessions(tmp_path: Pat
         model=loop.model,
     )
 
-    assert generated is False
-    assert WEBUI_TITLE_METADATA_KEY not in session.metadata
-    loop.provider.chat_stream_with_retry.assert_not_awaited()
+    assert generated is True
+    assert session.metadata[WEBUI_TITLE_METADATA_KEY] == "Custom client"
 
 
 @pytest.mark.asyncio
