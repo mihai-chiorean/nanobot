@@ -8,20 +8,12 @@ showed twice under Ongoing, both Scheduled.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
 
 from nanobot.agent.tools.cron import CronTool
-from nanobot.cli.gateway_runtime import _cancel_orphaned_work_plans
 from nanobot.cron.service import CronService
-from nanobot.cron.types import CronJob, CronSchedule
-from nanobot.cron.work_plans import (
-    CANCELED_PLAN_SUMMARY,
-    cancel_orphaned_plan_tasks,
-)
+from nanobot.cron.types import CronJob, CronPayload, CronSchedule
+from nanobot.cron.work_plans import CANCELED_PLAN_SUMMARY, cancel_plan_for_removed_job
 from nanobot.work.store import WorkStore
 
 FUTURE_MS = 4_102_444_800_000  # 2100-01-01
@@ -126,86 +118,46 @@ def test_plan_still_named_by_another_job_stays_scheduled(tmp_path: Path) -> None
     assert task is not None and task["status"] == "scheduled"
 
 
-def test_sweep_cancels_only_plans_without_a_job(tmp_path: Path) -> None:
+def test_removing_a_legacy_job_reads_its_channel_meta_linkage(tmp_path: Path) -> None:
+    """Pre-0.3.0 jobs carry ``work_plan_task_id`` in ``channel_meta`` only."""
+    store = _store(tmp_path)
+    plan = _plan(store)
+    legacy = CronJob(
+        id="legacy01",
+        name="Legacy digest",
+        schedule=CronSchedule(kind="cron", expr="0 15 * * *", tz="UTC"),
+        payload=CronPayload(
+            kind="work_task",
+            message="Digest.",
+            channel_meta={"work_plan_task_id": plan},
+            origin_metadata={"work_title": "Digest"},
+        ),
+    )
+
+    assert cancel_plan_for_removed_job(store, legacy, []) == plan
+    assert store.get_task(plan)["status"] == "cancelled"
+
+
+def test_removal_never_touches_a_ziggy_work_copy_or_a_non_plan_task(tmp_path: Path) -> None:
     store, cron = _store(tmp_path), _cron(tmp_path)
-    live = _plan(store, "Daily digest")
-    _work_job(cron, live)
-    paused = _plan(store, "Paused digest")
-    paused_job = _work_job(cron, paused, at_ms=FUTURE_MS + 1)
-    cron.enable_job(paused_job.id, enabled=False)
-    orphan = _plan(store, "Removed reminder")
-    finished = _plan(store, "Ran once")
-    store.update_status(finished, "succeeded", result_summary="One-time scheduled work ran.")
+    tool = CronTool(cron, work_store=store)
     copy = _plan(store, "ziggy-work copy")
     store.update_status(copy, "scheduled", result_summary="Scheduled in ziggy-work: schedule_x")
-    background = store.create_task(chat_id="chat-1", content="Not a plan", status="scheduled")
+    background = store.create_task(chat_id="chat-1", content="Not a plan", status="scheduled")[
+        "task_id"
+    ]
 
-    cancelled = cancel_orphaned_plan_tasks(store, cron.list_jobs(include_disabled=True))
-
-    assert cancelled == [orphan]
-    statuses = {
-        task_id: store.get_task(task_id)["status"]
-        for task_id in (live, paused, orphan, finished, copy, background["task_id"])
-    }
-    assert statuses == {
-        live: "scheduled",
-        paused: "scheduled",
-        orphan: "cancelled",
-        finished: "succeeded",
-        copy: "scheduled",
-        background["task_id"]: "scheduled",
-    }
-    assert "schedule.removed" in _event_types(store, orphan)
-    # A second sweep changes nothing.
-    assert cancel_orphaned_plan_tasks(store, cron.list_jobs(include_disabled=True)) == []
+    for task_id in (copy, background):
+        job = _work_job(cron, task_id)
+        assert tool._remove_job(job.id) == f"Removed job {job.id}"
+        assert store.get_task(task_id)["status"] == "scheduled"
 
 
-def test_sweep_with_an_empty_cron_store_changes_nothing(tmp_path: Path) -> None:
-    store = _store(tmp_path)
-    plan = _plan(store)
-
-    assert cancel_orphaned_plan_tasks(store, []) == []
-    assert store.get_task(plan)["status"] == "scheduled"
-
-
-def test_sweep_pages_past_one_listing_page(tmp_path: Path) -> None:
+def test_removing_a_job_whose_plan_already_finished_changes_nothing(tmp_path: Path) -> None:
     store, cron = _store(tmp_path), _cron(tmp_path)
-    live = _plan(store, "Live")
-    _work_job(cron, live)
-    orphans = {_plan(store, f"Old {index}") for index in range(205)}
-
-    cancelled = cancel_orphaned_plan_tasks(store, cron.list_jobs(include_disabled=True))
-
-    assert set(cancelled) == orphans
-    assert store.get_task(live)["status"] == "scheduled"
-
-
-def test_gateway_startup_sweep(tmp_path: Path) -> None:
-    store, cron = _store(tmp_path), _cron(tmp_path)
-    live = _plan(store, "Live")
-    _work_job(cron, live)
-    orphan = _plan(store, "Removed")
-
-    assert asyncio.run(_cancel_orphaned_work_plans(SimpleNamespace(work_store=store), cron)) == 1
-    assert store.get_task(orphan)["status"] == "cancelled"
-    assert store.get_task(live)["status"] == "scheduled"
-
-
-@pytest.mark.parametrize("failure", [RuntimeError("store unreadable"), ValueError("bad")])
-def test_gateway_startup_sweep_never_blocks_startup(tmp_path: Path, failure: Exception) -> None:
-    class BrokenCron:
-        def list_jobs(self, include_disabled: bool = False) -> list[CronJob]:
-            raise failure
-
-    store = _store(tmp_path)
     plan = _plan(store)
+    store.update_status(plan, "succeeded", result_summary="One-time scheduled work ran as work_x.")
+    job = _work_job(cron, plan)
 
-    assert (
-        asyncio.run(_cancel_orphaned_work_plans(SimpleNamespace(work_store=store), BrokenCron()))
-        == 0
-    )
-    assert store.get_task(plan)["status"] == "scheduled"
-
-
-def test_gateway_startup_sweep_without_a_work_store_is_a_no_op(tmp_path: Path) -> None:
-    assert asyncio.run(_cancel_orphaned_work_plans(SimpleNamespace(), _cron(tmp_path))) == 0
+    assert CronTool(cron, work_store=store)._remove_job(job.id) == f"Removed job {job.id}"
+    assert store.get_task(plan)["status"] == "succeeded"

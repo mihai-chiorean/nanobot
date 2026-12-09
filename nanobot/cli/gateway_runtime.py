@@ -114,26 +114,6 @@ async def _connect_mcp_before_recovery(
         logger.warning("MCP startup connect was cancelled by an MCP server/SDK")
 
 
-async def _cancel_orphaned_work_plans(agent: Any, cron: Any) -> int:
-    """Ziggy-local (MIT-2299): cancel plan tasks whose cron job no longer exists.
-
-    Runs after ``cron.start()`` has loaded the store. A failure is logged and
-    never blocks startup: the plans just keep their previous state.
-    """
-    from nanobot.cron.work_plans import cancel_orphaned_plan_tasks
-
-    try:
-        work_store = agent.work_store
-        jobs = cron.list_jobs(include_disabled=True)
-        cancelled = await work_store.run_io(cancel_orphaned_plan_tasks, work_store, jobs)
-    except Exception:
-        logger.exception("Work: orphaned schedule-plan sweep failed")
-        return 0
-    if cancelled:
-        logger.info("Work: canceled {} schedule plan(s) whose cron job was removed", len(cancelled))
-    return len(cancelled)
-
-
 class _RuntimeConfigInvalidator(Protocol):
     def invalidate_runtime_config(self) -> None: ...
 
@@ -1230,7 +1210,6 @@ def _run_gateway(
             # timer fired mid-sweep, that row would be marked interrupted at
             # birth and could never leave the terminal state.
             await cron.start()
-            await _cancel_orphaned_work_plans(agent, cron)
             async def _run_agent() -> None:
                 try:
                     await mcp_provider.connect()
