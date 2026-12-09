@@ -230,3 +230,24 @@ def test_tool_contract_scheduling_lines_are_gated(tmp_path: Path) -> None:
     contract = contract.split("\n#", 1)[0]
     assert "`cron`" not in contract
     assert "`schedule_work`" not in contract
+
+
+def test_tool_contract_names_work_run_for_status_questions(tmp_path: Path) -> None:
+    """MIT-2301: the contract routes run-status questions to work_run.
+
+    The steer lives on the same gated line block as schedule_work (it is only
+    rendered when scheduling tools exist), names only a real registered tool,
+    and stays out of the shared-room contract like the rest of the section.
+    """
+    registered = _registered_tool_names()
+    assert "work_run" in registered
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    builder = ContextBuilder(workspace, workflow_scheduling=True, cron_scheduling=True)
+    prompt = builder.build_system_prompt(channel="websocket")
+    contract = prompt.split("## Scheduling and Background Work", 1)[1].split("\n#", 1)[0]
+    assert "`work_run`" in contract
+
+    room_prompt = builder.build_system_prompt(shared_room=True, channel="websocket")
+    assert "work_run" not in room_prompt
