@@ -232,22 +232,22 @@ def test_tool_contract_scheduling_lines_are_gated(tmp_path: Path) -> None:
     assert "`schedule_work`" not in contract
 
 
-def test_tool_contract_names_work_run_for_status_questions(tmp_path: Path) -> None:
-    """MIT-2301: the contract routes run-status questions to work_run.
+def test_tool_contract_routes_run_status_questions_to_work_run(tmp_path: Path) -> None:
+    """MIT-2301: one gated line sends "did it run / what did it find" to work_run.
 
-    The steer lives on the same gated line block as schedule_work (it is only
-    rendered when scheduling tools exist), names only a real registered tool,
-    and stays out of the shared-room contract like the rest of the section.
+    It names a registered tool, is rendered only with the scheduling tools, and
+    stays out of the shared-room prompt (rooms cannot call the tool).
     """
-    registered = _registered_tool_names()
-    assert "work_run" in registered
+    assert "work_run" in _registered_tool_names()
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     builder = ContextBuilder(workspace, workflow_scheduling=True, cron_scheduling=True)
     prompt = builder.build_system_prompt(channel="websocket")
     contract = prompt.split("## Scheduling and Background Work", 1)[1].split("\n#", 1)[0]
-    assert "`work_run`" in contract
+    assert contract.count("`work_run`") == 1
+    assert "answer from the run it returns" in contract
 
-    room_prompt = builder.build_system_prompt(shared_room=True, channel="websocket")
-    assert "work_run" not in room_prompt
+    assert "work_run" not in builder.build_system_prompt(shared_room=True, channel="websocket")
+    unscheduled = ContextBuilder(workspace, workflow_scheduling=True, cron_scheduling=False)
+    assert "work_run" not in unscheduled.build_system_prompt(channel="websocket")

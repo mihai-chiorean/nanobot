@@ -380,6 +380,45 @@ class WorkStore:
             ).fetchone()
         return self._task_row(row)
 
+    def get_task_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        """The task created for *request_id* (ziggy-work's id for the run).
+
+        ziggy-work sends its own task id as the ``work.create`` idempotency key,
+        so the id the Work app shows differs from the runtime's ``task_id``.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM work_tasks WHERE request_id = ?", (request_id,)
+            ).fetchone()
+        return self._task_row(row)
+
+    def find_runs(self, text: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Runs whose title or prompt preview contains *text*, newest first.
+
+        Schedule plan rows (``mode = 'scheduled_plan'``) are not runs and are
+        left out. Rows carry only ``task_id``, ``title``, ``status`` and
+        ``created_at``; ordering is by creation because later events on an old
+        run (and on plan rows) move ``updated_at``.
+        """
+        needle = text.casefold()
+        limit = max(1, min(limit, 200))
+        with self._connect() as connection:
+            connection.create_function(
+                "casefold", 1, lambda value: str(value or "").casefold(), deterministic=True
+            )
+            rows = connection.execute(
+                """
+                SELECT task_id, title, status, created_at FROM work_tasks
+                WHERE mode != 'scheduled_plan'
+                  AND (instr(casefold(title), ?) > 0
+                       OR instr(casefold(prompt_preview), ?) > 0)
+                ORDER BY created_at DESC, task_id DESC
+                LIMIT ?
+                """,
+                (needle, needle, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_tasks(
         self,
         *,
@@ -590,6 +629,16 @@ class WorkStore:
                     created_at=now,
                 )
 
+    @staticmethod
+    def _event_item(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            payload = json.loads(item.pop("payload_json") or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        item["payload"] = payload
+        return item
+
     def list_events(
         self,
         task_id: str,
@@ -608,16 +657,22 @@ class WorkStore:
                 """,
                 (task_id, after_seq, limit),
             ).fetchall()
-        events: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            try:
-                payload = json.loads(item.pop("payload_json") or "{}")
-            except json.JSONDecodeError:
-                payload = {}
-            item["payload"] = payload
-            events.append(item)
-        return events
+        return [self._event_item(row) for row in rows]
+
+    def recent_events(self, task_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """The newest *limit* events of *task_id*, oldest of them first."""
+        limit = max(1, min(limit, MAX_EVENT_PAGE))
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_events
+                WHERE task_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (task_id, limit),
+            ).fetchall()
+        return [self._event_item(row) for row in reversed(rows)]
 
     def list_steps(self, task_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:

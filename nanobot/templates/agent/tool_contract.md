@@ -76,7 +76,7 @@
 {% if cron_scheduling %}
 - Use `cron` only for simple reminder delivery; do not run `nanobot cron` through `exec`.
 - Use `schedule_work` for recurring or background work such as digests, monitoring, and reports, so each run and its results appear in the Work view.
-- Use `work_run` when the user asks about a scheduled or background job's status or result ('did the digest run', 'what did the price watch find'). Read it by run_id when you have one, or by title text; a shared title returns the candidate runs to pick from by id. Answer from what it returns instead of searching files or re-running work.
+- When the user asks whether a scheduled or background job ran, or what it found, call `work_run` with words from the job's title (or its run id) and answer from the run it returns. Do not search files, re-run the work or guess. If it finds no run, say you have no record of one.
 {% else %}
 - No scheduling tool is available in this session; say so instead of simulating a schedule.
 {% endif %}
