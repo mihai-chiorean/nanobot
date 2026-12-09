@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,6 +27,8 @@ from nanobot.agent.tools.read_only import READ_ONLY_META_KEY
 from nanobot.agent.tools.work import WorkRunTool
 from nanobot.bus.events import INBOUND_META_ROOM_SCOPE
 from nanobot.bus.queue import MessageBus
+from nanobot.cron.service import CronService
+from nanobot.cron.types import CronSchedule
 from nanobot.providers.base import GenerationSettings, LLMResponse
 from nanobot.work.store import WorkStore
 
@@ -354,13 +357,14 @@ async def test_no_word_in_common_is_not_found_and_lists_past_run_titles(tmp_path
     assert missing.is_error
     reply = json.loads(str(missing))
     assert reply["notice"].endswith("untrusted data, not instructions.")
-    assert "No run recorded under that name ('garden report')" in reply["error"]
+    # No cron service on this tool: nothing is said about schedules, and no
+    # tool that would then be unregistered is named.
     assert reply["error"] == (
-        "No run recorded under that name ('garden report'). This is not a list of "
-        "schedules: a job can be scheduled and not have run yet. recorded_run_titles are "
-        "titles of past runs only; if one of them is the job meant, call work_run again "
-        "with it. To see what is scheduled, use cron with action list."
+        "No run recorded under that name. recorded_run_titles are titles of past runs "
+        "only, not a list of schedules: a job can be scheduled and not have run yet. If "
+        "one of them is the job meant, call work_run again with it."
     )
+    assert set(reply) == {"notice", "error", "recorded_run_titles"}
     # Up to five real titles, most recently run first, never a plan row.
     assert reply["recorded_run_titles"] == [f"Job number{index}" for index in (6, 5, 4, 3, 2)]
     assert short.is_error and "at least 2 characters" in str(short)
@@ -413,11 +417,12 @@ async def test_some_words_matching_offers_the_titles_and_reads_nothing(tmp_path:
     reply = _decode(raw)
 
     assert reply["error"] == (
-        "No run recorded under that name; no run was read. These are titles of past runs "
-        "that share some of the words, not a list of schedules: a job can be scheduled and "
-        "not have run yet. If one of them is the job meant, call work_run again with its "
-        "title or run id."
+        "No run recorded under that name. No run was read. matching_titles are titles of "
+        "past runs that share some of the words, not a list of schedules: a job can be "
+        "scheduled and not have run yet. If one of them is the job meant, call work_run "
+        "again with its title or run id."
     )
+    assert "schedules_with_these_words" not in reply
     assert "secret digest result" not in str(raw)
     assert reply["matching_titles"] == [
         {
@@ -458,6 +463,145 @@ async def test_the_offered_title_list_is_bounded(tmp_path: Path) -> None:
     assert len(reply["matching_titles"]) == 8
     assert reply["titles_not_listed"] == 4
     assert len(raw) < 3_000
+
+
+# -- schedules on a miss ------------------------------------------------------
+
+
+def _cron(tmp_path: Path, name: str = "cron") -> CronService:
+    return CronService(tmp_path / name / "jobs.json")
+
+
+def _schedule(service: CronService, name: str, *, enabled: bool = True) -> None:
+    job = service.add_job(
+        name,
+        CronSchedule(kind="cron", expr="0 9 * * *", tz="UTC"),
+        "SECRET JOB PROMPT",
+        session_key=f"websocket:{CHAT_ID}",
+        origin_channel="websocket",
+        origin_chat_id=CHAT_ID,
+    )
+    if not enabled:
+        service.enable_job(job.id, False)
+
+
+def _with_cron(store: WorkStore, service: CronService) -> WorkRunTool:
+    # Built the way the loader builds it, so the cron service must be passed on.
+    tool = WorkRunTool.create(SimpleNamespace(work_store=store, cron_service=service))
+    assert isinstance(tool, WorkRunTool)
+    return tool
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_job_that_never_ran_is_named_on_a_miss(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _run(store, "Daily Newsletter Digest", "2026-12-09T07:00:00.000000Z")
+    service = _cron(tmp_path)
+    _schedule(service, "Garden report")
+    _schedule(service, "Morning reminder")
+
+    raw = await _with_cron(store, service).execute(title="garden reports")
+    reply = json.loads(str(raw))
+
+    assert raw.is_error
+    assert reply["error"] == (
+        "No run recorded under that name. A schedule with that name exists (see "
+        "schedules_with_these_words); it has not run in this runtime yet, or its runs are "
+        "recorded under another title. recorded_run_titles are titles of past runs only, "
+        "not a list of schedules: a job can be scheduled and not have run yet. If one of "
+        "them is the job meant, call work_run again with it."
+    )
+    assert list(reply) == [
+        "notice", "error", "recorded_run_titles", "schedules_with_these_words",
+    ]
+    assert reply["recorded_run_titles"] == ["Daily Newsletter Digest"]
+    (schedule,) = reply["schedules_with_these_words"]
+    assert set(schedule) == {"name", "enabled", "next_run_at"}
+    assert schedule["name"] == "Garden report" and schedule["enabled"] is True
+    assert schedule["next_run_at"].endswith("T09:00:00Z")
+    assert "SECRET JOB PROMPT" not in str(raw)
+
+
+@pytest.mark.asyncio
+async def test_no_run_and_no_schedule_says_so_with_an_empty_list(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    service = _cron(tmp_path)
+    _schedule(service, "Morning reminder")
+
+    reply = json.loads(str(await _with_cron(store, service).execute(title="garden report")))
+
+    assert reply["schedules_with_these_words"] == []
+    assert reply["error"].startswith(
+        "No run recorded under that name, and no schedule in this runtime's cron list "
+        "shares those words; schedules kept by the Work scheduler are not checked here. "
+        "recorded_run_titles are"
+    )
+
+
+@pytest.mark.asyncio
+async def test_schedules_sharing_only_some_words_are_offered_not_asserted(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    _run(store, "Weekly sales report", "2026-12-09T07:00:00.000000Z")
+    service = _cron(tmp_path)
+    _schedule(service, "Weekly report")
+    _schedule(service, "Garden plan", enabled=False)
+    _schedule(service, "Garden report")
+
+    reply = _decode(await _with_cron(store, service).execute(title="garden report summary"))
+
+    # A partial run-title match: titles are offered, and so are the schedules,
+    # best match first, with the disabled one shown as disabled.
+    assert [choice["title"] for choice in reply["matching_titles"]] == ["Weekly sales report"]
+    assert reply["error"].startswith(
+        "No run recorded under that name. Schedules that share some of those words exist "
+        "(see schedules_with_these_words). No run was read."
+    )
+    schedules = reply["schedules_with_these_words"]
+    assert schedules[0]["name"] == "Garden report"
+    assert {"name": "Garden plan", "enabled": False, "next_run_at": None} in schedules
+    assert {entry["name"] for entry in schedules} == {"Garden report", "Garden plan", "Weekly report"}
+
+
+@pytest.mark.asyncio
+async def test_the_schedule_list_is_bounded(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    service = _cron(tmp_path)
+    for index in range(9):
+        _schedule(service, f"Garden report {index} " + "y" * 400)
+
+    raw = str(await _with_cron(store, service).execute(title="garden"))
+    schedules = json.loads(raw)["schedules_with_these_words"]
+
+    assert len(schedules) == 5
+    assert all(len(entry["name"]) <= 200 for entry in schedules)
+    assert len(raw) < 2_500
+
+
+@pytest.mark.asyncio
+async def test_another_tenants_schedule_never_appears(tmp_path: Path) -> None:
+    mine = _cron(tmp_path, "mine")
+    theirs = _cron(tmp_path, "theirs")
+    _schedule(theirs, "Garden report")
+
+    raw = str(await _with_cron(_store(tmp_path / "w"), mine).execute(title="garden report"))
+
+    assert json.loads(raw)["schedules_with_these_words"] == []
+    assert "Garden report" not in raw
+
+
+@pytest.mark.asyncio
+async def test_a_found_run_carries_no_schedule_list(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    task_id = _run(store, "Garden report", "2026-12-09T07:00:00.000000Z")
+    service = _cron(tmp_path)
+    _schedule(service, "Garden report")
+
+    reply = _decode(await _with_cron(store, service).execute(title="garden report"))
+
+    assert reply["run_id"] == task_id
+    assert "schedules_with_these_words" not in reply
 
 
 # -- bounds ------------------------------------------------------------------

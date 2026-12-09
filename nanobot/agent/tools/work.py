@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nanobot.agent.tools.base import Tool, ToolResult, tool_parameters
 from nanobot.agent.tools.context import ToolContext
@@ -16,7 +17,10 @@ from nanobot.work.context import (
     current_work_store,
     current_workspace,
 )
-from nanobot.work.store import WorkStore, title_words
+from nanobot.work.store import WorkStore, title_word_hits, title_words
+
+if TYPE_CHECKING:
+    from nanobot.cron.service import CronService
 
 
 @tool_parameters(
@@ -140,6 +144,7 @@ _ARTIFACT_LIMIT = 5
 _OTHER_RUNS_LIMIT = 5
 _TITLE_CHOICES_LIMIT = 8
 _KNOWN_TITLES_LIMIT = 5
+_SCHEDULES_LIMIT = 5
 #: Newest title matches looked at; older ones are reported as not scanned.
 _TITLE_SCAN_LIMIT = 200
 
@@ -222,6 +227,12 @@ def _event_row(event: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _iso_ms(value: int | None) -> str | None:
+    if not value:
+        return None
+    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _run_ref(run: dict[str, Any]) -> dict[str, Any]:
     return {
         "run_id": run.get("task_id"),
@@ -251,8 +262,10 @@ def _run_ref(run: dict[str, Any]) -> dict[str, Any]:
 class WorkRunTool(Tool):
     """Read one Work run's status and saved result from the runtime's Work store."""
 
-    def __init__(self, work_store: WorkStore) -> None:
+    def __init__(self, work_store: WorkStore, cron_service: CronService | None = None) -> None:
         self._store = work_store
+        # The same cron service the ``cron`` tool lists from: this runtime's own.
+        self._cron = cron_service
 
     @classmethod
     def enabled(cls, ctx: ToolContext) -> bool:
@@ -262,7 +275,7 @@ class WorkRunTool(Tool):
     def create(cls, ctx: ToolContext) -> Tool:
         if ctx.work_store is None:
             raise RuntimeError("WorkRunTool requires a work store")
-        return cls(ctx.work_store)
+        return cls(ctx.work_store, ctx.cron_service)
 
     @property
     def name(self) -> str:
@@ -324,7 +337,7 @@ class WorkRunTool(Tool):
         runs = await store.run_io(store.find_runs, words, limit=_TITLE_SCAN_LIMIT)
         scan_capped = len(runs) >= _TITLE_SCAN_LIMIT
         if not runs:
-            return await self._no_run_under(title)
+            return await self._no_run_under(words)
         # Rows come best match first; only runs whose title has every word count
         # as a match. Runs with some of the words are offered, never read.
         matched = [run for run in runs if run["hits"] == len(words)]
@@ -334,7 +347,7 @@ class WorkRunTool(Tool):
         if matched and len(by_title) == 1:
             task = await store.run_io(store.get_task, str(matched[0]["task_id"]))
             if task is None:
-                return await self._no_run_under(title)
+                return await self._no_run_under(words)
             return await self._reply(task, same_title_runs=matched, scan_capped=scan_capped)
         choices = [
             {
@@ -345,47 +358,100 @@ class WorkRunTool(Tool):
             for group in by_title.values()
         ]
         if matched:
-            error = (
-                "Runs with different titles match; no run was read. Call work_run "
-                "again with the run_id of the one meant, or ask the user."
+            return json.dumps(
+                {
+                    "notice": _UNTRUSTED_NOTICE,
+                    "error": (
+                        "Runs with different titles match; no run was read. Call work_run "
+                        "again with the run_id of the one meant, or ask the user."
+                    ),
+                    "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
+                    "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
+                    "older_matches_not_scanned": scan_capped,
+                },
+                ensure_ascii=False,
             )
-        else:
-            error = (
-                "No run recorded under that name; no run was read. These are titles "
-                "of past runs that share some of the words, not a list of schedules: "
-                "a job can be scheduled and not have run yet. If one of them is the "
-                "job meant, call work_run again with its title or run id."
-            )
+        lead, schedules = self._schedule_note(words)
         return json.dumps(
             {
                 "notice": _UNTRUSTED_NOTICE,
-                "error": error,
+                "error": (
+                    f"{lead} No run was read. matching_titles are titles of past runs "
+                    "that share some of the words, not a list of schedules: a job can be "
+                    "scheduled and not have run yet. If one of them is the job meant, "
+                    "call work_run again with its title or run id."
+                ),
                 "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
                 "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
                 "older_matches_not_scanned": scan_capped,
+                **schedules,
             },
             ensure_ascii=False,
         )
 
-    async def _no_run_under(self, title: str) -> ToolResult:
+    async def _no_run_under(self, words: list[str]) -> ToolResult:
         store = self._store
         known = await store.run_io(store.run_titles, limit=_KNOWN_TITLES_LIMIT)
+        lead, schedules = self._schedule_note(words)
         return ToolResult.error(
             json.dumps(
                 {
                     "notice": _UNTRUSTED_NOTICE,
                     "error": (
-                        f"No run recorded under that name ({_cut(title, _EVENT_TEXT_CHARS)!r}). "
-                        "This is not a list of schedules: a job can be scheduled and not "
-                        "have run yet. recorded_run_titles are titles of past runs only; "
-                        "if one of them is the job meant, call work_run again with it. "
-                        "To see what is scheduled, use cron with action list."
+                        f"{lead} recorded_run_titles are titles of past runs only, not a "
+                        "list of schedules: a job can be scheduled and not have run yet. "
+                        "If one of them is the job meant, call work_run again with it."
                     ),
                     "recorded_run_titles": [_cut(name, _EVENT_TEXT_CHARS) for name in known],
+                    **schedules,
                 },
                 ensure_ascii=False,
             )
         )
+
+    def _schedule_note(self, words: list[str]) -> tuple[str, dict[str, Any]]:
+        """The opening sentence of a miss and its ``schedules_with_these_words``.
+
+        Looks only at job names in this runtime's cron service (the list the
+        ``cron`` tool shows), never at a job's message or payload. Without a
+        cron service nothing is said about schedules.
+        """
+        if self._cron is None:
+            return "No run recorded under that name.", {}
+        ranked = sorted(
+            (
+                (title_word_hits(words, job.name), job)
+                for job in self._cron.list_jobs(include_disabled=True)
+            ),
+            key=lambda pair: -pair[0],
+        )
+        hits = [(count, job) for count, job in ranked if count > 0]
+        schedules = [
+            {
+                "name": _cut(job.name, _EVENT_TEXT_CHARS),
+                "enabled": bool(job.enabled),
+                "next_run_at": _iso_ms(job.state.next_run_at_ms),
+            }
+            for _count, job in hits[:_SCHEDULES_LIMIT]
+        ]
+        if not hits:
+            lead = (
+                "No run recorded under that name, and no schedule in this runtime's "
+                "cron list shares those words; schedules kept by the Work scheduler "
+                "are not checked here."
+            )
+        elif hits[0][0] == len(words):
+            lead = (
+                "No run recorded under that name. A schedule with that name exists "
+                "(see schedules_with_these_words); it has not run in this runtime yet, "
+                "or its runs are recorded under another title."
+            )
+        else:
+            lead = (
+                "No run recorded under that name. Schedules that share some of those "
+                "words exist (see schedules_with_these_words)."
+            )
+        return lead, {"schedules_with_these_words": schedules}
 
     async def _reply(
         self,
