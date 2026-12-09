@@ -8,12 +8,17 @@ showed twice under Ongoing, both Scheduled.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from nanobot.agent.tools.cron import CronTool
 from nanobot.cron.service import CronService
 from nanobot.cron.types import CronJob, CronPayload, CronSchedule
-from nanobot.cron.work_plans import CANCELED_PLAN_SUMMARY, cancel_plan_for_removed_job
+from nanobot.cron.work_plans import (
+    CANCELED_PLAN_SUMMARY,
+    cancel_plan_for_removed_job,
+    plan_task_id_for_job,
+)
 from nanobot.work.store import WorkStore
 
 FUTURE_MS = 4_102_444_800_000  # 2100-01-01
@@ -161,3 +166,72 @@ def test_removing_a_job_whose_plan_already_finished_changes_nothing(tmp_path: Pa
 
     assert CronTool(cron, work_store=store)._remove_job(job.id) == f"Removed job {job.id}"
     assert store.get_task(plan)["status"] == "succeeded"
+
+
+def _legacy_job(job_id: str, plan_id: str, *, origin_metadata: dict | None = None) -> dict:
+    """A pre-0.3.0 ``work_task`` job as stored in jobs.json (linkage in channelMeta)."""
+    payload: dict = {
+        "kind": "work_task",
+        "message": "Digest.",
+        "deliver": False,
+        "channel": "websocket",
+        "to": "chat-1",
+        "channelMeta": {
+            "work_plan_task_id": plan_id,
+            "work_title": "Digest",
+            "work_chat_id": "chat-1",
+        },
+        "sessionKey": "websocket:chat-1",
+    }
+    if origin_metadata is not None:
+        payload["originMetadata"] = origin_metadata
+    return {
+        "id": job_id,
+        "name": "Digest",
+        "enabled": True,
+        "schedule": {"kind": "cron", "expr": "0 15 * * *", "tz": "UTC"},
+        "payload": payload,
+        "createdAtMs": 1_787_598_960_000,
+        "updatedAtMs": 1_787_598_960_000,
+        "deleteAfterRun": False,
+    }
+
+
+def _write_jobs(path: Path, jobs: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "jobs": jobs}), encoding="utf-8")
+
+
+def test_loading_a_legacy_job_with_origin_metadata_keeps_its_plan_id(tmp_path: Path) -> None:
+    """MIT-2305: migration merged channelMeta only when originMetadata was empty."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    _write_jobs(
+        store_path,
+        [_legacy_job("legacyb1", "work_" + "b" * 32, origin_metadata={"work_title": "B"})],
+    )
+
+    (job,) = CronService(store_path).list_jobs(include_disabled=True)
+
+    assert job.payload.channel_meta == {}
+    assert job.payload.origin_metadata["work_plan_task_id"] == "work_" + "b" * 32
+    # An existing origin_metadata value wins over the legacy one.
+    assert job.payload.origin_metadata["work_title"] == "B"
+    assert plan_task_id_for_job(job) == "work_" + "b" * 32
+
+
+def test_removing_one_job_keeps_a_plan_a_legacy_job_still_names(tmp_path: Path) -> None:
+    """Review scenario: A (originMetadata) and legacy B (channelMeta + originMetadata) share plan P."""
+    store = _store(tmp_path)
+    plan = _plan(store)
+    store_path = tmp_path / "cron" / "jobs.json"
+    job_a = _legacy_job("jobaaaa1", plan)
+    job_a["payload"].pop("channelMeta")
+    job_a["payload"]["originMetadata"] = {"work_plan_task_id": plan}
+    _write_jobs(
+        store_path, [job_a, _legacy_job("jobbbbb1", plan, origin_metadata={"work_title": "B"})]
+    )
+    cron = CronService(store_path)
+
+    assert CronTool(cron, work_store=store)._remove_job("jobaaaa1") == "Removed job jobaaaa1"
+    assert store.get_task(plan)["status"] == "scheduled"
+    assert [job.id for job in cron.list_jobs(include_disabled=True)] == ["jobbbbb1"]
