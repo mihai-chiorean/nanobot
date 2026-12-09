@@ -729,3 +729,53 @@ def test_disable_skips_a_job_whose_timing_cannot_be_reconstructed(
     jobs = {job.id: job for job in service.list_jobs(include_disabled=True)}
     assert jobs[broken["id"]].enabled is True
     assert jobs[OWNER_WORK_JOBS[1]["id"]].enabled is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_keeps_the_delivery_target(tmp_path: Path) -> None:
+    """MIT-2305 review: carrying channelMeta over must not change delivery.
+
+    A legacy job whose channelMeta names an old chat but which also has an
+    originChatId and non-empty originMetadata delivers to the origin chat on
+    ziggy-main. Only the plan linkage may be carried over on migration.
+    """
+    plan_id = "work_" + "c" * 32
+    store_path = tmp_path / "cron" / "jobs.json"
+    _write_store(
+        store_path,
+        [
+            {
+                "id": "legacyc1",
+                "name": "Report",
+                "enabled": True,
+                "schedule": {"kind": "cron", "expr": "0 15 * * *", "tz": "UTC"},
+                "payload": {
+                    "kind": "work_task",
+                    "message": "Report.",
+                    "deliver": False,
+                    "channel": "websocket",
+                    "to": "old-chat",
+                    "channelMeta": {"work_chat_id": "old-chat", "work_plan_task_id": plan_id},
+                    "originChatId": "current-chat",
+                    "originMetadata": {"work_title": "Report"},
+                },
+                "createdAtMs": 1_787_598_960_000,
+                "updatedAtMs": 1_787_598_960_000,
+                "deleteAfterRun": False,
+            }
+        ],
+    )
+    (job,) = CronService(store_path).list_jobs(include_disabled=True)
+    assert work_routing(job).get("work_plan_task_id") == plan_id
+
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+
+    async def _deliver(message: Any) -> None:
+        return None
+
+    await run_work_task_cron_job(job, agent=agent, deliver=_deliver)
+
+    # ziggy-main delivers this job to its origin chat, not the legacy one.
+    assert [call["chat_id"] for call in agent.calls] == ["current-chat"]
+    assert [task["chat_id"] for task in store.tasks] == ["current-chat"]

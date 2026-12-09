@@ -213,9 +213,11 @@ def test_loading_a_legacy_job_with_origin_metadata_keeps_its_plan_id(tmp_path: P
     (job,) = CronService(store_path).list_jobs(include_disabled=True)
 
     assert job.payload.channel_meta == {}
-    assert job.payload.origin_metadata["work_plan_task_id"] == "work_" + "b" * 32
-    # An existing origin_metadata value wins over the legacy one.
-    assert job.payload.origin_metadata["work_title"] == "B"
+    # Only the plan linkage is carried over; the rest is as on ziggy-main.
+    assert job.payload.origin_metadata == {
+        "work_title": "B",
+        "work_plan_task_id": "work_" + "b" * 32,
+    }
     assert plan_task_id_for_job(job) == "work_" + "b" * 32
 
 
