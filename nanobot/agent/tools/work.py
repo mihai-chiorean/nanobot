@@ -351,9 +351,10 @@ class WorkRunTool(Tool):
             )
         else:
             error = (
-                "No run recorded under that name; no run was read. These titles have "
-                "some of the words. Call work_run again with one of these titles or "
-                "run ids if it is the job meant."
+                "No run recorded under that name; no run was read. These are titles "
+                "of past runs that share some of the words, not a list of schedules: "
+                "a job can be scheduled and not have run yet. If one of them is the "
+                "job meant, call work_run again with its title or run id."
             )
         return json.dumps(
             {
@@ -375,12 +376,12 @@ class WorkRunTool(Tool):
                     "notice": _UNTRUSTED_NOTICE,
                     "error": (
                         f"No run recorded under that name ({_cut(title, _EVENT_TEXT_CHARS)!r}). "
-                        "This does not show whether a schedule exists, is paused or was "
-                        "cancelled: only runs that started in this runtime are recorded. "
-                        "If one of known_job_titles is the job meant, call work_run again "
-                        "with that title."
+                        "This is not a list of schedules: a job can be scheduled and not "
+                        "have run yet. recorded_run_titles are titles of past runs only; "
+                        "if one of them is the job meant, call work_run again with it. "
+                        "To see what is scheduled, use cron with action list."
                     ),
-                    "known_job_titles": [_cut(name, _EVENT_TEXT_CHARS) for name in known],
+                    "recorded_run_titles": [_cut(name, _EVENT_TEXT_CHARS) for name in known],
                 },
                 ensure_ascii=False,
             )
