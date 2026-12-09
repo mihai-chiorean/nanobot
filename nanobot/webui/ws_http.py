@@ -31,7 +31,12 @@ from nanobot.command.builtin import builtin_command_palette
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
 from nanobot.security.workspace_access import WorkspaceScope
-from nanobot.session.manager import SessionManager
+from nanobot.session.manager import (
+    _PUBLISHED_GRANTS_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PUBLISHED_MESSAGE_ID_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PUBLISHED_PROVENANCE_KEY,  # pyright: ignore[reportPrivateUsage]
+    SessionManager,
+)
 from nanobot.session.recovery import RecoveryActionError
 from nanobot.session.session_handles import (
     SessionHandleResolver,
@@ -2435,6 +2440,15 @@ def _search_conversation_rows(
     ``metadata.title`` matches (untitled sessions get no title row), then
     ``user``/``assistant`` message rows newest first, capped at 5 rows per
     session in total. System, tool and reasoning text is never searched.
+
+    Ziggy-local (MIT-2253): published Markdown filenames are searchable too.
+    A grant in ``metadata.published_file_grants`` whose ``filename`` contains
+    the query yields a ``role="assistant"`` row with ``match="file"`` and the
+    ``filename`` as snippet, keeping the role the iOS 1.0 decoder already
+    accepts. The row carries the ``message_index``/``timestamp`` of the
+    publishing assistant message (the one stamped ``_published_message_id``
+    matching the newest provenance record) when it is found in the
+    transcript, and counts toward the per-session cap like any other row.
     """
     normalized_query = " ".join(query.split())
     if len(normalized_query) < 2:
@@ -2470,6 +2484,17 @@ def _search_conversation_rows(
                 message_index=None,
                 timestamp=updated_at,
                 updated_at=updated_at,
+            ))
+
+        if isinstance(metadata, dict):
+            matches.extend(_published_file_matches(
+                cast(dict[str, object], metadata),
+                messages=cast(object, payload.get("messages")),
+                key=key,
+                title=title,
+                folded_query=folded_query,
+                updated_at=updated_at,
+                remaining=_CONVERSATION_SEARCH_MATCHES_PER_SESSION - len(matches),
             ))
 
         messages = cast(object, payload.get("messages"))
@@ -2557,6 +2582,100 @@ def _conversation_search_row(
     if isinstance(timestamp, str) and timestamp:
         result["timestamp"] = timestamp
     return result
+
+
+def _published_file_matches(
+    metadata: dict[str, object],
+    *,
+    messages: Any,
+    key: str,
+    title: str,
+    folded_query: str,
+    updated_at: Any,
+    remaining: int,
+) -> list[dict[str, Any]]:
+    """Search rows for published Markdown filenames (MIT-2253, Ziggy-local).
+
+    Only session metadata is consulted; published file contents are never
+    read. A grant (``metadata.published_file_grants[file_id]``) with a
+    ``.md`` filename containing the folded query yields a row. The optional
+    ``message_index``/``timestamp`` pair comes from the transcript message
+    whose ``_published_message_id`` equals the newest record in
+    ``metadata.published_file_provenance[file_id]``. A grant with no
+    provenance, or whose publishing message has left the transcript, still
+    matches on the filename and omits the two optional keys.
+
+    At most one row per ``message_index`` and at most *remaining* rows, so
+    file rows share the per-session cap with title/message rows.
+    """
+    if remaining <= 0:
+        return []
+    raw_grants = metadata.get(_PUBLISHED_GRANTS_KEY)
+    if not isinstance(raw_grants, dict):
+        return []
+    raw_provenance = metadata.get(_PUBLISHED_PROVENANCE_KEY)
+    provenance = (
+        cast(dict[object, object], raw_provenance)
+        if isinstance(raw_provenance, dict)
+        else {}
+    )
+    # message id -> (index, timestamp), built once on the first filename hit.
+    stamped: dict[str, tuple[int, object]] | None = None
+
+    matches: list[dict[str, Any]] = []
+    seen_message_indexes: set[int] = set()
+    for file_id, raw_grant in cast(dict[object, object], raw_grants).items():
+        if not isinstance(file_id, str) or _PUBLISHED_FILE_ID_RE.fullmatch(file_id) is None:
+            continue
+        if not isinstance(raw_grant, dict):
+            continue
+        filename = cast(dict[str, object], raw_grant).get("filename")
+        if not isinstance(filename, str) or not filename.endswith(".md"):
+            continue
+        if folded_query not in filename.casefold():
+            continue
+
+        if stamped is None:
+            stamped = {}
+            if isinstance(messages, list):
+                for index, raw_message in enumerate(cast(list[object], messages)):
+                    if not isinstance(raw_message, dict):
+                        continue
+                    message = cast(dict[str, object], raw_message)
+                    message_id = message.get(_PUBLISHED_MESSAGE_ID_KEY)
+                    if isinstance(message_id, str):
+                        stamped[message_id] = (index, message.get("timestamp"))
+
+        located: tuple[int, object] | None = None
+        raw_records = provenance.get(file_id)
+        if isinstance(raw_records, list) and raw_records:
+            newest = cast(list[object], raw_records)[-1]
+            if isinstance(newest, dict):
+                newest_id = cast(dict[str, object], newest).get("message_id")
+                if isinstance(newest_id, str):
+                    located = stamped.get(newest_id)
+
+        row: dict[str, Any] = {
+            "session_key": key,
+            "title": title,
+            "snippet": filename,
+            "role": "assistant",
+            "updated_at": updated_at,
+            "match": "file",
+            "filename": filename,
+        }
+        if located is not None:
+            message_index, timestamp = located
+            if message_index in seen_message_indexes:
+                continue
+            seen_message_indexes.add(message_index)
+            row["message_index"] = message_index
+            if isinstance(timestamp, str) and timestamp:
+                row["timestamp"] = timestamp
+        matches.append(row)
+        if len(matches) >= remaining:
+            break
+    return matches
 
 
 # -- Tester activity feed (MIT-1450) -------------------------------------------

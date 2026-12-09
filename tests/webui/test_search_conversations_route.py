@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,6 +28,7 @@ from nanobot.session.manager import SessionManager
 
 _INVOICE_SESSION = "websocket:owner-invoice"
 _RECIPE_SESSION = "websocket:owner-recipe"
+_DEAL_SESSION = "websocket:owner-deal"
 _ROOM_CHAT = "11111111-2222-3333-4444-555555555555"
 _ROOM_ID = "room_" + "a" * 32
 _PARTICIPANT_ID = "participant_" + "b" * 32
@@ -371,4 +372,326 @@ class _FakeRequest:
     def __init__(self, token: str) -> None:
         self.headers = {"Authorization": f"Bearer {token}"}
         self.path = "/api/search/conversations?q=invoice"
+
+
+# -- Published-filename hits (MIT-2253, Ziggy-local) ----------------------------
+#
+# A grant in ``metadata.published_file_grants`` makes the published Markdown
+# filename searchable. The row keeps ``role="assistant"`` (the iOS 1.0
+# ``ConversationSearchResult.role: MessageRole`` decoder drops unknown roles)
+# and adds the keys ``match: "file"`` and ``filename``; existing title/message
+# rows stay byte-identical (the parity fixtures above pin them).
+
+
+def _seed_publication(
+    workspace: Path,
+    *,
+    filename: str = "atr-diligence.md",
+    label: str | None = None,
+) -> tuple[SessionManager, str, str, str]:
+    """Mint a real publication through the production grant path.
+
+    ``store_published_snapshot`` creates the immutable snapshot, the assistant
+    message renders the canonical Markdown link and ``grant_published_files``
+    stamps ``_published_message_id`` on that message and writes the
+    grants/provenance metadata -- exactly the shape a real Ziggy turn persists.
+    """
+    sessions = SessionManager(workspace)
+    session = sessions.get_or_create(_DEAL_SESSION)
+    session.metadata["title"] = "Acquisition thread"
+    session.add_message("user", "Draft the checklist please.")
+    file_id = sessions.store_published_snapshot(filename, b"# checklist\n")
+    url = sessions.published_file_url(session.key, file_id)
+    session.add_message("assistant", f"Download: [{label or filename}]({url})")
+    sessions.grant_published_files(
+        session, {file_id: filename}, messages=session.messages
+    )
+    sessions.save(session)
+    return sessions, session.key, file_id, filename
+
+
+def _file_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if row.get("match") == "file"]
+
+
+@pytest.mark.asyncio
+async def test_published_filename_hit_returns_a_file_row(tmp_path: Path) -> None:
+    from nanobot.channels.websocket.tests.test_websocket_http_routes import _free_port
+
+    sessions, key, _file_id, filename = _seed_publication(tmp_path / "ws")
+    port = _free_port()
+    channel = _channel(sessions, port)
+    try:
+        token = channel.gateway.tokens.issue_api_token(300)
+        response = await _get(
+            channel, port, "/api/search/conversations?q=diligence", token=token
+        )
+        assert response.status_code == 200, response.content
+        rows = response.json()["results"]
+        file_rows = _file_rows(rows)
+        assert len(file_rows) == 1, rows
+        row = file_rows[0]
+        assert row["session_key"] == key
+        assert row["match"] == "file"
+        assert row["filename"] == filename == "atr-diligence.md"
+        assert row["snippet"] == filename
+        assert row["role"] == "assistant"
+        # The publishing assistant message is transcript entry 1 (after the
+        # user ask); the row points at it with its persisted timestamp.
+        assert row["message_index"] == 1
+        assert row["timestamp"] == _publishing_message(sessions, key, 1)["timestamp"]
+        assert isinstance(row["updated_at"], str)
+        # Wire shape: exactly these keys on a file row.
+        assert set(row) == {
+            "session_key", "title", "snippet", "role", "updated_at",
+            "match", "filename", "message_index", "timestamp",
+        }
+    finally:
+        await channel.stop()
+
+
+def _publishing_message(
+    sessions: SessionManager, key: str, index: int
+) -> dict[str, Any]:
+    return cast(dict[str, Any], sessions.get_or_create(key).messages[index])
+
+
+def test_filename_only_hit_still_returns_the_session(tmp_path: Path) -> None:
+    """The term appears only in the grant filename (the link label in the
+    answer is different), so no title or message text matches, yet the session
+    is returned -- the owner's original failure mode."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions, key, _file_id, filename = _seed_publication(
+        tmp_path / "ws", label="the checklist"
+    )
+    assert all(
+        "diligence" not in str(message["content"]).casefold()
+        for message in sessions.get_or_create(key).messages
+    )
+    [row] = _search_conversation_rows(sessions, "diligence")
+    assert row == {
+        "session_key": key,
+        "title": "Acquisition thread",
+        "snippet": filename,
+        "role": "assistant",
+        "updated_at": row["updated_at"],
+        "match": "file",
+        "filename": "atr-diligence.md",
+        "message_index": 1,
+        "timestamp": _publishing_message(sessions, key, 1)["timestamp"],
+    }
+
+
+def test_filename_hit_precedes_the_message_row_of_the_same_answer(tmp_path: Path) -> None:
+    """When the answer text also names the file, the file row comes first and
+    the pre-existing message row for the same message is unchanged."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions, key, _file_id, _filename = _seed_publication(tmp_path / "ws")
+    file_row, link_row = _search_conversation_rows(sessions, "diligence")
+    assert file_row["match"] == "file"
+    assert file_row["message_index"] == 1
+    assert "match" not in link_row and "filename" not in link_row
+    assert link_row["role"] == "assistant"
+    assert link_row["message_index"] == 1
+    assert link_row["session_key"] == key
+
+
+def test_global_limit_counts_file_rows(tmp_path: Path) -> None:
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions, _key, _file_id, _filename = _seed_publication(tmp_path / "ws")
+    rows = _search_conversation_rows(sessions, "diligence", limit=1)
+    assert len(rows) == 1
+    assert rows[0]["match"] == "file"
+
+
+def test_filename_match_is_casefolded(tmp_path: Path) -> None:
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions, _key, _file_id, _filename = _seed_publication(
+        tmp_path / "ws", filename="ATR-Diligence.md", label="the checklist"
+    )
+    for query in ("diligence", "DILIGENCE"):
+        [row] = _search_conversation_rows(sessions, query)
+        assert row["filename"] == row["snippet"] == "ATR-Diligence.md"
+
+
+def test_non_markdown_or_unmatched_grants_never_match(tmp_path: Path) -> None:
+    """Negative controls: a non-``.md`` grant and a ``.md`` grant whose
+    filename lacks the query must both produce nothing."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create(_DEAL_SESSION)
+    session.metadata["published_file_grants"] = {
+        "a" * 32: {"filename": "atrdiligence.txt"},  # not .md
+        "b" * 32: {"filename": "ramen.md"},  # .md, no term
+    }
+    session.add_message("assistant", "Nothing relevant here.")
+    sessions.save(session)
+    assert _search_conversation_rows(sessions, "diligence") == []
+
+
+def test_grant_without_provenance_or_publishing_message_still_matches_filename(
+    tmp_path: Path,
+) -> None:
+    """A corrupt grant (no provenance record) or a compacted transcript (the
+    publishing message is gone) still yields the filename row, without
+    ``message_index``/``timestamp``."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create(_DEAL_SESSION)
+    session.metadata["published_file_grants"] = {"a" * 32: {"filename": "atr-diligence.md"}}
+    session.metadata["published_file_provenance"] = {
+        # No record for the id -> no publishing message to point at.
+        "b" * 32: [{"message_id": "c" * 32}]
+    }
+    session.add_message("assistant", "An answer with no matching text.")
+    sessions.save(session)
+    [row] = _search_conversation_rows(sessions, "diligence")
+    assert row["match"] == "file" and row["filename"] == "atr-diligence.md"
+    assert "message_index" not in row
+    assert "timestamp" not in row
+
+
+def test_file_row_points_at_the_newest_provenance_record(tmp_path: Path) -> None:
+    """Republishing the same file in a later turn appends a provenance record;
+    the row must resolve through the newest one."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions, key, file_id, filename = _seed_publication(tmp_path / "ws")
+    session = sessions.get_or_create(key)
+    url = sessions.published_file_url(key, file_id)
+    session.add_message("user", "Republish it.")
+    session.add_message("assistant", f"Again: [{filename}]({url})")
+    sessions.grant_published_files(
+        session, {file_id: filename}, messages=session.messages[-1:]
+    )
+    sessions.save(session)
+
+    [row] = _file_rows(_search_conversation_rows(sessions, "diligence"))
+    newest = cast(list[dict[str, Any]], session.metadata["published_file_provenance"][file_id])[-1]
+    assert row["message_index"] == 3
+    stamped = _publishing_message(sessions, key, 3)
+    assert stamped["_published_message_id"] == newest["message_id"]
+    assert row["timestamp"] == stamped["timestamp"]
+
+
+def test_file_rows_count_toward_the_per_session_cap(tmp_path: Path) -> None:
+    from nanobot.webui.ws_http import (
+        _CONVERSATION_SEARCH_MATCHES_PER_SESSION,
+        _search_conversation_rows,
+    )
+
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create(_DEAL_SESSION)
+    session.metadata["title"] = "Diligence thread"
+    session.metadata["published_file_grants"] = {
+        "abcdef"[n] * 32: {"filename": f"atr-diligence-{n}.md"} for n in range(6)
+    }
+    session.add_message("assistant", "Mentions diligence in prose one more time.")
+    sessions.save(session)
+    rows = _search_conversation_rows(sessions, "diligence")
+    # Title row first, then file rows in grant order until the session cap of
+    # five is reached. File rows are emitted before message rows, so here they
+    # use up the cap and the prose message row is not returned.
+    assert len(rows) == _CONVERSATION_SEARCH_MATCHES_PER_SESSION == 5
+    assert [r["role"] for r in rows] == ["title"] + ["assistant"] * 4
+    assert [r.get("filename") for r in rows[1:]] == [
+        f"atr-diligence-{n}.md" for n in range(4)
+    ]
+    assert all("message_index" not in r for r in rows)
+
+
+def test_file_rows_leave_remaining_slots_to_message_rows(tmp_path: Path) -> None:
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create(_DEAL_SESSION)
+    session.metadata["published_file_grants"] = {
+        "a" * 32: {"filename": "atr-diligence.md"},
+    }
+    for n in range(6):
+        session.add_message("assistant", f"Diligence note {n}.")
+    sessions.save(session)
+    rows = _search_conversation_rows(sessions, "diligence")
+    assert [r.get("match") for r in rows] == ["file", None, None, None, None]
+    assert [r.get("message_index") for r in rows] == [None, 5, 4, 3, 2]
+
+
+def test_two_files_published_in_one_message_yield_one_row(tmp_path: Path) -> None:
+    """At most one file row per ``message_index``: both grants resolve to the
+    same publishing message, so only the first is emitted."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create(_DEAL_SESSION)
+    first = sessions.store_published_snapshot("atr-diligence.md", b"one\n")
+    second = sessions.store_published_snapshot("other-diligence.md", b"two\n")
+    link = " ".join(
+        f"[{name}]({sessions.published_file_url(session.key, fid)})"
+        for fid, name in ((first, "atr-diligence.md"), (second, "other-diligence.md"))
+    )
+    session.add_message("assistant", f"Both: {link}")
+    sessions.grant_published_files(
+        session,
+        {first: "atr-diligence.md", second: "other-diligence.md"},
+        messages=session.messages,
+    )
+    sessions.save(session)
+    rows = _search_conversation_rows(sessions, "diligence")
+    # One file row for the shared publishing message, plus the message-text
+    # row for the assistant message itself (its content contains both names).
+    file_rows = _file_rows(rows)
+    assert len(file_rows) == 1
+    assert file_rows[0]["filename"] == "atr-diligence.md"
+    assert file_rows[0]["message_index"] == 0
+
+
+@pytest.mark.asyncio
+async def test_room_grant_search_is_still_owner_only(tmp_path: Path) -> None:
+    """A room credential is a different audience; with grants in play the route
+    must still refuse it with 401 (negative control for the new rows)."""
+    from nanobot.channels.websocket.tests.test_websocket_http_routes import _free_port
+
+    sessions, _key, _file_id, _filename = _seed_publication(tmp_path / "ws")
+    store = SharedRoomStore(sessions, token_ttl_s=300)
+    room_token, _credential = store.mint(
+        room_id=_ROOM_ID,
+        chat_id=_ROOM_CHAT,
+        participant_id=_PARTICIPANT_ID,
+        display_name="Guest",
+        role="contributor",
+    )
+    port = _free_port()
+    channel = _channel(sessions, port)
+    try:
+        response = await _get(
+            channel, port, "/api/search/conversations?q=diligence", token=room_token
+        )
+        assert response.status_code == 401, response.content
+    finally:
+        await channel.stop()
+
+
+def test_parity_fixture_sessions_without_grants_are_unaffected(tmp_path: Path) -> None:
+    """Every parity case must produce exactly the same rows as before the
+    file-match feature: no grants exist in the fixture, so no ``match`` key
+    may appear anywhere."""
+    from nanobot.webui.ws_http import _search_conversation_rows
+
+    assert all(
+        "published_file_grants" not in (line.get("metadata") or {})
+        for session in _load_parity()["sessions"]
+        for line in session["lines"]
+    )
+    for case in _load_parity()["cases"]:
+        sessions = _seed_raw(tmp_path / f"ws-{abs(hash(case['q']))}", _load_parity()["sessions"])
+        assert _search_conversation_rows(sessions, case["q"], limit=case["limit"]) == case[
+            "expected"
+        ]
+        assert all("match" not in row for row in case["expected"])
 
