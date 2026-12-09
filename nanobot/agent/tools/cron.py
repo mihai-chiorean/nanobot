@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
 
 from nanobot.agent.tools.base import Tool, ToolResult, tool_parameters
 from nanobot.agent.tools.context import ToolContext, current_request_context
@@ -18,7 +20,11 @@ from nanobot.agent.tools.schema import (
 from nanobot.cron.service import CronService
 from nanobot.cron.session_turns import is_cron_turn
 from nanobot.cron.types import CronJob, CronJobState, CronSchedule
+from nanobot.cron.work_plans import cancel_plan_for_removed_job
 from nanobot.session.keys import UNIFIED_SESSION_KEY
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from nanobot.work.store import WorkStore
 
 _CRON_PARAMETERS = tool_parameters_schema(
     action=StringSchema("Action to perform", enum=["add", "list", "remove"]),
@@ -57,9 +63,15 @@ _CRON_PARAMETERS = tool_parameters_schema(
 class CronTool(Tool):
     """Tool to schedule reminders and recurring tasks."""
 
-    def __init__(self, cron_service: CronService, default_timezone: str = "UTC"):
+    def __init__(
+        self,
+        cron_service: CronService,
+        default_timezone: str = "UTC",
+        work_store: WorkStore | None = None,
+    ):
         self._cron = cron_service
         self._default_timezone = default_timezone
+        self._work_store = work_store
 
     @classmethod
     def enabled(cls, ctx: ToolContext) -> bool:
@@ -70,7 +82,11 @@ class CronTool(Tool):
         cron_service = ctx.cron_service
         if cron_service is None:
             raise RuntimeError("CronTool requires an initialized cron service")
-        return cls(cron_service=cron_service, default_timezone=ctx.timezone)
+        return cls(
+            cron_service=cron_service,
+            default_timezone=ctx.timezone,
+            work_store=ctx.work_store,
+        )
 
     @staticmethod
     def _request_route() -> tuple[str, str, str, dict[str, Any]]:
@@ -297,11 +313,26 @@ class CronTool(Tool):
             lines.append("\n".join(parts))
         return "Scheduled jobs:\n" + "\n".join(lines)
 
+    def _cancel_work_plan(self, removed: CronJob) -> bool:
+        """MIT-2299: a removed ``work_task`` job's plan task must not stay Scheduled."""
+        if self._work_store is None:
+            return False
+        try:
+            remaining = self._cron.list_jobs(include_disabled=True)
+            return cancel_plan_for_removed_job(self._work_store, removed, remaining) is not None
+        except Exception:
+            # The job is already gone; the startup sweep corrects the plan later.
+            logger.exception("Could not cancel the Work plan of removed job {}", removed.id)
+            return False
+
     def _remove_job(self, job_id: str | None) -> str:
         if not job_id:
             return ToolResult.error("Error: job_id is required for remove")
+        job = self._cron.get_job(job_id)
         result = self._cron.remove_job(job_id)
         if result == "removed":
+            if job is not None and self._cancel_work_plan(job):
+                return f"Removed job {job_id}. Its Work item is now canceled."
             return f"Removed job {job_id}"
         if result == "protected":
             job = self._cron.get_job(job_id)

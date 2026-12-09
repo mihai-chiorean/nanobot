@@ -164,8 +164,17 @@ def _normalize_agent_turn_job(job: CronJob) -> bool:
     payload.session_key = _legacy_session_key(payload)
     payload.origin_channel = payload.origin_channel or payload.channel
     payload.origin_chat_id = payload.origin_chat_id or payload.to
+    legacy_meta = _persistable_origin_metadata(payload.channel_meta or {})
     if not payload.origin_metadata:
-        payload.origin_metadata = _persistable_origin_metadata(payload.channel_meta or {})
+        payload.origin_metadata = legacy_meta
+    elif "work_plan_task_id" in legacy_meta and "work_plan_task_id" not in payload.origin_metadata:
+        # MIT-2305: a legacy job that already had origin_metadata used to lose
+        # its plan linkage here. Carry over only that key: other channel_meta
+        # keys (e.g. work_chat_id) would change where the job delivers.
+        payload.origin_metadata = {
+            **payload.origin_metadata,
+            "work_plan_task_id": legacy_meta["work_plan_task_id"],
+        }
 
     payload.deliver = False
     payload.channel = None
