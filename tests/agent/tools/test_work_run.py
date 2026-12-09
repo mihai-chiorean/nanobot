@@ -270,7 +270,7 @@ async def test_a_repeating_job_reads_its_newest_run_and_lists_earlier_ones(
     assert reply["outcome"] == "no_change"
     earlier = reply["earlier_runs_with_this_title"]
     assert earlier["count"] == 2
-    assert earlier["older_matches_not_scanned"] is False
+    assert earlier["older_runs_not_scanned"] is False
     assert [run["run_id"] for run in earlier["newest"]] == [middle, oldest]
     assert set(earlier["newest"][0]) == {"run_id", "status", "created_at"}
 
@@ -310,22 +310,62 @@ async def test_different_titles_matching_reads_nothing_and_lists_them(tmp_path: 
         },
     ]
     assert reply["titles_not_listed"] == 0
-    assert reply["older_matches_not_scanned"] is False
+    assert reply["older_runs_not_scanned"] is False
 
 
 @pytest.mark.asyncio
-async def test_a_capped_title_scan_says_older_matches_were_not_counted(
+async def test_many_runs_of_one_job_do_not_hide_another_matching_title(tmp_path: Path) -> None:
+    """200 newer "Hourly digest" runs and one older "Monthly digest": "digest"
+    is ambiguous and must list both titles, not read the hourly run."""
+    store = _store(tmp_path)
+    monthly = _run(store, "Monthly digest", "2026-11-01T00:00:00.000000Z")
+    for index in range(200):
+        _run(store, "Hourly digest", f"2026-12-{1 + index // 24:02d}T{index % 24:02d}:00:00.000000Z")
+
+    reply = _decode(await _read(store, title="digest"))
+
+    assert "no run was read" in reply["error"]
+    assert [(choice["title"], choice["runs"]) for choice in reply["matching_titles"]] == [
+        ("Hourly digest", 200),
+        ("Monthly digest", 1),
+    ]
+    assert reply["matching_titles"][1]["newest_run"]["run_id"] == monthly
+    assert reply["older_runs_not_scanned"] is False
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_runs_are_scanned_and_the_result_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("nanobot.agent.tools.work._TITLE_SCAN_LIMIT", 3)
+    monkeypatch.setattr("nanobot.agent.tools.work._TITLE_SCAN_RUNS", 3)
     store = _store(tmp_path)
-    for day in range(1, 6):
+    _run(store, "Old tax reminder", "2026-01-01T00:00:00.000000Z")
+    for day in range(1, 4):
         _run(store, "Nightly digest", f"2026-12-{day:02d}T02:30:00.000000Z")
 
-    earlier = _decode(await _read(store, title="nightly"))["earlier_runs_with_this_title"]
+    # Exactly at the limit nothing is left out; one more run and the flag is set.
+    at_limit = _store(tmp_path / "at-limit")
+    for day in range(1, 4):
+        _run(at_limit, "Nightly digest", f"2026-12-{day:02d}T02:30:00.000000Z")
+    assert (
+        _decode(await _read(at_limit, title="nightly"))["earlier_runs_with_this_title"][
+            "older_runs_not_scanned"
+        ]
+        is False
+    )
 
-    assert earlier["count"] == 2
-    assert earlier["older_matches_not_scanned"] is True
+    found = _decode(await _read(store, title="nightly"))["earlier_runs_with_this_title"]
+    missed = await _read(store, title="tax reminder")
+    reply = json.loads(str(missed))
+
+    assert found == {
+        "count": 2,
+        "older_runs_not_scanned": True,
+        "newest": found["newest"],
+    }
+    assert missed.is_error
+    assert reply["older_runs_not_scanned"] is True
+    assert reply["recorded_run_titles"] == ["Nightly digest"]
 
 
 @pytest.mark.asyncio
@@ -364,7 +404,8 @@ async def test_no_word_in_common_is_not_found_and_lists_past_run_titles(tmp_path
         "only, not a list of schedules: a job can be scheduled and not have run yet. If "
         "one of them is the job meant, call work_run again with it."
     )
-    assert set(reply) == {"notice", "error", "recorded_run_titles"}
+    assert set(reply) == {"notice", "error", "recorded_run_titles", "older_runs_not_scanned"}
+    assert reply["older_runs_not_scanned"] is False
     # Up to five real titles, most recently run first, never a plan row.
     assert reply["recorded_run_titles"] == [f"Job number{index}" for index in (6, 5, 4, 3, 2)]
     assert short.is_error and "at least 2 characters" in str(short)
@@ -472,10 +513,17 @@ def _cron(tmp_path: Path, name: str = "cron") -> CronService:
     return CronService(tmp_path / name / "jobs.json")
 
 
-def _schedule(service: CronService, name: str, *, enabled: bool = True) -> None:
+def _schedule(
+    service: CronService,
+    name: str,
+    *,
+    enabled: bool = True,
+    expr: str = "0 9 * * *",
+    tz: str = "UTC",
+) -> None:
     job = service.add_job(
         name,
-        CronSchedule(kind="cron", expr="0 9 * * *", tz="UTC"),
+        CronSchedule(kind="cron", expr=expr, tz=tz),
         "SECRET JOB PROMPT",
         session_key=f"websocket:{CHAT_ID}",
         origin_channel="websocket",
@@ -512,13 +560,18 @@ async def test_a_scheduled_job_that_never_ran_is_named_on_a_miss(tmp_path: Path)
         "them is the job meant, call work_run again with it."
     )
     assert list(reply) == [
-        "notice", "error", "recorded_run_titles", "schedules_with_these_words",
+        "notice",
+        "error",
+        "recorded_run_titles",
+        "older_runs_not_scanned",
+        "schedules_with_these_words",
     ]
     assert reply["recorded_run_titles"] == ["Daily Newsletter Digest"]
     (schedule,) = reply["schedules_with_these_words"]
-    assert set(schedule) == {"name", "enabled", "next_run_at"}
+    assert set(schedule) == {"name", "enabled", "next_run_at", "time_zone"}
     assert schedule["name"] == "Garden report" and schedule["enabled"] is True
-    assert schedule["next_run_at"].endswith("T09:00:00Z")
+    assert schedule["time_zone"] == "UTC"
+    assert schedule["next_run_at"].endswith("T09:00:00+00:00")
     assert "SECRET JOB PROMPT" not in str(raw)
 
 
@@ -562,6 +615,40 @@ async def test_schedules_sharing_only_some_words_are_offered_not_asserted(
     assert schedules[0]["name"] == "Garden report"
     assert {"name": "Garden plan", "enabled": False, "next_run_at": None} in schedules
     assert {entry["name"] for entry in schedules} == {"Garden report", "Garden plan", "Weekly report"}
+
+
+@pytest.mark.asyncio
+async def test_next_run_is_given_in_the_jobs_own_time_zone(tmp_path: Path) -> None:
+    service = _cron(tmp_path)
+    _schedule(service, "Garden report", expr="0 18 * * 4", tz="America/Los_Angeles")
+
+    raw = await _with_cron(_store(tmp_path), service).execute(title="garden report")
+    (schedule,) = json.loads(str(raw))["schedules_with_these_words"]
+
+    assert schedule["time_zone"] == "America/Los_Angeles"
+    assert schedule["next_run_at"][10:] in {"T18:00:00-08:00", "T18:00:00-07:00"}
+
+
+@pytest.mark.asyncio
+async def test_a_miss_does_not_fold_pending_cron_actions_into_the_store(tmp_path: Path) -> None:
+    """The instance that owns the cron store merges and empties the action log
+    whenever it lists jobs. work_run runs on read-only turns, so its look at
+    the schedules must leave both files as they are, yet still see the job."""
+    owner = _cron(tmp_path)
+    owner.store_path.parent.mkdir(parents=True)
+    owner.store_path.write_text('{"version": 1, "jobs": []}', encoding="utf-8")
+    _schedule(_cron(tmp_path), "Garden report")  # another instance queues an add
+    owner._running = True  # as in the gateway: this instance persists what it loads
+    action_log = owner.store_path.parent / "action.jsonl"
+    before = (owner.store_path.read_bytes(), action_log.read_bytes())
+    assert before[1]
+
+    raw = await _with_cron(_store(tmp_path), owner).execute(title="garden report")
+
+    assert (owner.store_path.read_bytes(), action_log.read_bytes()) == before
+    assert [s["name"] for s in json.loads(str(raw))["schedules_with_these_words"]] == [
+        "Garden report"
+    ]
 
 
 @pytest.mark.asyncio

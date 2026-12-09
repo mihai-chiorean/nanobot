@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from nanobot.agent.tools.base import Tool, ToolResult, tool_parameters
 from nanobot.agent.tools.context import ToolContext
@@ -145,8 +146,9 @@ _OTHER_RUNS_LIMIT = 5
 _TITLE_CHOICES_LIMIT = 8
 _KNOWN_TITLES_LIMIT = 5
 _SCHEDULES_LIMIT = 5
-#: Newest title matches looked at; older ones are reported as not scanned.
-_TITLE_SCAN_LIMIT = 200
+#: Title lookups look at this many of the newest runs; when the store holds
+#: more, the result says ``older_runs_not_scanned``.
+_TITLE_SCAN_RUNS = 5_000
 
 #: The short text fields of an event payload worth returning. Tool arguments,
 #: plans and the result/error copy on ``status.changed`` are left out.
@@ -227,10 +229,19 @@ def _event_row(event: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _iso_ms(value: int | None) -> str | None:
+def _next_run(value: int | None, zone_name: str | None) -> dict[str, Any]:
+    """A job's next run in its own time zone (UTC when it has none)."""
     if not value:
-        return None
-    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"next_run_at": None}
+    zone: Any = timezone.utc
+    name = "UTC"
+    if zone_name:
+        try:
+            zone, name = ZoneInfo(zone_name), zone_name
+        except (KeyError, ValueError):
+            pass
+    moment = datetime.fromtimestamp(value / 1000, tz=zone)
+    return {"next_run_at": moment.isoformat(timespec="seconds"), "time_zone": name}
 
 
 def _run_ref(run: dict[str, Any]) -> dict[str, Any]:
@@ -334,30 +345,48 @@ class WorkRunTool(Tool):
         if len(title) < 2 or not words:
             return ToolResult.error("Error: title must be at least 2 characters to match a run.")
         store = self._store
-        runs = await store.run_io(store.find_runs, words, limit=_TITLE_SCAN_LIMIT)
-        scan_capped = len(runs) >= _TITLE_SCAN_LIMIT
-        if not runs:
-            return await self._no_run_under(words)
-        # Rows come best match first; only runs whose title has every word count
-        # as a match. Runs with some of the words are offered, never read.
-        matched = [run for run in runs if run["hits"] == len(words)]
-        by_title: dict[str, list[dict[str, Any]]] = {}
-        for run in matched or runs:
-            by_title.setdefault(str(run.get("title") or "").casefold(), []).append(run)
-        if matched and len(by_title) == 1:
-            task = await store.run_io(store.get_task, str(matched[0]["task_id"]))
+        found = await store.run_io(store.find_run_titles, words, scan_runs=_TITLE_SCAN_RUNS)
+        older = bool(found["older_runs_not_scanned"])
+        if not found["titles"]:
+            return await self._no_run_under(words, older)
+        # One entry per distinct title (case-folded), best match first. Only a
+        # title with every word counts as a match; titles with some of the words
+        # are offered, never read. Uniqueness is decided on titles, not runs, so
+        # a job with many runs cannot hide another job's title.
+        by_title: dict[str, dict[str, Any]] = {}
+        for row in found["titles"]:
+            entry = by_title.setdefault(
+                str(row["title"]).casefold(), {**row, "runs": 0, "spellings": []}
+            )
+            entry["runs"] += int(row["runs"])
+            entry["spellings"].append(str(row["title"]))
+            if str(row["created_at"]) > str(entry["created_at"]):
+                entry.update({key: row[key] for key in ("task_id", "status", "created_at")})
+        full = [entry for entry in by_title.values() if entry["hits"] == len(words)]
+        if len(full) == 1:
+            runs = await store.run_io(
+                store.runs_titled, full[0]["spellings"], limit=1 + _OTHER_RUNS_LIMIT
+            )
+            task = await store.run_io(store.get_task, str(runs[0]["task_id"])) if runs else None
             if task is None:
-                return await self._no_run_under(words)
-            return await self._reply(task, same_title_runs=matched, scan_capped=scan_capped)
+                return await self._no_run_under(words, older)
+            return await self._reply(
+                task,
+                earlier={
+                    "count": full[0]["runs"] - 1,
+                    "older_runs_not_scanned": older,
+                    "newest": [_run_ref(run) for run in runs[1:]],
+                },
+            )
         choices = [
             {
-                "title": _cut(group[0].get("title"), _EVENT_TEXT_CHARS),
-                "runs": len(group),
-                "newest_run": _run_ref(group[0]),
+                "title": _cut(entry["title"], _EVENT_TEXT_CHARS),
+                "runs": entry["runs"],
+                "newest_run": _run_ref(entry),
             }
-            for group in by_title.values()
+            for entry in (full or list(by_title.values()))
         ]
-        if matched:
+        if full:
             return json.dumps(
                 {
                     "notice": _UNTRUSTED_NOTICE,
@@ -367,7 +396,7 @@ class WorkRunTool(Tool):
                     ),
                     "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
                     "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
-                    "older_matches_not_scanned": scan_capped,
+                    "older_runs_not_scanned": older,
                 },
                 ensure_ascii=False,
             )
@@ -383,15 +412,17 @@ class WorkRunTool(Tool):
                 ),
                 "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
                 "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
-                "older_matches_not_scanned": scan_capped,
+                "older_runs_not_scanned": older,
                 **schedules,
             },
             ensure_ascii=False,
         )
 
-    async def _no_run_under(self, words: list[str]) -> ToolResult:
+    async def _no_run_under(self, words: list[str], older: bool) -> ToolResult:
         store = self._store
-        known = await store.run_io(store.run_titles, limit=_KNOWN_TITLES_LIMIT)
+        known = await store.run_io(
+            store.run_titles, limit=_KNOWN_TITLES_LIMIT, scan_runs=_TITLE_SCAN_RUNS
+        )
         lead, schedules = self._schedule_note(words)
         return ToolResult.error(
             json.dumps(
@@ -403,6 +434,7 @@ class WorkRunTool(Tool):
                         "If one of them is the job meant, call work_run again with it."
                     ),
                     "recorded_run_titles": [_cut(name, _EVENT_TEXT_CHARS) for name in known],
+                    "older_runs_not_scanned": older,
                     **schedules,
                 },
                 ensure_ascii=False,
@@ -421,7 +453,7 @@ class WorkRunTool(Tool):
         ranked = sorted(
             (
                 (title_word_hits(words, job.name), job)
-                for job in self._cron.list_jobs(include_disabled=True)
+                for job in self._cron.peek_jobs()
             ),
             key=lambda pair: -pair[0],
         )
@@ -430,7 +462,7 @@ class WorkRunTool(Tool):
             {
                 "name": _cut(job.name, _EVENT_TEXT_CHARS),
                 "enabled": bool(job.enabled),
-                "next_run_at": _iso_ms(job.state.next_run_at_ms),
+                **_next_run(job.state.next_run_at_ms, job.schedule.tz),
             }
             for _count, job in hits[:_SCHEDULES_LIMIT]
         ]
@@ -457,8 +489,7 @@ class WorkRunTool(Tool):
         self,
         task: dict[str, Any],
         *,
-        same_title_runs: list[dict[str, Any]] | None = None,
-        scan_capped: bool = False,
+        earlier: dict[str, Any] | None = None,
     ) -> str:
         store = self._store
         task_id = str(task.get("task_id") or "")
@@ -485,10 +516,6 @@ class WorkRunTool(Tool):
             ],
             "last_events": [_event_row(event) for event in events],
         }
-        if same_title_runs is not None and len(same_title_runs) > 1:
-            row["earlier_runs_with_this_title"] = {
-                "count": len(same_title_runs) - 1,
-                "older_matches_not_scanned": scan_capped,
-                "newest": [_run_ref(run) for run in same_title_runs[1 : 1 + _OTHER_RUNS_LIMIT]],
-            }
+        if earlier is not None and (earlier["count"] > 0 or earlier["older_runs_not_scanned"]):
+            row["earlier_runs_with_this_title"] = earlier
         return json.dumps(row, ensure_ascii=False)

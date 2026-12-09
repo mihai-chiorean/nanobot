@@ -415,48 +415,87 @@ class WorkStore:
             ).fetchone()
         return self._task_row(row)
 
-    def find_runs(self, query_words: list[str], *, limit: int = 200) -> list[dict[str, Any]]:
-        """Runs whose title has at least one of *query_words*, best match first.
+    def find_run_titles(
+        self, query_words: list[str], *, scan_runs: int = 5000, limit: int = 200
+    ) -> dict[str, Any]:
+        """Distinct run titles that have at least one of *query_words*.
 
-        Words match whole title words, case-folded, allowing a trailing
-        ``s``/``es``. Each row carries ``task_id``, ``title``, ``status``,
-        ``created_at`` and ``hits`` (how many query words its title has); rows
-        are ordered by hits, then newest first. Creation time is used because
-        later events on an old run move ``updated_at``. Schedule plan rows
-        (``mode = 'scheduled_plan'``) are not runs and are left out.
+        Only the newest *scan_runs* runs (by creation time) are looked at, so the
+        cost of a lookup does not grow with history; ``older_runs_not_scanned``
+        says whether the store holds more. Words match whole title words,
+        case-folded, allowing a trailing ``s``/``es``.
+
+        ``titles`` has one row per distinct title, best match first then newest:
+        ``title``, ``hits`` (query words in the title), ``runs`` (how many scanned
+        runs carry it) and the ``task_id``, ``status`` and ``created_at`` of its
+        newest run. Grouping happens before the *limit*, so many runs of one job
+        cannot hide another job's title. Schedule plan rows
+        (``mode = 'scheduled_plan'``) are not runs and are left out. Creation
+        time is used because later events on an old run move ``updated_at``.
         """
-        limit = max(1, min(limit, 200))
         with self._connect() as connection:
             connection.create_function(
                 "word_hits", 1, lambda title: title_word_hits(query_words, title)
             )
+            total = connection.execute(
+                "SELECT COUNT(*) FROM work_tasks WHERE mode != 'scheduled_plan'"
+            ).fetchone()[0]
+            # With MAX() SQLite takes the bare columns from the newest row.
             rows = connection.execute(
                 """
-                SELECT task_id, title, status, created_at, hits FROM (
-                    SELECT task_id, title, status, created_at, word_hits(title) AS hits
-                    FROM work_tasks
+                SELECT title, word_hits(title) AS hits, COUNT(*) AS runs,
+                       task_id, status, MAX(created_at) AS created_at
+                FROM (
+                    SELECT task_id, title, status, created_at FROM work_tasks
                     WHERE mode != 'scheduled_plan'
+                    ORDER BY created_at DESC, task_id DESC
+                    LIMIT ?
                 )
-                WHERE hits > 0
-                ORDER BY hits DESC, created_at DESC, task_id DESC
+                GROUP BY title
+                HAVING hits > 0
+                ORDER BY hits DESC, created_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (max(1, scan_runs), max(1, min(limit, 200))),
+            ).fetchall()
+        return {
+            "titles": [dict(row) for row in rows],
+            "older_runs_not_scanned": total > scan_runs,
+        }
+
+    def runs_titled(self, titles: list[str], *, limit: int = 6) -> list[dict[str, Any]]:
+        """The newest runs whose title is one of *titles* (exact), newest first."""
+        if not titles:
+            return []
+        marks = ", ".join("?" for _ in titles)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT task_id, title, status, created_at FROM work_tasks
+                WHERE mode != 'scheduled_plan' AND title IN ({marks})
+                ORDER BY created_at DESC, task_id DESC
+                LIMIT ?
+                """,
+                (*titles, max(1, min(limit, 50))),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def run_titles(self, *, limit: int = 5) -> list[str]:
-        """Distinct titles of runs (never schedule plans), most recently run first."""
+    def run_titles(self, *, limit: int = 5, scan_runs: int = 5000) -> list[str]:
+        """Distinct titles among the newest *scan_runs* runs, most recently run first."""
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT title FROM work_tasks
-                WHERE mode != 'scheduled_plan'
+                SELECT title FROM (
+                    SELECT title, created_at FROM work_tasks
+                    WHERE mode != 'scheduled_plan'
+                    ORDER BY created_at DESC, task_id DESC
+                    LIMIT ?
+                )
                 GROUP BY title
                 ORDER BY MAX(created_at) DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 50)),),
+                (max(1, scan_runs), max(1, min(limit, 50))),
             ).fetchall()
         return [str(row["title"]) for row in rows]
 

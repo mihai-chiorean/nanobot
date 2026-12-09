@@ -364,44 +364,72 @@ class CronService:
                 return None
         return jobs, version
 
+    def _apply_pending_actions(self, jobs_map: dict[str, CronJob]) -> bool:
+        """Apply the action log's entries to *jobs_map*; return whether any applied.
+
+        Only reads the log. The caller holds ``self._lock``.
+        """
+        changed = False
+        with open(self._action_path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    line = line.strip()
+                    action = json.loads(line)
+                    if "action" not in action:
+                        continue
+                    if action["action"] == "del":
+                        job_id = action.get("params", {}).get("job_id")
+                        if isinstance(job_id, str) and job_id:
+                            jobs_map.pop(job_id, None)
+                    else:
+                        j = CronJob.from_dict(action.get("params", {}))
+                        _normalize_agent_turn_job(j)
+                        jobs_map[j.id] = j
+                    changed = True
+                except Exception:
+                    logger.exception("load action line error")
+                    continue
+        return changed
+
     def _merge_action(self) -> None:
         if not self._action_path.exists():
             return
 
         jobs_map = {job.id: job for job in self._store.jobs}  # pyright: ignore[reportOptionalMemberAccess]
 
-        def _update(params: dict[str, Any]) -> None:
-            j = CronJob.from_dict(params)
-            _normalize_agent_turn_job(j)
-            jobs_map[j.id] = j
-
-        def _del(params: dict[str, Any]) -> None:
-            job_id = params.get("job_id")
-            if isinstance(job_id, str) and job_id:
-                jobs_map.pop(job_id, None)
-
         with self._lock:
-            with open(self._action_path, "r", encoding="utf-8") as f:
-                changed = False
-                for line in f:
-                    try:
-                        line = line.strip()
-                        action = json.loads(line)
-                        if "action" not in action:
-                            continue
-                        if action["action"] == "del":
-                            _del(action.get("params", {}))
-                        else:
-                            _update(action.get("params", {}))
-                        changed = True
-                    except Exception:
-                        logger.exception("load action line error")
-                        continue
+            changed = self._apply_pending_actions(jobs_map)
             self._store.jobs = list(jobs_map.values())  # pyright: ignore[reportOptionalMemberAccess]
             if self._should_persist_store() and changed:
                 self._action_path.write_text("", encoding="utf-8")
                 self._save_store()
         return
+
+    def peek_jobs(self) -> list[CronJob]:
+        """All jobs, with pending action-log entries applied, without writing.
+
+        ``list_jobs`` reloads the store and, on the instance that owns it,
+        folds the action log into ``jobs.json`` and empties the log. This is the
+        same merged view for callers that must not change state (read-only
+        turns): nothing is saved, the log is left as it is, and the in-memory
+        store is not replaced.
+        """
+        if self._store is not None:
+            jobs = self._store.jobs
+        elif self.store_path.exists():
+            try:
+                data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                jobs = [CronJob.from_store_dict(item) for item in data.get("jobs", [])]
+            except Exception:
+                logger.exception("Cron: could not read the job store for a peek")
+                jobs = []
+        else:
+            jobs = []
+        jobs_map = {job.id: job for job in jobs}
+        if self._action_path.exists():
+            with self._lock:
+                self._apply_pending_actions(jobs_map)
+        return sorted(jobs_map.values(), key=lambda j: j.state.next_run_at_ms or float("inf"))
 
     def _load_store(self, *, reload_during_execution: bool = False) -> CronStore | None:
         """Load jobs from disk. Reloads automatically if file was modified externally.
