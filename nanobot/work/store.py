@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import re
 import shutil
 import sqlite3
 import uuid
@@ -28,6 +29,28 @@ MAX_TASK_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_TENANT_ARTIFACT_BYTES = 1024 * 1024 * 1024
 MAX_EVENTS_PER_TASK = 10_000
 MAX_EVENT_PAGE = 500
+
+_WORD_RE = re.compile(r"\w+")
+
+
+def title_words(text: Any) -> list[str]:
+    """The case-folded words of *text*, in order, without duplicates."""
+    return list(dict.fromkeys(_WORD_RE.findall(str(text or "").casefold())))
+
+
+def _same_word(left: str, right: str) -> bool:
+    """Equal, or singular/plural of each other by a trailing ``s``/``es``."""
+    return (
+        left == right
+        or left in (right + "s", right + "es")
+        or right in (left + "s", left + "es")
+    )
+
+
+def title_word_hits(query_words: list[str], title: Any) -> int:
+    """How many of *query_words* are words of *title*."""
+    words = title_words(title)
+    return sum(any(_same_word(query, word) for word in words) for query in query_words)
 
 
 def utc_now() -> str:
@@ -380,6 +403,102 @@ class WorkStore:
             ).fetchone()
         return self._task_row(row)
 
+    def get_task_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        """The task created for *request_id* (ziggy-work's id for the run).
+
+        ziggy-work sends its own task id as the ``work.create`` idempotency key,
+        so the id the Work app shows differs from the runtime's ``task_id``.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM work_tasks WHERE request_id = ?", (request_id,)
+            ).fetchone()
+        return self._task_row(row)
+
+    def find_run_titles(
+        self, query_words: list[str], *, scan_runs: int = 5000, limit: int = 200
+    ) -> dict[str, Any]:
+        """Distinct run titles that have at least one of *query_words*.
+
+        Only the newest *scan_runs* runs (by creation time) are looked at, so the
+        cost of a lookup does not grow with history; ``older_runs_not_scanned``
+        says whether the store holds more. Words match whole title words,
+        case-folded, allowing a trailing ``s``/``es``.
+
+        ``titles`` has one row per distinct title, best match first then newest:
+        ``title``, ``hits`` (query words in the title), ``runs`` (how many scanned
+        runs carry it) and the ``task_id``, ``status`` and ``created_at`` of its
+        newest run. Grouping happens before the *limit*, so many runs of one job
+        cannot hide another job's title. Schedule plan rows
+        (``mode = 'scheduled_plan'``) are not runs and are left out. Creation
+        time is used because later events on an old run move ``updated_at``.
+        """
+        with self._connect() as connection:
+            connection.create_function(
+                "word_hits", 1, lambda title: title_word_hits(query_words, title)
+            )
+            total = connection.execute(
+                "SELECT COUNT(*) FROM work_tasks WHERE mode != 'scheduled_plan'"
+            ).fetchone()[0]
+            # With MAX() SQLite takes the bare columns from the newest row.
+            rows = connection.execute(
+                """
+                SELECT title, word_hits(title) AS hits, COUNT(*) AS runs,
+                       task_id, status, MAX(created_at) AS created_at
+                FROM (
+                    SELECT task_id, title, status, created_at FROM work_tasks
+                    WHERE mode != 'scheduled_plan'
+                    ORDER BY created_at DESC, task_id DESC
+                    LIMIT ?
+                )
+                GROUP BY title
+                HAVING hits > 0
+                ORDER BY hits DESC, created_at DESC
+                LIMIT ?
+                """,
+                (max(1, scan_runs), max(1, min(limit, 200))),
+            ).fetchall()
+        return {
+            "titles": [dict(row) for row in rows],
+            "older_runs_not_scanned": total > scan_runs,
+        }
+
+    def runs_titled(self, titles: list[str], *, limit: int = 6) -> list[dict[str, Any]]:
+        """The newest runs whose title is one of *titles* (exact), newest first."""
+        if not titles:
+            return []
+        marks = ", ".join("?" for _ in titles)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT task_id, title, status, created_at FROM work_tasks
+                WHERE mode != 'scheduled_plan' AND title IN ({marks})
+                ORDER BY created_at DESC, task_id DESC
+                LIMIT ?
+                """,
+                (*titles, max(1, min(limit, 50))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def run_titles(self, *, limit: int = 5, scan_runs: int = 5000) -> list[str]:
+        """Distinct titles among the newest *scan_runs* runs, most recently run first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT title FROM (
+                    SELECT title, created_at FROM work_tasks
+                    WHERE mode != 'scheduled_plan'
+                    ORDER BY created_at DESC, task_id DESC
+                    LIMIT ?
+                )
+                GROUP BY title
+                ORDER BY MAX(created_at) DESC
+                LIMIT ?
+                """,
+                (max(1, scan_runs), max(1, min(limit, 50))),
+            ).fetchall()
+        return [str(row["title"]) for row in rows]
+
     def list_tasks(
         self,
         *,
@@ -590,6 +709,16 @@ class WorkStore:
                     created_at=now,
                 )
 
+    @staticmethod
+    def _event_item(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            payload = json.loads(item.pop("payload_json") or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        item["payload"] = payload
+        return item
+
     def list_events(
         self,
         task_id: str,
@@ -608,16 +737,22 @@ class WorkStore:
                 """,
                 (task_id, after_seq, limit),
             ).fetchall()
-        events: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            try:
-                payload = json.loads(item.pop("payload_json") or "{}")
-            except json.JSONDecodeError:
-                payload = {}
-            item["payload"] = payload
-            events.append(item)
-        return events
+        return [self._event_item(row) for row in rows]
+
+    def recent_events(self, task_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """The newest *limit* events of *task_id*, oldest of them first."""
+        limit = max(1, min(limit, MAX_EVENT_PAGE))
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_events
+                WHERE task_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (task_id, limit),
+            ).fetchall()
+        return [self._event_item(row) for row in reversed(rows)]
 
     def list_steps(self, task_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
