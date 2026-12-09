@@ -85,7 +85,6 @@ _PUBLISHED_FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _PUBLISHED_GRANTS_KEY = "published_file_grants"
 _PUBLISHED_PROVENANCE_KEY = "published_file_provenance"
 _PUBLISHED_MESSAGE_ID_KEY = "_published_message_id"
-_PUBLISHED_TIMESTAMP_KEY = "timestamp"
 _MAX_PUBLISHED_FILE_BYTES = 2 * 1024 * 1024
 
 
@@ -2101,7 +2100,7 @@ class SessionManager:
             if visible.get("role") == "assistant":
                 content = cast(str, visible["content"])
                 digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                timestamp = message.get(_PUBLISHED_TIMESTAMP_KEY)
+                timestamp = message.get("timestamp")
                 message_id = message.get(_PUBLISHED_MESSAGE_ID_KEY)
                 copied: list[tuple[str, str]] = []
                 for file_id, grant in grants.items():
@@ -2115,7 +2114,7 @@ class SessionManager:
                         or not any(
                             isinstance(record, dict)
                             and record.get("message_sha256") == digest
-                            and record.get(_PUBLISHED_TIMESTAMP_KEY) == timestamp
+                            and record.get("timestamp") == timestamp
                             and record.get("message_id") == message_id
                             for record in records
                         )
@@ -2141,7 +2140,7 @@ class SessionManager:
                         copied_provenance.setdefault(file_id, []).append(
                             {
                                 "message_sha256": rewritten_digest,
-                                _PUBLISHED_TIMESTAMP_KEY: timestamp,
+                                "timestamp": timestamp,
                                 "message_id": destination_message_id,
                             }
                         )
@@ -2428,7 +2427,7 @@ class SessionManager:
             if not isinstance(content, str):
                 continue
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            timestamp = message.get(_PUBLISHED_TIMESTAMP_KEY)
+            timestamp = message.get("timestamp")
             for file_id, filename in publications.items():
                 if (
                     _PUBLISHED_FILE_ID_RE.fullmatch(file_id) is None
@@ -2453,7 +2452,7 @@ class SessionManager:
                 records = cast(list[Any], raw_records)
                 record = {
                     "message_sha256": digest,
-                    _PUBLISHED_TIMESTAMP_KEY: timestamp,
+                    "timestamp": timestamp,
                     "message_id": message_id,
                 }
                 if record not in records:
