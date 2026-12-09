@@ -246,7 +246,14 @@ def test_tool_contract_routes_run_status_questions_to_work_run(tmp_path: Path) -
     prompt = builder.build_system_prompt(channel="websocket")
     contract = prompt.split("## Scheduling and Background Work", 1)[1].split("\n#", 1)[0]
     assert contract.count("`work_run`") == 1
-    assert "answer from the run it returns" in contract
+    assert (
+        "- When the user asks whether a scheduled or background job ran, or what it found, "
+        "call `work_run` with one or two words from the job's name as it is written (keep "
+        "the name's own language and spelling) or with its run id, and answer from the run "
+        "it returns. Do not search files, re-run the work or guess. If it finds no run, try "
+        "once more with a name it suggests; if there is still none, say you have no record "
+        "of a run, not that the job does not exist.\n"
+    ) in contract
 
     assert "work_run" not in builder.build_system_prompt(shared_room=True, channel="websocket")
     unscheduled = ContextBuilder(workspace, workflow_scheduling=True, cron_scheduling=False)

@@ -16,7 +16,7 @@ from nanobot.work.context import (
     current_work_store,
     current_workspace,
 )
-from nanobot.work.store import WorkStore
+from nanobot.work.store import WorkStore, title_words
 
 
 @tool_parameters(
@@ -139,6 +139,7 @@ _EVENT_TEXT_CHARS = 200
 _ARTIFACT_LIMIT = 5
 _OTHER_RUNS_LIMIT = 5
 _TITLE_CHOICES_LIMIT = 8
+_KNOWN_TITLES_LIMIT = 5
 #: Newest title matches looked at; older ones are reported as not scanned.
 _TITLE_SCAN_LIMIT = 200
 
@@ -236,10 +237,11 @@ def _run_ref(run: dict[str, Any]) -> dict[str, Any]:
             max_length=64,
         ),
         title=StringSchema(
-            "Words from the run's title (the start of its instructions is also "
-            "searched), matched case-insensitively. If every "
-            "match has the same title, the newest of those runs is read; if the "
-            "matches have different titles, nothing is read and the titles are listed.",
+            "Words from the run's title, matched word by word, case-insensitively "
+            "(a plural matches a singular). If every match has the same title, the "
+            "newest of those runs is read; if the matches have different titles, or "
+            "only some of the words match, nothing is read and the titles are listed. "
+            "Use words as written in the job's title; a translation will not match.",
             min_length=2,
             max_length=200,
         ),
@@ -315,51 +317,81 @@ class WorkRunTool(Tool):
         return await self._reply(task)
 
     async def _read_by_title(self, title: str) -> str:
-        if len(title) < 2:
+        words = title_words(title)
+        if len(title) < 2 or not words:
             return ToolResult.error("Error: title must be at least 2 characters to match a run.")
         store = self._store
-        runs = await store.run_io(store.find_runs, title, limit=_TITLE_SCAN_LIMIT)
+        runs = await store.run_io(store.find_runs, words, limit=_TITLE_SCAN_LIMIT)
+        scan_capped = len(runs) >= _TITLE_SCAN_LIMIT
         if not runs:
-            return ToolResult.error(
-                f"Error: no Work run found with a title containing {title!r}. {_RECORD_SCOPE}"
-            )
+            return await self._no_run_under(title)
+        # Rows come best match first; only runs whose title has every word count
+        # as a match. Runs with some of the words are offered, never read.
+        matched = [run for run in runs if run["hits"] == len(words)]
         by_title: dict[str, list[dict[str, Any]]] = {}
-        for run in runs:
+        for run in matched or runs:
             by_title.setdefault(str(run.get("title") or "").casefold(), []).append(run)
-        if len(by_title) > 1:
-            choices = [
-                {
-                    "title": _cut(group[0].get("title"), _EVENT_TEXT_CHARS),
-                    "runs": len(group),
-                    "newest_run": _run_ref(group[0]),
-                }
-                for group in by_title.values()
-            ]
-            return json.dumps(
+        if matched and len(by_title) == 1:
+            task = await store.run_io(store.get_task, str(matched[0]["task_id"]))
+            if task is None:
+                return await self._no_run_under(title)
+            return await self._reply(task, same_title_runs=matched, scan_capped=scan_capped)
+        choices = [
+            {
+                "title": _cut(group[0].get("title"), _EVENT_TEXT_CHARS),
+                "runs": len(group),
+                "newest_run": _run_ref(group[0]),
+            }
+            for group in by_title.values()
+        ]
+        if matched:
+            error = (
+                "Runs with different titles match; no run was read. Call work_run "
+                "again with the run_id of the one meant, or ask the user."
+            )
+        else:
+            error = (
+                "No run recorded under that name; no run was read. These titles have "
+                "some of the words. Call work_run again with one of these titles or "
+                "run ids if it is the job meant."
+            )
+        return json.dumps(
+            {
+                "notice": _UNTRUSTED_NOTICE,
+                "error": error,
+                "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
+                "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
+                "older_matches_not_scanned": scan_capped,
+            },
+            ensure_ascii=False,
+        )
+
+    async def _no_run_under(self, title: str) -> ToolResult:
+        store = self._store
+        known = await store.run_io(store.run_titles, limit=_KNOWN_TITLES_LIMIT)
+        return ToolResult.error(
+            json.dumps(
                 {
                     "notice": _UNTRUSTED_NOTICE,
                     "error": (
-                        "Runs with different titles match; no run was read. Call "
-                        "work_run again with the run_id of the one meant, or ask the user."
+                        f"No run recorded under that name ({_cut(title, _EVENT_TEXT_CHARS)!r}). "
+                        "This does not show whether a schedule exists, is paused or was "
+                        "cancelled: only runs that started in this runtime are recorded. "
+                        "If one of known_job_titles is the job meant, call work_run again "
+                        "with that title."
                     ),
-                    "matching_titles": choices[:_TITLE_CHOICES_LIMIT],
-                    "titles_not_listed": max(0, len(choices) - _TITLE_CHOICES_LIMIT),
-                    "older_matches_not_scanned": len(runs) >= _TITLE_SCAN_LIMIT,
+                    "known_job_titles": [_cut(name, _EVENT_TEXT_CHARS) for name in known],
                 },
                 ensure_ascii=False,
             )
-        task = await store.run_io(store.get_task, str(runs[0]["task_id"]))
-        if task is None:
-            return ToolResult.error(
-                f"Error: no Work run found with a title containing {title!r}. {_RECORD_SCOPE}"
-            )
-        return await self._reply(task, same_title_runs=runs)
+        )
 
     async def _reply(
         self,
         task: dict[str, Any],
         *,
         same_title_runs: list[dict[str, Any]] | None = None,
+        scan_capped: bool = False,
     ) -> str:
         store = self._store
         task_id = str(task.get("task_id") or "")
@@ -389,7 +421,7 @@ class WorkRunTool(Tool):
         if same_title_runs is not None and len(same_title_runs) > 1:
             row["earlier_runs_with_this_title"] = {
                 "count": len(same_title_runs) - 1,
-                "older_matches_not_scanned": len(same_title_runs) >= _TITLE_SCAN_LIMIT,
+                "older_matches_not_scanned": scan_capped,
                 "newest": [_run_ref(run) for run in same_title_runs[1 : 1 + _OTHER_RUNS_LIMIT]],
             }
         return json.dumps(row, ensure_ascii=False)

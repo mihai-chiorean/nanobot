@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import re
 import shutil
 import sqlite3
 import uuid
@@ -28,6 +29,28 @@ MAX_TASK_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_TENANT_ARTIFACT_BYTES = 1024 * 1024 * 1024
 MAX_EVENTS_PER_TASK = 10_000
 MAX_EVENT_PAGE = 500
+
+_WORD_RE = re.compile(r"\w+")
+
+
+def title_words(text: Any) -> list[str]:
+    """The case-folded words of *text*, in order, without duplicates."""
+    return list(dict.fromkeys(_WORD_RE.findall(str(text or "").casefold())))
+
+
+def _same_word(left: str, right: str) -> bool:
+    """Equal, or singular/plural of each other by a trailing ``s``/``es``."""
+    return (
+        left == right
+        or left in (right + "s", right + "es")
+        or right in (left + "s", left + "es")
+    )
+
+
+def title_word_hits(query_words: list[str], title: Any) -> int:
+    """How many of *query_words* are words of *title*."""
+    words = title_words(title)
+    return sum(any(_same_word(query, word) for word in words) for query in query_words)
 
 
 def utc_now() -> str:
@@ -392,32 +415,50 @@ class WorkStore:
             ).fetchone()
         return self._task_row(row)
 
-    def find_runs(self, text: str, *, limit: int = 200) -> list[dict[str, Any]]:
-        """Runs whose title or prompt preview contains *text*, newest first.
+    def find_runs(self, query_words: list[str], *, limit: int = 200) -> list[dict[str, Any]]:
+        """Runs whose title has at least one of *query_words*, best match first.
 
-        Schedule plan rows (``mode = 'scheduled_plan'``) are not runs and are
-        left out. Rows carry only ``task_id``, ``title``, ``status`` and
-        ``created_at``; ordering is by creation because later events on an old
-        run (and on plan rows) move ``updated_at``.
+        Words match whole title words, case-folded, allowing a trailing
+        ``s``/``es``. Each row carries ``task_id``, ``title``, ``status``,
+        ``created_at`` and ``hits`` (how many query words its title has); rows
+        are ordered by hits, then newest first. Creation time is used because
+        later events on an old run move ``updated_at``. Schedule plan rows
+        (``mode = 'scheduled_plan'``) are not runs and are left out.
         """
-        needle = text.casefold()
         limit = max(1, min(limit, 200))
         with self._connect() as connection:
             connection.create_function(
-                "casefold", 1, lambda value: str(value or "").casefold(), deterministic=True
+                "word_hits", 1, lambda title: title_word_hits(query_words, title)
             )
             rows = connection.execute(
                 """
-                SELECT task_id, title, status, created_at FROM work_tasks
-                WHERE mode != 'scheduled_plan'
-                  AND (instr(casefold(title), ?) > 0
-                       OR instr(casefold(prompt_preview), ?) > 0)
-                ORDER BY created_at DESC, task_id DESC
+                SELECT task_id, title, status, created_at, hits FROM (
+                    SELECT task_id, title, status, created_at, word_hits(title) AS hits
+                    FROM work_tasks
+                    WHERE mode != 'scheduled_plan'
+                )
+                WHERE hits > 0
+                ORDER BY hits DESC, created_at DESC, task_id DESC
                 LIMIT ?
                 """,
-                (needle, needle, limit),
+                (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def run_titles(self, *, limit: int = 5) -> list[str]:
+        """Distinct titles of runs (never schedule plans), most recently run first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT title FROM work_tasks
+                WHERE mode != 'scheduled_plan'
+                GROUP BY title
+                ORDER BY MAX(created_at) DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 50)),),
+            ).fetchall()
+        return [str(row["title"]) for row in rows]
 
     def list_tasks(
         self,
