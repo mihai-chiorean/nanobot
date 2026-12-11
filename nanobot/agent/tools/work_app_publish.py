@@ -19,6 +19,20 @@ Validation here mirrors those bounds (fail closed *before* any MCP call so an
 oversize payload never reaches the connector), but the connector remains the
 authority: its refusals surface verbatim in the tool result.
 
+The source is named either as one file (``source_path``, published as
+``src/App.tsx``: the usual shape of a job that keeps its app in a single
+``.tsx`` file) or as a directory holding ``src/`` (``source_dir``).
+
+Paths go through the guard the file tools use (``resolve_workspace_path``)
+and the same sensitive-path rules as ``read_file`` (``is_sensitive_path`` on
+the path as given and as resolved, and the workspace history refusal). Unlike
+the file tools the boundary is the turn's project in every access mode,
+because what this tool reads leaves the host.
+
+The file contents go to the connector and nowhere else: the tool result is a
+short status with byte counts, and the nested connector call is recorded in
+``audit.jsonl`` with sizes in place of ``source`` and ``data``.
+
 MCP tools are located by ``_original_name`` (``work_app_update`` /
 ``work_app_create`` / ``work_app_poll``), the same lookup
 ``schedule_work`` uses for ``work_schedule_create`` (SR-23), and called
@@ -57,6 +71,8 @@ from nanobot.agent.tools.schema import (
     tool_parameters_schema,
 )
 from nanobot.security.workspace_access import current_tool_workspace
+from nanobot.utils.gitstore import history_dir_for
+from nanobot.utils.sensitive import is_sensitive_path
 
 if TYPE_CHECKING:
     from nanobot.agent.tools.context import ToolContext
@@ -69,6 +85,10 @@ MAX_DATA_BYTES = 2 * 1024 * 1024
 
 #: Source extensions the artifact runtime accepts under ``src/``.
 SOURCE_EXTENSIONS = {".ts", ".tsx", ".css", ".json"}
+
+#: Name a single ``source_path`` file is published under: the entry file the
+#: Work App build expects.
+SINGLE_SOURCE_NAME = "src/App.tsx"
 
 #: MCP original names of the ziggy-connectors Work App tools.
 WORK_APP_UPDATE_TOOL = "work_app_update"
@@ -97,14 +117,20 @@ _PARAMETERS = tool_parameters_schema(
     title=StringSchema(
         "App version title, from 1 to 160 characters."
     ),
+    source_path=StringSchema(
+        "Workspace path of the app's single .tsx source file (max 512 KiB). It "
+        "is published as src/App.tsx whatever the file is called. Give either "
+        "source_path or source_dir."
+    ),
     source_dir=StringSchema(
-        "Workspace-relative directory whose src/ files become the app source. "
-        "Collects src/**/*.ts, *.tsx, *.css and *.json (max 32 files, 512 KiB "
-        "total)."
+        "For an app with several source files: workspace directory whose src/ "
+        "files become the app source. Collects src/**/*.ts, *.tsx, *.css and "
+        "*.json (max 32 files, 512 KiB total). Give either source_path or "
+        "source_dir."
     ),
     data_path=StringSchema(
-        "Workspace-relative path to a JSON object file with the app's data "
-        "(max 2 MiB encoded)."
+        "Workspace path of a JSON file holding the app's data: one JSON object "
+        "(max 2 MiB)."
     ),
     feedback_action_id=StringSchema(
         "Optional action ID declaring a feedback interaction for this version."
@@ -120,13 +146,16 @@ _PARAMETERS = tool_parameters_schema(
         "Data field (dot path, e.g. deals.*.url) the open_url action may open. "
         "Required when open_url_action_id is set."
     ),
-    required=["title", "source_dir", "data_path"],
+    required=["title", "data_path"],
     description=(
-        "Publish (create or update) a Ziggy Work App from files in the current "
-        "workspace. File contents never pass through the model: give the source "
-        "directory and the data JSON path, and this tool reads them and queues "
-        "the version, then polls the build. Use it instead of work_app_update / "
-        "work_app_create for any non-trivial app."
+        "Publish (create or update) a Ziggy Work App from files in the workspace. "
+        "When the app's source or data is already in a file, or is longer than "
+        "about 2,000 characters, use this instead of typing it into "
+        "work_app_update or work_app_create: give the file paths, and this tool "
+        "reads the files, sends them and polls the build. If the content is not "
+        "in a file yet, write it to one first (with a script for anything long). "
+        "The reply is a short status (app id, version, build status, byte "
+        "counts), not the file contents."
     ),
 )
 
@@ -169,9 +198,10 @@ class WorkAppPublishTool(Tool):
     async def execute(
         self,
         title: str = "",
-        source_dir: str = "",
+        source_dir: str | None = None,
         data_path: str = "",
         app_id: str | None = None,
+        source_path: str | None = None,
         workflow_ref: str | None = None,
         name: str | None = None,
         feedback_action_id: str | None = None,
@@ -181,7 +211,7 @@ class WorkAppPublishTool(Tool):
         **_: Any,
     ) -> str:
         try:
-            source, source_bytes = self._collect_source(source_dir)
+            source, source_bytes = self._read_source(source_path, source_dir)
             data_bytes = self._read_data(data_path)
             actions = _action_arguments(
                 feedback_action_id=feedback_action_id,
@@ -223,11 +253,24 @@ class WorkAppPublishTool(Tool):
         # the same bytes under a new title or for another app are a new
         # operation, and an identical retry replays the recorded version.
         idempotency_key = idempotency_key_for(source_bytes, data_bytes, arguments)
+        arguments["idempotency_key"] = idempotency_key
+        sizes = {
+            "source_files": len(source),
+            "source_bytes": sum(len(text.encode("utf-8")) for text in source.values()),
+            "data_bytes": len(data_bytes),
+        }
+        # What audit.jsonl records for the connector call: the same request
+        # with sizes where the file contents are.
+        audit_arguments = {
+            **arguments,
+            "source": f"[{sizes['source_files']} file(s), {sizes['source_bytes']} bytes "
+            "from workspace files]",
+            "data": f"[{sizes['data_bytes']} bytes from a workspace file]",
+        }
         arguments["source"] = source
         arguments["data"] = data_object(data_bytes)
-        arguments["idempotency_key"] = idempotency_key
 
-        result = await self._call_connector(tool, arguments)
+        result = await self._call_connector(tool, arguments, audit_arguments)
         if isinstance(result, ToolResult) and result.is_error:
             return result
 
@@ -238,7 +281,7 @@ class WorkAppPublishTool(Tool):
                 f"app_id; poll {WORK_APP_POLL_TOOL} manually with the app id from "
                 f"the reply: {str(result)[:300]}"
             )
-        return await self._poll_build(resolved_app_id, result)
+        return await self._poll_build(resolved_app_id, result, sizes)
 
     # -- workspace collection -------------------------------------------------
 
@@ -254,30 +297,130 @@ class WorkAppPublishTool(Tool):
         project = current_tool_workspace(self._workspace).project_path
         return Path(project if project is not None else self._workspace).expanduser()
 
-    def _collect_source(self, source_dir: str) -> tuple[dict[str, str], bytes]:
-        """Read every eligible ``src/**`` file under *source_dir*.
+    def _resolve(self, raw: str, argument: str) -> Path:
+        """Resolve one path argument the way ``read_file`` would, or refuse it.
 
-        Returns the connector-shaped ``{path: contents}`` map and the exact
-        byte payload the idempotency key hashes. Paths are resolved through
-        the shared workspace guard; a directory outside the workspace is
-        rejected before any file is read.
+        The guard is the file tools' ``resolve_workspace_path``; the
+        sensitive-path rules are ``read_file``'s: ``is_sensitive_path`` on the
+        path as given and again as resolved (a link under an innocent name, or
+        a ``..`` that lands on credential material), and the workspace
+        history is never readable.
         """
-        if not source_dir.strip():
-            raise WorkAppPublishError("source_dir is required.")
+        if is_sensitive_path(raw):
+            raise WorkAppPublishError(_sensitive_path_message(argument, raw))
         boundary = self._boundary()
         try:
             # allowed_dir pins the boundary to the turn's project itself: the
             # tool must never widen to media dirs or other extra roots.
-            root = resolve_workspace_path(
-                source_dir,
+            resolved = resolve_workspace_path(
+                raw,
                 boundary,
                 allowed_dir=boundary,
                 include_media_dir=False,
             )
         except Exception as exc:
             raise WorkAppPublishError(
-                f"source_dir is outside the workspace or cannot be resolved: {source_dir}"
+                f"{argument} is outside the workspace or cannot be resolved: {raw}"
             ) from exc
+        if is_sensitive_path(resolved):
+            raise WorkAppPublishError(_sensitive_path_message(argument, raw))
+        if self._is_history_path(resolved):
+            raise WorkAppPublishError(
+                f"{argument} is blocked (workspace history): {raw}"
+            )
+        return resolved
+
+    def _is_history_path(self, resolved: Path) -> bool:
+        """True for the workspace's undo history or anything under it (SM-01)."""
+        try:
+            history = history_dir_for(self._workspace)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return resolved == history or history in resolved.parents
+
+    def _read_file(
+        self,
+        raw: str,
+        argument: str,
+        *,
+        limit: int,
+        limit_label: str,
+        suffixes: frozenset[str] | None = None,
+    ) -> bytes:
+        """Read the one regular file *raw* names, at most *limit* bytes."""
+        resolved = self._resolve(raw, argument)
+        if suffixes is not None and resolved.suffix.lower() not in suffixes:
+            raise WorkAppPublishError(
+                f"{argument} must be a {' or '.join(sorted(suffixes))} file: {raw}"
+            )
+        workspace_root = self._walk_anchor(self._boundary())
+        try:
+            parent_fd = _open_workspace_dir(workspace_root, resolved.parent)
+        except FileNotFoundError as exc:
+            raise WorkAppPublishError(f"{argument} file {raw} not found.") from exc
+        except (OSError, ValueError) as exc:
+            raise WorkAppPublishError(
+                f"{argument} is not a readable file in the workspace: {raw}"
+            ) from exc
+        try:
+            return _read_regular_at(
+                parent_fd,
+                resolved.name,
+                limit=limit,
+                label=f"{argument} file {raw}",
+                too_large=f"{argument} file exceeds the {limit_label} limit",
+            )
+        finally:
+            os.close(parent_fd)
+
+    def _read_source(
+        self, source_path: str | None, source_dir: str | None
+    ) -> tuple[dict[str, str], bytes]:
+        """Read the app source from ``source_path`` or ``source_dir``.
+
+        Returns the connector-shaped ``{path: contents}`` map and the exact
+        byte payload the idempotency key hashes.
+        """
+        single = (source_path or "").strip()
+        directory = (source_dir or "").strip()
+        if single and directory:
+            raise WorkAppPublishError("give source_path or source_dir, not both.")
+        if not single and not directory:
+            raise WorkAppPublishError(
+                "source_path (one .tsx file) or source_dir (a directory holding "
+                "src/) is required."
+            )
+        if single:
+            payload = self._read_file(
+                single,
+                "source_path",
+                # The connector counts the published name against the limit.
+                limit=MAX_SOURCE_BYTES - len(SINGLE_SOURCE_NAME.encode("utf-8")),
+                limit_label="512 KiB",
+                suffixes=frozenset({".tsx"}),
+            )
+            collected = [(SINGLE_SOURCE_NAME, payload)]
+        else:
+            collected = self._collect_source(directory)
+        try:
+            payload_map = {relative: body.decode("utf-8") for relative, body in collected}
+        except UnicodeDecodeError as exc:
+            raise WorkAppPublishError("source files must be UTF-8 text.") from exc
+        # Hash the canonical wire form so the key depends only on what would be
+        # sent, not on filesystem order.
+        canonical = json.dumps(
+            payload_map, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        return payload_map, canonical
+
+    def _collect_source(self, source_dir: str) -> list[tuple[str, bytes]]:
+        """Read every eligible ``src/**`` file under *source_dir*.
+
+        Paths are resolved through the shared workspace guard; a directory
+        outside the workspace is rejected before any file is read.
+        """
+        boundary = self._boundary()
+        root = self._resolve(source_dir, "source_dir")
         # Everything below is opened relative to directory descriptors, one
         # component at a time with O_NOFOLLOW, starting at the boundary
         # root. A path check followed by an open by name could be raced:
@@ -299,7 +442,7 @@ class WorkAppPublishTool(Tool):
                     "holding the app source."
                 ) from exc
             try:
-                _walk_source(src_fd, "src", collected, depth=0)
+                _walk_source(src_fd, "src", collected, depth=0, base=root)
             finally:
                 os.close(src_fd)
         finally:
@@ -309,50 +452,37 @@ class WorkAppPublishTool(Tool):
                 f"no source files found under {source_dir}/src "
                 f"(looked for {', '.join(sorted(SOURCE_EXTENSIONS))} files)."
             )
-        try:
-            payload_map = {relative: payload.decode("utf-8") for relative, payload in collected}
-        except UnicodeDecodeError as exc:
-            raise WorkAppPublishError("source files must be UTF-8 text.") from exc
-        # Hash the canonical wire form so the key depends only on what would be
-        # sent, not on filesystem order.
-        canonical = json.dumps(
-            payload_map, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
-        return payload_map, canonical
+        return collected
 
     def _read_data(self, data_path: str) -> bytes:
         """Read the data JSON file through the workspace guard."""
         if not data_path.strip():
             raise WorkAppPublishError("data_path is required.")
-        boundary = self._boundary()
+        payload = self._read_file(
+            data_path, "data_path", limit=MAX_DATA_BYTES, limit_label="2 MiB"
+        )
+        # Checked here so a bad file fails before any connector tool is
+        # looked up. The message never quotes the file.
         try:
-            resolved = resolve_workspace_path(
-                data_path,
-                boundary,
-                allowed_dir=boundary,
-                include_media_dir=False,
-            )
-        except Exception as exc:
+            parsed: Any = json.loads(payload.decode("utf-8"))
+        except UnicodeDecodeError as exc:
             raise WorkAppPublishError(
-                f"data_path is outside the workspace or cannot be resolved: {data_path}"
+                f"data_path file is not UTF-8 text: {data_path}"
             ) from exc
-        workspace_root = self._walk_anchor(boundary)
-        try:
-            parent_fd = _open_workspace_dir(workspace_root, resolved.parent)
-        except (OSError, ValueError) as exc:
-            raise WorkAppPublishError(f"data_path is not a file: {data_path}") from exc
-        try:
-            payload = _read_regular_at(
-                parent_fd,
-                resolved.name,
-                limit=MAX_DATA_BYTES,
-                label="data file",
-                too_large="data exceeds the 2 MiB limit.",
+        except json.JSONDecodeError as exc:
+            raise WorkAppPublishError(
+                f"data_path file is not valid JSON (line {exc.lineno}, column "
+                f"{exc.colno}: {exc.msg}): {data_path}"
+            ) from exc
+        except ValueError as exc:
+            raise WorkAppPublishError(
+                f"data_path file is not valid JSON: {data_path}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise WorkAppPublishError(
+                "data_path file must hold one JSON object ({...}) at the top level, "
+                f"not a {_json_kind(parsed)}: {data_path}"
             )
-        finally:
-            os.close(parent_fd)
-        if not _is_json_object(payload):
-            raise WorkAppPublishError("data must be a JSON object (top-level {}).")
         return payload
 
     def _walk_anchor(self, boundary: Path) -> Path:
@@ -388,11 +518,22 @@ class WorkAppPublishTool(Tool):
             "published. Nothing was published."
         )
 
-    async def _call_connector(self, tool: Tool, arguments: dict[str, Any]) -> str:
-        """Run one MCP call through the registry (idempotency meta, retries)."""
+    async def _call_connector(
+        self,
+        tool: Tool,
+        arguments: dict[str, Any],
+        audit_arguments: dict[str, Any] | None = None,
+    ) -> str:
+        """Run one MCP call through the registry (idempotency meta, retries).
+
+        *audit_arguments* replaces *arguments* in the audit log when the call
+        carries file contents.
+        """
         assert self._tool_registry is not None
         try:
-            return await self._tool_registry.execute(tool.name, arguments)
+            return await self._tool_registry.execute(
+                tool.name, arguments, audit_params=audit_arguments
+            )
         except Exception:
             logger.exception("work_app_publish: connector call {} failed", tool.name)
             return ToolResult.error(
@@ -401,7 +542,9 @@ class WorkAppPublishTool(Tool):
                 "publishing again."
             )
 
-    async def _poll_build(self, app_id: str, publish_result: str) -> str:
+    async def _poll_build(
+        self, app_id: str, publish_result: str, sizes: dict[str, int]
+    ) -> str:
         """Poll ``work_app_poll`` until the version is ready or failed."""
         status, version_id, diagnostics = _version_fields(
             _reply_body(publish_result).get("version"), "unknown"
@@ -418,6 +561,7 @@ class WorkAppPublishTool(Tool):
                 "could not be confirmed: the version may or may not have been "
                 f"accepted. Check {WORK_APP_POLL_TOOL} for the app before "
                 "publishing again.",
+                sizes,
             )
         poll_tool = self._find_connector_tool(WORK_APP_POLL_TOOL)
         if poll_tool is None:
@@ -427,6 +571,7 @@ class WorkAppPublishTool(Tool):
                 status,
                 f"The version was accepted, but no '{WORK_APP_POLL_TOOL}' connector "
                 "tool is registered, so the build state was not checked.",
+                sizes,
             )
         poll_error = ""
         seen = False
@@ -448,7 +593,9 @@ class WorkAppPublishTool(Tool):
             # flagged as a tool error so the model repairs the source.
             return ToolResult.error(
                 "Error: the Work App build failed. "
-                + _result_json(app_id, version_id, status, diagnostics or "(none returned)")
+                + _result_json(
+                    app_id, version_id, status, diagnostics or "(none returned)", sizes
+                )
             )
         if status not in _TERMINAL_BUILD_STATES and poll_error:
             # The last known state is stale: say why instead of implying the
@@ -465,7 +612,7 @@ class WorkAppPublishTool(Tool):
                 "state could not be confirmed. The status is the one recorded "
                 "when the version was accepted."
             )
-        return _result_json(app_id, version_id, status, diagnostics)
+        return _result_json(app_id, version_id, status, diagnostics, sizes)
 
 
 # -- module-level helpers (kept pure for tests) ---------------------------------
@@ -482,12 +629,22 @@ def data_object(payload: bytes) -> dict[str, Any]:
     return cast(dict[str, Any], parsed)
 
 
-def _is_json_object(payload: bytes) -> bool:
-    try:
-        parsed: Any = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return False
-    return isinstance(parsed, dict)
+def _json_kind(value: Any) -> str:
+    """Name a parsed JSON value's type for an error message."""
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    if value is None:
+        return "null"
+    return "number"
+
+
+def _sensitive_path_message(argument: str, raw: str) -> str:
+    # The wording read_file uses for the same refusal.
+    return f"{argument} {raw} is blocked (sensitive path — credentials or key material)."
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -496,13 +653,24 @@ _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _MAX_SOURCE_DEPTH = 16
 
 
-def _result_json(app_id: str, version_id: str, status: str, diagnostics: str) -> str:
+def _result_json(
+    app_id: str,
+    version_id: str,
+    status: str,
+    diagnostics: str,
+    sizes: dict[str, int] | None = None,
+) -> str:
+    """The tool's whole reply: a status and byte counts, not the files.
+
+    *diagnostics* is the connector's bounded build output for a failed build.
+    """
     return json.dumps(
         {
             "app_id": app_id,
             "version_id": version_id,
             "status": status,
             "diagnostics": diagnostics,
+            **(sizes or {}),
         },
         ensure_ascii=False,
     )
@@ -535,12 +703,16 @@ def _walk_source(
     collected: list[tuple[str, bytes]],
     *,
     depth: int,
+    base: Path,
 ) -> None:
     """Collect eligible source files under *dir_fd* into *collected*.
 
     Directories are entered through their descriptor with ``O_NOFOLLOW``; a
     symlinked directory is skipped, and a symlinked file with a source
-    extension is an error rather than a silent omission.
+    extension is an error rather than a silent omission. *base* is the
+    resolved directory that holds ``src/``: a file whose real path matches
+    the sensitive-path rules (``credentials.json``, anything under
+    ``.ssh/``) stops the publish, as it stops ``read_file``.
     """
     if depth > _MAX_SOURCE_DEPTH:
         raise WorkAppPublishError("source directories are nested too deeply.")
@@ -562,12 +734,14 @@ def _walk_source(
                     f"could not read directory {relative}: {exc}"
                 ) from exc
             try:
-                _walk_source(child_fd, relative, collected, depth=depth + 1)
+                _walk_source(child_fd, relative, collected, depth=depth + 1, base=base)
             finally:
                 os.close(child_fd)
             continue
         if Path(name).suffix.lower() not in SOURCE_EXTENSIONS:
             continue
+        if is_sensitive_path(base / relative):
+            raise WorkAppPublishError(_sensitive_path_message("source file", relative))
         if len(collected) >= MAX_SOURCE_FILES:
             raise WorkAppPublishError(f"source exceeds the {MAX_SOURCE_FILES}-file limit.")
         # Mirrors the connector's per-entry accounting: name + contents.
@@ -577,7 +751,7 @@ def _walk_source(
             name,
             limit=MAX_SOURCE_BYTES - used - len(relative.encode("utf-8")),
             label=relative,
-            too_large="source exceeds the 512 KiB limit.",
+            too_large="source exceeds the 512 KiB limit",
         )
         collected.append((relative, payload))
 
@@ -600,6 +774,10 @@ def _read_regular_at(
     """
     try:
         fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise WorkAppPublishError(f"{label} not found.") from exc
+    except PermissionError as exc:
+        raise WorkAppPublishError(f"could not read {label}: permission denied.") from exc
     except OSError as exc:
         raise WorkAppPublishError(
             f"could not read {label}: symlinks and special files are not published."
@@ -609,7 +787,7 @@ def _read_regular_at(
         if not stat.S_ISREG(info.st_mode):
             raise WorkAppPublishError(f"{label} is not a regular file.")
         if limit < 0 or info.st_size > limit:
-            raise WorkAppPublishError(too_large)
+            raise WorkAppPublishError(f"{too_large} (this file: {info.st_size} bytes).")
         chunks: list[bytes] = []
         remaining = limit + 1
         while remaining:
@@ -624,7 +802,7 @@ def _read_regular_at(
         os.close(fd)
     payload = b"".join(chunks)
     if len(payload) > limit:
-        raise WorkAppPublishError(too_large)
+        raise WorkAppPublishError(f"{too_large}.")
     return payload
 
 

@@ -226,6 +226,15 @@ def _workspace(
     return workspace
 
 
+#: Byte counts the result reports for the default ``_workspace`` files.
+_DEFAULT_SIZES = {
+    "source_files": 2,
+    "source_bytes": len(b"export default function App(){return <div>deals</div>}")
+    + len(b".card{color:red}"),
+    "data_bytes": len(b'{"deals": [{"url": "https://example.com/a"}]}'),
+}
+
+
 def _publish_args(**overrides: Any) -> dict[str, Any]:
     args: dict[str, Any] = {
         "app_id": "app_" + "c" * 32,
@@ -926,6 +935,7 @@ async def test_failed_build_surfaces_diagnostics(tmp_path: Path, monkeypatch) ->
         "version_id": VERSION_ID,
         "status": "failed",
         "diagnostics": "typecheck failed",
+        **_DEFAULT_SIZES,
     }
 
 
@@ -957,6 +967,7 @@ async def test_retried_version_outside_the_recent_list_is_read_from_current_vers
         "version_id": VERSION_ID,
         "status": "ready",
         "diagnostics": "",
+        **_DEFAULT_SIZES,
     }
     assert len([c for c in session.calls if c["name"] == WORK_APP_POLL_TOOL]) == 1
 
@@ -1158,3 +1169,598 @@ def test_tool_is_discovered_and_gated_on_the_registry(tmp_path: Path) -> None:
     registry = ToolRegistry()
     ctx = ToolContext(config=None, workspace=str(tmp_path), tool_registry=registry)
     assert WorkAppPublishTool.enabled(ctx) is True
+
+
+# ---------------------------------------------------------------------------
+# Publishing by file path: one source file, the read tool's path rules,
+# specific errors, and no copy of the contents outside the connector call
+# ---------------------------------------------------------------------------
+
+#: Strings that appear only inside the published files.
+SOURCE_MARKER = "SOURCE-CONTENT-MARKER-7f3a"
+DATA_MARKER = "DATA-CONTENT-MARKER-9c1e"
+
+
+def _single_file_workspace(
+    tmp_path: Path,
+    *,
+    source: bytes | None = None,
+    data: bytes | None = None,
+) -> Path:
+    """A single-file app: one .tsx file and one data file, no src/ dir."""
+    workspace = tmp_path / "workspace"
+    (workspace / "scripts").mkdir(parents=True)
+    (workspace / "out").mkdir()
+    (workspace / "scripts" / "digest_app.tsx").write_bytes(
+        source
+        if source is not None
+        else f"export default function App(){{return <p>{SOURCE_MARKER}</p>}}".encode()
+    )
+    (workspace / "out" / "board.json").write_bytes(
+        data if data is not None else json.dumps({"note": DATA_MARKER}).encode()
+    )
+    return workspace
+
+
+def _single_file_args(**overrides: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "app_id": "app_" + "c" * 32,
+        "title": "Daily digest - 2026-12-10",
+        "source_path": "scripts/digest_app.tsx",
+        "data_path": "out/board.json",
+    }
+    args.update(overrides)
+    return args
+
+
+def _read_tool(workspace: Path):
+    """``read_file`` confined to the workspace, as a restricted runtime has it."""
+    from nanobot.agent.tools.filesystem import ReadFileTool
+
+    return ReadFileTool(workspace=workspace, allowed_dir=workspace)
+
+
+def _is_error(result: Any) -> bool:
+    return isinstance(result, ToolResult) and result.is_error
+
+
+@pytest.mark.asyncio
+async def test_one_source_file_is_published_as_the_app_entry_file(tmp_path: Path) -> None:
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    source = (workspace / "scripts" / "digest_app.tsx").read_bytes()
+    data = (workspace / "out" / "board.json").read_bytes()
+
+    result = await tool.execute(**_single_file_args())
+
+    assert json.loads(str(result)) == {
+        "app_id": "app_" + "c" * 32,
+        "version_id": VERSION_ID,
+        "status": "ready",
+        "diagnostics": "",
+        "source_files": 1,
+        "source_bytes": len(source),
+        "data_bytes": len(data),
+    }
+    (update,) = [c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL]
+    # Whatever the file is called, the build's entry file is src/App.tsx.
+    assert update["arguments"]["source"] == {"src/App.tsx": source.decode()}
+    assert update["arguments"]["data"] == {"note": DATA_MARKER}
+    assert set(update["arguments"]) <= set(WORK_APP_UPDATE_INPUT_SCHEMA["properties"])
+
+
+@pytest.mark.asyncio
+async def test_one_file_and_a_one_file_directory_are_the_same_request(tmp_path: Path) -> None:
+    """The idempotency key covers what is sent, not how the files were named."""
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    (workspace / "app" / "src").mkdir(parents=True)
+    (workspace / "app" / "src" / "App.tsx").write_bytes(
+        (workspace / "scripts" / "digest_app.tsx").read_bytes()
+    )
+
+    await tool.execute(**_single_file_args())
+    await tool.execute(**_single_file_args(source_path=None, source_dir="app"))
+
+    first, second = [c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL]
+    assert first["arguments"] == second["arguments"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"source_dir": "scripts"}, "not both"),
+        ({"source_path": None}, "source_path (one .tsx file) or source_dir"),
+        ({"source_path": "out/board.json"}, "must be a .tsx file"),
+        ({"source_path": "scripts/missing.tsx"}, "source_path file scripts/missing.tsx not found"),
+        ({"source_path": "nowhere/app.tsx"}, "source_path file nowhere/app.tsx not found"),
+        ({"data_path": "out/missing.json"}, "data_path file out/missing.json not found"),
+        ({"data_path": "out"}, "data_path file out is not a regular file"),
+        ({"data_path": ""}, "data_path is required"),
+    ],
+)
+async def test_a_wrong_or_missing_file_argument_is_a_specific_error_and_calls_nothing(
+    tmp_path: Path, overrides: dict[str, Any], expected: str
+) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    _single_file_workspace(tmp_path)
+
+    result = await tool.execute(**_single_file_args(**overrides))
+
+    assert _is_error(result)
+    assert expected in str(result)
+    assert len(str(result)) < 300
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_file_is_a_specific_error_and_calls_nothing(tmp_path: Path) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root reads files whatever their mode")
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    (workspace / "out" / "board.json").chmod(0)
+
+    result = await tool.execute(**_single_file_args())
+
+    assert _is_error(result)
+    assert "could not read data_path file out/board.json: permission denied" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            b'{"note": "' + DATA_MARKER.encode() + b'", "items": [1, 2,, 3]}',
+            "data_path file is not valid JSON (line 1, column 53: Expecting value)",
+        ),
+        (b'{"note": "\xff\xfe"}', "data_path file is not UTF-8 text"),
+        (b'["' + DATA_MARKER.encode() + b'"]', "one JSON object ({...}) at the top level, not a list"),
+        (b'"' + DATA_MARKER.encode() + b'"', "not a string"),
+        (b"", "data_path file is not valid JSON"),
+    ],
+)
+async def test_a_bad_data_file_is_named_without_quoting_it(
+    tmp_path: Path, data: bytes, expected: str
+) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    _single_file_workspace(tmp_path, data=data)
+
+    result = await tool.execute(**_single_file_args())
+
+    assert _is_error(result)
+    assert expected in str(result)
+    assert DATA_MARKER not in str(result)
+    assert len(str(result)) < 300
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_oversize_source_file_says_the_limit_and_its_size(tmp_path: Path) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    _single_file_workspace(tmp_path, source=b"x" * MAX_SOURCE_BYTES)
+
+    result = await tool.execute(**_single_file_args())
+
+    # The connector counts the published name against the same 512 KiB.
+    assert _is_error(result)
+    assert "source_path file exceeds the 512 KiB limit" in str(result)
+    assert f"(this file: {MAX_SOURCE_BYTES} bytes)" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_largest_source_file_the_connector_accepts_is_sent(tmp_path: Path) -> None:
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    size = MAX_SOURCE_BYTES - len("src/App.tsx")
+    _single_file_workspace(tmp_path, source=b"x" * size)
+
+    result = await tool.execute(**_single_file_args())
+
+    assert json.loads(str(result))["source_bytes"] == size
+    (update,) = [c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL]
+    assert len(update["arguments"]["source"]["src/App.tsx"]) == size
+
+
+@pytest.mark.asyncio
+async def test_an_oversize_data_file_says_the_limit_and_its_size(tmp_path: Path) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    data = b'{"pad":"' + b"x" * MAX_DATA_BYTES + b'"}'
+    _single_file_workspace(tmp_path, data=data)
+
+    result = await tool.execute(**_single_file_args())
+
+    assert _is_error(result)
+    assert "data_path file exceeds the 2 MiB limit" in str(result)
+    assert f"(this file: {len(data)} bytes)" in str(result)
+    assert session.calls == []
+
+
+# -- the same path rules as read_file ----------------------------------------
+
+
+def _plant_escapes(tmp_path: Path, workspace: Path) -> None:
+    """Files another tenant or the host would own, and links that reach them."""
+    outside = tmp_path / "other-tenant"
+    outside.mkdir()
+    (outside / "board.json").write_bytes(b'{"owner": "other tenant"}')
+    (outside / "app.tsx").write_bytes(b"export default () => 'other tenant'")
+    (workspace / "link.json").symlink_to(outside / "board.json")
+    (workspace / "link.tsx").symlink_to(outside / "app.tsx")
+    (workspace / "linked-dir").symlink_to(outside, target_is_directory=True)
+    # Sensitive names inside the tenant's own workspace.
+    (workspace / "credentials.json").write_bytes(b'{"client_secret": "s3cr3t"}')
+    (workspace / "innocent.json").symlink_to(workspace / "credentials.json")
+    (workspace / ".env").write_bytes(b'{"API_KEY": "s3cr3t"}')
+    (workspace / "tls.key").write_bytes(b'{"key": "s3cr3t"}')
+    (workspace / ".ssh").mkdir()
+    (workspace / ".ssh" / "board.json").write_bytes(b'{"key": "s3cr3t"}')
+    (workspace / ".ssh" / "app.tsx").write_bytes(b"export default () => 's3cr3t'")
+    (workspace / "innocent.tsx").symlink_to(workspace / ".ssh" / "app.tsx")
+
+
+_DATA_ESCAPES = [
+    "../other-tenant/board.json",
+    "out/../../other-tenant/board.json",
+    "{tmp}/other-tenant/board.json",
+    "/etc/hostname",
+    "link.json",
+    "linked-dir/board.json",
+    "credentials.json",
+    "innocent.json",
+    ".env",
+    "tls.key",
+    ".ssh/board.json",
+    "{workspace}/credentials.json",
+]
+
+_SOURCE_ESCAPES = [
+    "../other-tenant/app.tsx",
+    "scripts/../../other-tenant/app.tsx",
+    "{tmp}/other-tenant/app.tsx",
+    "link.tsx",
+    "linked-dir/app.tsx",
+    ".ssh/app.tsx",
+    "innocent.tsx",
+    "{workspace}/.ssh/app.tsx",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("argument", "template"),
+    [("data_path", path) for path in _DATA_ESCAPES]
+    + [("source_path", path) for path in _SOURCE_ESCAPES],
+)
+async def test_a_path_read_file_refuses_is_refused_and_calls_nothing(
+    tmp_path: Path, argument: str, template: str
+) -> None:
+    """``..``, absolute paths, links and sensitive names: one rule for both tools."""
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    _plant_escapes(tmp_path, workspace)
+    path = template.format(tmp=tmp_path, workspace=workspace)
+
+    # The premise: read_file, confined to this workspace, refuses the path.
+    assert _is_error(await _read_tool(workspace).execute(path=path)), path
+
+    result = await tool.execute(**_single_file_args(**{argument: path}))
+
+    assert _is_error(result), path
+    assert "outside the workspace" in str(result) or "sensitive path" in str(result)
+    assert "s3cr3t" not in str(result) and "other tenant" not in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("argument", "template"),
+    [
+        ("data_path", "out/board.json"),
+        ("data_path", "./out/../out/board.json"),
+        ("data_path", "{workspace}/out/board.json"),
+        ("data_path", "inside-link.json"),
+        ("source_path", "{workspace}/scripts/digest_app.tsx"),
+        ("source_path", "inside-link.tsx"),
+    ],
+)
+async def test_a_path_read_file_accepts_inside_the_workspace_is_published(
+    tmp_path: Path, argument: str, template: str
+) -> None:
+    """Absolute paths and links that stay in the workspace work, as for read_file."""
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    (workspace / "inside-link.json").symlink_to(workspace / "out" / "board.json")
+    (workspace / "inside-link.tsx").symlink_to(workspace / "scripts" / "digest_app.tsx")
+    path = template.format(workspace=workspace)
+
+    assert not _is_error(await _read_tool(workspace).execute(path=path)), path
+
+    result = await tool.execute(**_single_file_args(**{argument: path}))
+
+    assert json.loads(str(result))["status"] == "ready"
+    (update,) = [c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL]
+    assert SOURCE_MARKER in update["arguments"]["source"]["src/App.tsx"]
+    assert update["arguments"]["data"] == {"note": DATA_MARKER}
+
+
+@pytest.mark.asyncio
+async def test_a_sensitive_file_in_a_source_directory_stops_the_publish(tmp_path: Path) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _workspace(tmp_path)
+    (workspace / "acquire-app" / "src" / "credentials.json").write_bytes(b'{"k": "s3cr3t"}')
+
+    assert _is_error(
+        await _read_tool(workspace).execute(path="acquire-app/src/credentials.json")
+    )
+
+    result = await tool.execute(**_publish_args())
+
+    assert _is_error(result)
+    assert "src/credentials.json is blocked (sensitive path" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argument", ["data_path", "source_path", "source_dir"])
+async def test_the_workspace_history_is_never_published(tmp_path: Path, argument: str) -> None:
+    """A turn scoped to the tenant root has history/ inside its boundary (SM-01)."""
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    (workspace / "app" / "src").mkdir(parents=True)
+    (workspace / "app" / "src" / "App.tsx").write_bytes(b"export default () => null")
+    history = tmp_path / "history"
+    (history / "app" / "src").mkdir(parents=True)
+    (history / "app" / "src" / "App.tsx").write_bytes(b"export default () => 'old'")
+    (history / "board.json").write_bytes(b'{"old": true}')
+    (history / "app.tsx").write_bytes(b"export default () => 'old'")
+    args = {
+        "app_id": "app_" + "c" * 32,
+        "title": "t",
+        "source_dir": "workspace/app",
+        "data_path": "workspace/out/board.json",
+    }
+    if argument == "data_path":
+        args["data_path"] = "history/board.json"
+    elif argument == "source_dir":
+        args["source_dir"] = "history/app"
+    else:
+        del args["source_dir"]
+        args["source_path"] = "history/app.tsx"
+
+    token = bind_workspace_scope(build_workspace_scope(tmp_path, "restricted"))
+    try:
+        result = await tool.execute(**args)
+    finally:
+        reset_workspace_scope(token)
+
+    assert _is_error(result)
+    assert "workspace history" in str(result)
+    assert session.calls == []
+
+
+# -- the contents go to the connector and nowhere else ------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_contents_reach_neither_the_result_nor_the_audit_log(tmp_path: Path) -> None:
+    from nanobot.agent.tools.audit import AuditLogger
+
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    registry = _connector_registry(session)
+    audit_path = tmp_path / "audit.jsonl"
+    registry.set_audit_logger(AuditLogger(audit_path))
+    tool = _make_tool(tmp_path, registry=registry)
+    registry.register(tool)
+    workspace = _single_file_workspace(tmp_path)
+    source = (workspace / "scripts" / "digest_app.tsx").read_bytes()
+    data = (workspace / "out" / "board.json").read_bytes()
+
+    result = await registry.execute("work_app_publish", _single_file_args())
+
+    # The contents were sent ...
+    (update,) = [c for c in session.calls if c["name"] == WORK_APP_UPDATE_TOOL]
+    assert SOURCE_MARKER in update["arguments"]["source"]["src/App.tsx"]
+    assert update["arguments"]["data"] == {"note": DATA_MARKER}
+    # ... the model gets a status ...
+    assert not _is_error(result)
+    assert SOURCE_MARKER not in str(result) and DATA_MARKER not in str(result)
+    # ... and the audit log has the calls, with sizes where the contents were.
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert SOURCE_MARKER not in audit_text and DATA_MARKER not in audit_text
+    rows = {row["tool_name"]: row for row in map(json.loads, audit_text.splitlines())}
+    assert rows["work_app_publish"]["arguments"] == _single_file_args()
+    connector_row = rows[UPDATE_REGISTERED_NAME]["arguments"]
+    assert connector_row["source"] == f"[1 file(s), {len(source)} bytes from workspace files]"
+    assert connector_row["data"] == f"[{len(data)} bytes from a workspace file]"
+    assert connector_row["app_id"] == "app_" + "c" * 32
+    assert connector_row["idempotency_key"] == update["arguments"]["idempotency_key"]
+
+
+@pytest.mark.asyncio
+async def test_an_inline_connector_call_is_still_audited_with_its_arguments(
+    tmp_path: Path,
+) -> None:
+    """Only the file-backed call is summarised: an inline call is unchanged."""
+    from nanobot.agent.tools.audit import AuditLogger
+
+    session = _RecordingSession()
+    registry = _connector_registry(session)
+    audit_path = tmp_path / "audit.jsonl"
+    registry.set_audit_logger(AuditLogger(audit_path))
+    inline = {
+        "app_id": "app_" + "c" * 32,
+        "idempotency_key": "inline-update-20261210-v1",
+        "title": "Typed inline",
+        "source": {"src/App.tsx": "export default () => null"},
+        "data": {"note": "inline"},
+    }
+
+    result = await registry.execute(UPDATE_REGISTERED_NAME, inline)
+
+    assert not _is_error(result)
+    (update,) = session.calls
+    assert update["arguments"] == inline
+    (row,) = map(json.loads, audit_path.read_text(encoding="utf-8").splitlines())
+    assert row["arguments"] == inline
+
+
+def test_the_description_says_when_to_use_the_tool(tmp_path: Path) -> None:
+    schema = _make_tool(tmp_path).to_schema()["function"]
+
+    description = " ".join(schema["description"].split())
+    assert (
+        "When the app's source or data is already in a file, or is longer than "
+        "about 2,000 characters, use this instead of typing it into "
+        "work_app_update or work_app_create"
+    ) in description
+    assert schema["parameters"]["required"] == ["title", "data_path"]
+    assert {"source_path", "source_dir", "data_path"} <= set(schema["parameters"]["properties"])
+
+
+# -- end to end: a 60 KB data file through a real MCP session -----------------
+
+
+@pytest.mark.asyncio
+async def test_a_60_kb_data_file_arrives_byte_for_byte_over_a_real_mcp_session(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A daily digest's shape: 8.9 KB of TSX and a 60 KB board.
+
+    Nothing is faked between the tool and the server's handler: the tool,
+    the registry, ``MCPToolWrapper`` and an MCP client session talk JSON-RPC
+    to an MCP server that lists the connector's closed schemas and validates
+    each call against them.
+    """
+    from mcp.server.lowlevel import Server
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from nanobot.agent.tools.audit import AuditLogger
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("nanobot.agent.tools.work_app_publish.asyncio.sleep", no_sleep)
+
+    # 8.9 KB of TSX with the characters JSON has to escape, and non-ASCII.
+    line = 'const label = "déjà vu — \\"quoted\\" \\\\ back\\tslash <b>&amp;</b> ✓";\n'
+    source_text = "export default function App() { return null }\n"
+    while len(source_text.encode()) < 8_900:
+        source_text += line
+    source_bytes = source_text.encode()
+    # A 60 KB board, written the way a script writes it: compact JSON, UTF-8.
+    items = []
+    while True:
+        index = len(items)
+        items.append(
+            {
+                "id": f"deal-{index:03d}",
+                "title": f"Niche SaaS №{index} — “profitable”",
+                "url": f"https://example.com/listing/{index}?a=1&b=<2>",
+                "metrics": {"revenue": 125000.5 + index, "margin_pct": 0.37, "founded": 2019},
+                "brief": {"why": "line one\nline two\ttabbed \\ slash", "verdict": None},
+                "flags": [True, False, index],
+            }
+        )
+        board = {"executive_summary": "résumé", "items": items}
+        data_bytes = json.dumps(board, separators=(",", ":"), ensure_ascii=False).encode()
+        if len(data_bytes) >= 60_000:
+            break
+    assert 60_000 <= len(data_bytes) < 61_000
+
+    workspace = _single_file_workspace(tmp_path, source=source_bytes, data=data_bytes)
+    app_id = "app_" + "c" * 32
+    received: list[tuple[str, dict[str, Any]]] = []
+    server: Server = Server("ziggy-connectors")
+
+    @server.list_tools()
+    async def _list_tools() -> list[mcp_types.Tool]:
+        return [
+            mcp_types.Tool(name=name, description=f"Connector {name}.", inputSchema=schema)
+            for name, schema in _INPUT_SCHEMAS.items()
+        ]
+
+    @server.call_tool()
+    async def _call_tool(name: str, arguments: dict[str, Any]) -> list[mcp_types.TextContent]:
+        received.append((name, arguments))
+        if name == WORK_APP_POLL_TOOL:
+            text = _envelope(
+                {"versions": [{"version_id": VERSION_ID, "version": 7, "status": "ready"}]}
+            )
+        else:
+            text = _envelope({"version": {"version_id": VERSION_ID, "status": "queued"}})
+        return [mcp_types.TextContent(type="text", text=text)]
+
+    async with create_connected_server_and_client_session(server) as mcp_session:
+        registry = ToolRegistry()
+        audit_path = tmp_path / "audit.jsonl"
+        registry.set_audit_logger(AuditLogger(audit_path))
+        for tool_def in (await mcp_session.list_tools()).tools:
+            registry.register(MCPToolWrapper(mcp_session, "ziggy_connectors", tool_def))
+        registry.register(WorkAppPublishTool(workspace, tool_registry=registry))
+
+        # What the model writes: the whole call, as it would appear in a reply.
+        model_call = {
+            "app_id": app_id,
+            "title": "Daily digest - 2026-12-10",
+            "source_path": "scripts/digest_app.tsx",
+            "data_path": "out/board.json",
+            "feedback_action_id": "item-feedback",
+            "feedback_allow_comment": True,
+            "open_url_action_id": "open-item",
+            "open_url_field": "items.*.url",
+        }
+        assert len(json.dumps(model_call)) < 400
+
+        result = await registry.execute("work_app_publish", model_call)
+
+    assert not _is_error(result), str(result)
+    assert json.loads(str(result)) == {
+        "app_id": app_id,
+        "version_id": VERSION_ID,
+        "status": "ready",
+        "diagnostics": "",
+        "source_files": 1,
+        "source_bytes": len(source_bytes),
+        "data_bytes": len(data_bytes),
+    }
+    assert len(str(result)) < 300
+
+    assert [name for name, _ in received] == [WORK_APP_UPDATE_TOOL, WORK_APP_POLL_TOOL]
+    arguments = received[0][1]
+    # The exact bytes of both files arrived at the server.
+    assert arguments["source"]["src/App.tsx"].encode() == source_bytes
+    assert list(arguments["source"]) == ["src/App.tsx"]
+    assert (
+        json.dumps(arguments["data"], separators=(",", ":"), ensure_ascii=False).encode()
+        == data_bytes
+    )
+    assert arguments["app_id"] == app_id
+    assert arguments["title"] == "Daily digest - 2026-12-10"
+    assert arguments["feedback_action_id"] == "item-feedback"
+    assert arguments["feedback_allow_comment"] is True
+    assert arguments["open_url_action_id"] == "open-item"
+    assert arguments["open_url_field"] == "items.*.url"
+    assert received[1][1] == {"app_id": app_id}
+
+    # 69 KB went to the connector; none of it is in the audit log.
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert "déjà vu" not in audit_text and "Niche SaaS" not in audit_text
+    assert len(audit_text) < 3_000
