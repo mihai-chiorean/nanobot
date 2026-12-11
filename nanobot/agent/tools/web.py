@@ -312,6 +312,88 @@ async def _stream_with_safe_redirects(
     )
 
 
+# Seconds the readability fetch waits before giving up; named so the timeout
+# message can say how long the site was given.
+_FETCH_TIMEOUT_S = 30.0
+_GONE_STATUSES = frozenset({404, 410})
+_REFUSED_STATUSES = frozenset({401, 403, 407, 451})
+
+
+def _fetch_error(url: str, message: str, *, status: int | None = None) -> ToolResult:
+    """A failed fetch as a tool error.
+
+    The JSON shape (``error``, ``url``) is the one callers already parse. The
+    error flag is what lets the runtime record the call as failed, so a run of
+    failing fetches is visible to the audit log and to the runner's guards.
+    """
+    payload: dict[str, Any] = {"error": message, "url": url}
+    if status is not None:
+        payload["status"] = status
+    return ToolResult.error(json.dumps(payload, ensure_ascii=False))
+
+
+def _describe_fetch_failure(exc: BaseException) -> tuple[str, int | None]:
+    """Say what failed and whether trying again can help.
+
+    ``str(exc)`` is not enough: httpx timeouts stringify to an empty string,
+    and a status error reads "Client error '404 Not Found' for url ..." plus a
+    documentation link, which does not tell a model whether to retry.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        label = f"HTTP {status} {exc.response.reason_phrase}".strip()
+        if status in _GONE_STATUSES:
+            return (
+                f"{label}: this page does not exist. Do not fetch this URL again and "
+                "do not guess other URLs on this site; use URLs from search results "
+                "or from pages already read.",
+                status,
+            )
+        if status in _REFUSED_STATUSES:
+            return (
+                f"{label}: the site refused this request. web_fetch is anonymous (no "
+                "login, no cookies), so fetching this site again will get the same "
+                "answer. If the page needs a login or a real browser, use a browser "
+                "tool when one is available; otherwise report that the site could "
+                "not be read.",
+                status,
+            )
+        if status == 429:
+            return (
+                f"{label}: the site is rate limiting requests from here. Stop "
+                "fetching from this site for the rest of this turn.",
+                status,
+            )
+        if status >= 500 or status in {408, 425}:
+            return (
+                f"{label}: the site failed to answer. One later retry may work; do "
+                "not retry in a loop.",
+                status,
+            )
+        return (
+            f"{label}: the site rejected this request. Fetching the same URL again "
+            "will not work.",
+            status,
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return (
+            f"Timed out: the site did not answer within {_FETCH_TIMEOUT_S:g} s. One "
+            "later retry may work; do not retry in a loop.",
+            None,
+        )
+    if isinstance(exc, httpx.TransportError):
+        detail = str(exc).strip()
+        return (
+            f"Could not reach the site ({type(exc).__name__}"
+            + (f": {detail}" if detail else "")
+            + "). One later retry may work; do not retry in a loop.",
+            None,
+        )
+    detail = str(exc).strip()
+    return (f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__), None
+
+
+
 class SearchBackendUnavailableError(RuntimeError):
     """The pinned ddgs engine is not in the installed ddgs registry."""
 
@@ -1240,7 +1322,7 @@ class WebFetchTool(Tool):
         max_chars = cast(int, kwargs.pop("maxChars", max_chars) or self.max_chars)
         is_valid, error_msg = _validate_url_safe(url)
         if not is_valid:
-            return json.dumps({"error": f"URL validation failed: {error_msg}", "url": url}, ensure_ascii=False)
+            return _fetch_error(url, f"URL validation failed: {error_msg}")
 
         # Detect and fetch images directly to avoid Jina's textual image captioning.
         # This local preflight also proves that no credential-bearing URL occurs
@@ -1258,9 +1340,9 @@ class WebFetchTool(Tool):
                     )
                 )
                 if redirect_error:
-                    return json.dumps({"error": redirect_error, "url": url}, ensure_ascii=False)
+                    return _fetch_error(url, redirect_error)
                 if r is None:
-                    return json.dumps({"error": "Fetch failed", "url": url}, ensure_ascii=False)
+                    return _fetch_error(url, "Fetch failed")
                 jina_remote_safe = not chain_carries_credentials
 
                 try:
@@ -1275,7 +1357,7 @@ class WebFetchTool(Tool):
         except Exception as e:
             unsafe_error = _unsafe_url_request_error(e)
             if unsafe_error is not None:
-                return json.dumps({"error": f"URL validation failed: {unsafe_error}", "url": url}, ensure_ascii=False)
+                return _fetch_error(url, f"URL validation failed: {unsafe_error}")
             logger.debug(
                 "Pre-fetch image detection failed for {} ({})",
                 _redact_url_for_log(url),
@@ -1343,7 +1425,7 @@ class WebFetchTool(Tool):
         """Local fallback using readability-lxml."""
         try:
             async with httpx.AsyncClient(
-                **_fetch_client_kwargs(self.proxy, 30.0),
+                **_fetch_client_kwargs(self.proxy, _FETCH_TIMEOUT_S),
             ) as client:
                 r, redirect_error = await _get_with_safe_redirects(
                     client,
@@ -1351,9 +1433,9 @@ class WebFetchTool(Tool):
                     headers={"User-Agent": self.user_agent},
                 )
                 if redirect_error:
-                    return json.dumps({"error": redirect_error, "url": url}, ensure_ascii=False)
+                    return _fetch_error(url, redirect_error)
                 if r is None:
-                    return json.dumps({"error": "Fetch failed", "url": url}, ensure_ascii=False)
+                    return _fetch_error(url, "Fetch failed")
                 r.raise_for_status()
 
             ctype = r.headers.get("content-type", "")
@@ -1392,14 +1474,16 @@ class WebFetchTool(Tool):
                 _redact_url_for_log(url),
                 type(e).__name__,
             )
-            return json.dumps({"error": f"Proxy error: {e}", "url": url}, ensure_ascii=False)
+            return _fetch_error(url, f"Proxy error: {e}")
         except Exception as e:
+            message, status = _describe_fetch_failure(e)
             logger.warning(
-                "WebFetch error for {} ({})",
+                "WebFetch error for {} ({}{})",
                 _redact_url_for_log(url),
                 type(e).__name__,
+                f" {status}" if status is not None else "",
             )
-            return json.dumps({"error": str(e), "url": url}, ensure_ascii=False)
+            return _fetch_error(url, message, status=status)
 
     def _extract_readable_html(self, html_content: str, extract_mode: str) -> str:
         from readability import Document  # pyright: ignore[reportMissingTypeStubs]
