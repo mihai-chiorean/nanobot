@@ -84,6 +84,7 @@ _PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model 
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
 _MAX_INCOMPLETE_RECOVERIES = 2
+_MAX_TRUNCATED_TOOL_CALL_RECOVERIES = 2
 _REPEATED_EXEC_RECOVERY_THRESHOLD = 3
 _REPEATED_EXEC_STOP_THRESHOLD = 6
 _INCOMPLETE_FINAL_RECOVERY_PROMPT = (
@@ -111,6 +112,26 @@ _REPEATED_EXEC_FINALIZATION_PROMPT = (
     "step. Do not claim the task is complete unless the evidence above clearly "
     "shows it is complete."
 )
+
+
+_TRUNCATED_TOOL_CALL_STOP_MESSAGE = (
+    "This run stopped because the reply hit the output limit while writing a "
+    "tool call, three times in a row. The cut-off calls were discarded and not "
+    "run. Retry with the work split into smaller steps, for example writing a "
+    "large file in parts or generating it with a script."
+)
+
+
+def _truncated_tool_call_note(names: list[str]) -> str:
+    """Corrective note after a reply was cut off inside a tool call."""
+    called = ", ".join(f"`{name}`" for name in names) or "a tool"
+    return (
+        f"Your previous reply hit the output limit while writing a call to {called}. "
+        "The call was cut off, discarded and not run. Do not repeat it in one piece. "
+        "Do the work in smaller pieces: for a file, write it in several smaller parts "
+        "or generate it with a short script instead of putting the whole content in "
+        "one call; for a long command, move the logic into a script file first."
+    )
 
 
 def _restore_outer_whitespace(content: str, original: str | None) -> str:
@@ -504,6 +525,7 @@ class AgentRunner:
         workspace_violation_counts: dict[str, int] = {}
         empty_content_retries = 0
         incomplete_recovery_count = 0
+        truncated_tool_calls = 0
         exec_progress = _ExecProgress()
         # Segments from one uninterrupted length-recovery chain. Tool work or
         # injected user input starts a new logical answer and clears the chain.
@@ -743,6 +765,7 @@ class AgentRunner:
                         },
                     )
                     empty_content_retries = 0
+                    truncated_tool_calls = 0
                     length_recovery_parts.clear()
                     if repeated_exec >= _REPEATED_EXEC_STOP_THRESHOLD:
                         # Three recovery opportunities preceded this stop. Preserve
@@ -795,6 +818,50 @@ class AgentRunner:
                     )
 
                 clean = hook.finalize_content(context, response.content)
+                if response.finish_reason == "length" and response.has_tool_calls:
+                    # The reply was cut off inside a tool call. The generic
+                    # length recovery ("continue from the endpoint") only makes
+                    # the model emit the same oversized call again, so tell it
+                    # what happened and to split the work.
+                    truncated_tool_calls += 1
+                    names = sorted({call.name for call in response.tool_calls if call.name})
+                    if hook.wants_streaming():
+                        await hook.on_stream_end(
+                            context,
+                            resuming=truncated_tool_calls <= _MAX_TRUNCATED_TOOL_CALL_RECOVERIES,
+                        )
+                    if truncated_tool_calls <= _MAX_TRUNCATED_TOOL_CALL_RECOVERIES:
+                        logger.warning(
+                            "Tool call cut off at the output limit on turn {} for {} ({}/{}); "
+                            "asking for smaller steps",
+                            iteration,
+                            spec.session_key or "default",
+                            truncated_tool_calls,
+                            _MAX_TRUNCATED_TOOL_CALL_RECOVERIES,
+                        )
+                        if not is_blank_text(clean):
+                            messages.append(conversation_state.project_response_message(
+                                build_assistant_message(
+                                    clean,
+                                    reasoning_content=response.reasoning_content,
+                                    thinking_blocks=response.thinking_blocks,
+                                ),
+                                response,
+                            ))
+                        messages.append({
+                            "role": "user",
+                            "content": _truncated_tool_call_note(names),
+                        })
+                        await hook.after_iteration(context)
+                        continue
+                    final_content = _TRUNCATED_TOOL_CALL_STOP_MESSAGE
+                    stop_reason = "incomplete_response"
+                    error = final_content
+                    self._append_final_message(messages, final_content)
+                    context.final_content, context.error = final_content, error
+                    context.stop_reason = stop_reason
+                    await hook.after_iteration(context)
+                    break
                 if (
                     response.finish_reason
                     not in {"error", "length", "refusal", "content_filter"}

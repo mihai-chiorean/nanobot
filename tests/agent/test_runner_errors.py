@@ -371,11 +371,15 @@ async def test_length_finish_with_blank_content_routes_to_length_recovery():
         max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
     ))
 
-    # The runner must have injected a length-recovery prompt and continued,
-    # rather than exhausting empty-response retries into a generic apology.
+    # The runner must have injected a recovery note and continued, rather
+    # than exhausting empty-response retries into a generic apology. A cut-off
+    # *tool call* gets the specific "split the work" note instead of the
+    # generic continue-from-the-endpoint prompt, which only made the model
+    # emit the same oversized call again.
     user_msgs = [m.get("content") or "" for m in result.messages if m.get("role") == "user"]
-    assert any(LENGTH_RECOVERY_PROMPT in c for c in user_msgs), (
-        "expected a length-recovery message to be appended for a "
-        "finish_reason='length' response with blank content"
+    assert not any(LENGTH_RECOVERY_PROMPT in c for c in user_msgs)
+    assert any("hit the output limit while writing a call to `exec`" in c for c in user_msgs), (
+        "expected a cut-off tool call note for a finish_reason='length' "
+        "response with a dropped tool call"
     )
     assert result.final_content == "done"

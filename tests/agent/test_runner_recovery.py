@@ -585,3 +585,84 @@ async def test_max_iterations_message_states_the_per_run_budget():
     from agent.tools.test_self_tool import _make_tool
 
     assert "fresh budget" in _make_tool().description
+
+
+# ---------------------------------------------------------------------------
+# Tool calls cut off at the output limit
+# ---------------------------------------------------------------------------
+
+_TRUNCATED_NOTE_MARKER = "hit the output limit while writing a call to `write_file`"
+_TRUNCATED_STOP_MARKER = "reply hit the output limit while writing a tool call"
+
+
+def _truncated_write(index: int) -> LLMResponse:
+    return LLMResponse(
+        content=None,
+        tool_calls=[
+            ToolCallRequest(
+                id=f"call-{index}",
+                name="write_file",
+                arguments={"path": "out.json", "content": "x" * 50},
+            )
+        ],
+        finish_reason="length",
+        usage=_reported_usage(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_tool_call_gets_a_corrective_note_not_a_continue_prompt():
+    provider, requests = _script_provider([
+        _truncated_write(1),
+        _tool_call(2, "write_file", {"path": "out.json", "content": "part 1"}),
+        _final("wrote the file in parts"),
+    ])
+    tools = _registry(result="ok")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=10))
+
+    assert result.stop_reason == "completed"
+    assert result.final_content == "wrote the file in parts"
+    second = requests[1]["messages"]
+    assert _TRUNCATED_NOTE_MARKER in second[-1]["content"]
+    assert "smaller" in second[-1]["content"]
+    # The generic "continue from the endpoint" prompt is for cut-off text only.
+    assert not any("exact endpoint" in _contents(request) for request in requests)
+    # The cut-off call was never run; only the smaller one was.
+    assert tools.execute.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_cut_off_tool_calls_fail_with_a_clear_reason():
+    provider, requests = _script_provider([_truncated_write(index) for index in range(1, 4)])
+    tools = _registry(result="ok")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=10))
+
+    assert len(requests) == 3
+    assert tools.execute.await_count == 0
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert _TRUNCATED_STOP_MARKER in result.final_content
+    assert "couldn't produce a final answer" not in result.final_content
+    assert result.error == result.final_content
+    assert result.messages[-1] == {"role": "assistant", "content": result.final_content}
+
+
+@pytest.mark.asyncio
+async def test_a_completed_tool_call_resets_the_cut_off_budget():
+    provider, requests = _script_provider([
+        _truncated_write(1),
+        _truncated_write(2),
+        _tool_call(3, "write_file", {"path": "a.json", "content": "small"}),
+        _truncated_write(4),
+        _truncated_write(5),
+        _final("done"),
+    ])
+    tools = _registry(result="ok")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=10))
+
+    assert result.stop_reason == "completed"
+    assert result.final_content == "done"
+    assert len(requests) == 6
