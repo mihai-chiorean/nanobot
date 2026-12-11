@@ -116,8 +116,12 @@ class _FsTool(Tool):
         sandbox_restricts_workspace: bool = False,
         extra_read_allowed_files: list[Path] | None = None,
         skills_drafts: bool = True,
+        read_denied_files: dict[Path, str] | None = None,
     ):
         self._workspace = workspace
+        # Files this tool instance must not read although they sit inside its
+        # allowed root, each with the reason given to the model.
+        self._read_denied_files = dict(read_denied_files or {})
         self._skills_drafts = bool(skills_drafts)
         self._allowed_dir = allowed_dir
         # Legacy alias: extra_allowed_dirs is read-only. Write-capable tools
@@ -246,6 +250,16 @@ class _FsTool(Tool):
         except (OSError, RuntimeError, ValueError):
             return False
         return resolved == history or history in resolved.parents
+
+    def _read_denial(self, resolved: Path) -> str | None:
+        """The reason *resolved* is not readable by this tool instance, if any."""
+        for denied, reason in self._read_denied_files.items():
+            try:
+                if Path(denied).resolve(strict=False) == resolved.resolve(strict=False):
+                    return reason
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return None
 
     def _resolve_read(self, path: str) -> Path:
         plugin_skill_dirs: list[Path] = []
@@ -478,6 +492,9 @@ class ReadFileTool(_FsTool):
                 return ToolResult.error(f"Error: Reading {path} is blocked (sensitive path — credentials or key material).")
             if _is_blocked_device(fp):
                 return ToolResult.error(f"Error: Reading {fp} is blocked (device path that could hang or produce infinite output).")
+            denial = self._read_denial(fp)
+            if denial is not None:
+                return ToolResult.error(f"Error: Reading {path} is not available here. {denial}")
             if not fp.exists():
                 return ToolResult.error(f"Error: File not found: {path}")
             if not fp.is_file():

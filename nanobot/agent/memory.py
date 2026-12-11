@@ -93,6 +93,13 @@ def count_tokens(text: str) -> int:
         return len(text) // 4
 
 
+_DREAM_HISTORY_READ_DENIAL = (
+    "The history entries to consolidate are already in your prompt under "
+    "'Conversation History'. Work from those and from the memory files; the raw "
+    "history log is not part of a Dream run."
+)
+
+
 class MemoryStore:
     """Pure file I/O for memory files: MEMORY.md, archive.md, history.jsonl,
     SOUL.md, USER.md."""
@@ -1005,6 +1012,12 @@ class MemoryStore:
             allowed_dir=workspace,
             extra_read_allowed_dirs=extra_read,
             file_states=file_states,
+            # Dream's input is the batch in its prompt, bounded per entry. The
+            # raw log is not: megabytes of every past entry, about 128,000
+            # characters per read. A run that walks it overflows the context
+            # window in seven or eight reads and fails, and the same batch is
+            # retried on every later run.
+            read_denied_files={self.history_file: _DREAM_HISTORY_READ_DENIAL},
         ))
         tools.register(EditFileTool(
             workspace=workspace,
