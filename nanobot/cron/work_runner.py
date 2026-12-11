@@ -42,6 +42,7 @@ WORK_TASK_ROUTING_READ_ONLY = "work_read_only"
 _FAILED_RUN_STATUSES = frozenset({"failed", "interrupted", "cancelled"})
 # Fixed prefixes of the runtime's own failure messages (never model text).
 _REPEATED_EXEC_PREFIX = "This run stopped after the same shell command returned identical output"
+_FAILING_TOOL_PREFIX = "This run stopped because a tool kept failing"
 _STEP_LIMIT_PREFIX = "This run reached its limit of"
 _MODEL_ERROR_PREFIXES = (
     "Error calling LLM",
@@ -71,6 +72,8 @@ def _failure_class(status: str, error: Any, stop_reason: Any = None) -> str:
     text = error.strip() if isinstance(error, str) else ""
     if text.startswith(_REPEATED_EXEC_PREFIX):
         return "run failed: repeated the same command"
+    if text.startswith(_FAILING_TOOL_PREFIX):
+        return "run failed: a tool kept failing"
     if text.startswith(_STEP_LIMIT_PREFIX):
         return "run failed: step limit reached"
     if text.startswith(_NO_FINAL_ANSWER_PREFIX):

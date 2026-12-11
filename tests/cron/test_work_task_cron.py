@@ -466,6 +466,15 @@ class _FakeOutbound:
             "run failed: no final answer",
         ),
         (None, None, "run failed"),
+        (
+            # The failing-call guard's stop line (tool and site vary), then the
+            # model's report.
+            "This run stopped because a tool kept failing: `web_fetch` failed 15 "
+            "times in a row for example.com, and was called again after being told "
+            f"that site could not be read.\n\n{_PERSONAL_REPORT}",
+            "incomplete_response",
+            "run failed: a tool kept failing",
+        ),
     ],
 )
 async def test_the_cron_failure_reason_never_copies_model_text(
@@ -486,7 +495,7 @@ async def test_the_cron_failure_reason_never_copies_model_text(
         await run_work_task_cron_job(job, agent=agent)
 
     assert str(caught.value) == f"Work task work_0: {expected}"
-    for fragment in ("Jane", "4471", "Done:", "Remaining"):
+    for fragment in ("Jane", "4471", "Done:", "Remaining", "example.com"):
         assert fragment not in str(caught.value)
 
 

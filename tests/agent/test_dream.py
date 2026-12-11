@@ -3,6 +3,8 @@
 import pytest
 
 from nanobot.agent.memory import MemoryStore, count_tokens
+from nanobot.agent.tools.filesystem import ReadFileTool
+from nanobot.agent.tools.registry import is_tool_error_result
 from nanobot.config.schema import ModelPresetConfig
 from nanobot.providers.base import LLMResponse
 from nanobot.security.workspace_access import (
@@ -252,6 +254,49 @@ class TestDreamTools:
             "read_file",
             "write_file",
         }
+
+    @pytest.mark.asyncio
+    async def test_dream_cannot_read_the_raw_history_log(self, store):
+        """The batch is in the prompt, bounded; the raw log must not be a side door.
+
+        Production: 95 of 208 Dream runs with work in four weeks died with
+        ContextWindowExceededError. In the six on 2026-12-10 the run read
+        memory/history.jsonl (3.9 MB) from line 1, about 128,000 characters
+        per read, and overflowed a 252,928-token budget on the eighth request.
+        """
+        for index in range(40):
+            store.append_history(f"entry {index}: " + "raw-log-text " * 400)
+        tools = store.build_dream_tools()
+
+        for path in (
+            "memory/history.jsonl",
+            "memory/../memory/history.jsonl",
+            str(store.history_file),
+        ):
+            result = await tools.execute("read_file", {"path": path, "offset": 1, "limit": 200})
+            assert is_tool_error_result(result), path
+            assert "is not available here" in result
+            assert "already in your prompt under 'Conversation History'" in result
+            assert "raw-log-text" not in result
+            assert len(result) < 600
+
+        # The files Dream works on stay readable, and the batch still reaches it.
+        memory = await tools.execute("read_file", {"path": "memory/MEMORY.md"})
+        assert "Project X active" in memory
+        prompt, _cursor, batch = store.build_dream_prompt()
+        assert len(batch) == 20
+        assert "entry 0: raw-log-text" in prompt
+
+    @pytest.mark.asyncio
+    async def test_the_history_log_stays_readable_outside_dream(self, store):
+        """Only Dream's tool refuses it: chat turns read the log on purpose."""
+        store.append_history("entry: raw-log-text")
+        tool = ReadFileTool(workspace=store.workspace, allowed_dir=store.workspace)
+
+        result = await tool.execute(path="memory/history.jsonl")
+
+        assert not is_tool_error_result(result)
+        assert "raw-log-text" in result
 
     @pytest.mark.asyncio
     async def test_dream_can_edit_canonical_memory_files(self, store):
