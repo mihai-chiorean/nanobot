@@ -37,6 +37,8 @@ from nanobot.utils.prompt_templates import render_template
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 _EXEC_HINT_MARKER = "The same shell command has returned identical output"
 _EXEC_STOP_MARKER = "identical output six times"
+_EXEC_REPORT_MARKER = "Tools are now disabled"
+_EXEC_STOP_PREFIX = "This run stopped after the same shell command returned identical output"
 _RECOVERY_MARKER = "promise to act"  # distinctive fragment of the completion instruction
 _FINALIZATION_MARKER = "Please provide your response to the user"
 
@@ -151,9 +153,13 @@ async def test_persistent_identical_exec_result_stops_before_seventh_request():
 
     result = await AgentRunner().run(spec)
 
-    # Six identical executions produce six requests; the stop decision fires
-    # before a seventh request is issued.
-    assert len(requests) == 6
+    # Six identical executions produce six tool requests; the stop decision
+    # fires before a seventh tool request. The only further request is the
+    # no-tools final report, and when it fails the bare stop line remains.
+    assert len(requests) == 7
+    assert not any(_EXEC_REPORT_MARKER in _contents(request) for request in requests[:6])
+    assert _EXEC_REPORT_MARKER in requests[6]["messages"][-1]["content"]
+    assert requests[6]["tools"] is None
     assert tools.execute.await_count == 6
     assert result.stop_reason == "incomplete_response"
     assert result.error is not None and _EXEC_STOP_MARKER in result.error
@@ -164,6 +170,61 @@ async def test_persistent_identical_exec_result_stops_before_seventh_request():
     checkpoints = [call.args[0] for call in checkpoint.await_args_list]
     assert checkpoints[-1]["phase"] == "tools_completed"
     assert checkpoints[-1]["iteration"] == 5
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_ends_with_a_partial_report():
+    """The stop keeps its classifying first line and adds what was done/remains."""
+    report = "Done: staged the inputs in tmp/run.json.\nRemaining: publish step.\nNext: run publish."
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 7)] + [_final(report)]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    assert len(requests) == 7
+    assert requests[6]["tools"] is None
+    assert tools.execute.await_count == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(_EXEC_STOP_PREFIX)
+    assert result.final_content.endswith(report)
+    assert result.error == result.final_content
+    assert result.messages[-1] == {"role": "assistant", "content": result.final_content}
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_ignores_tool_calls_in_the_report_request():
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 8)]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    # The seventh response asks for the same command again; it is not run and
+    # the run ends on the bare stop line.
+    assert len(requests) == 7
+    assert tools.execute.await_count == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(_EXEC_STOP_PREFIX)
+    assert result.final_content.rstrip().endswith("not a lifetime tool quota.")
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_skips_the_report_when_finalization_is_off():
+    provider, requests = _script_provider([_exec_call(index) for index in range(1, 7)])
+    tools = _registry(result="unchanged\nExit code: 0")
+    spec = _run_spec(provider, tools, max_iterations=12)
+    spec.finalize_on_max_iterations = False
+
+    result = await AgentRunner().run(spec)
+
+    assert len(requests) == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None and _EXEC_STOP_MARKER in result.final_content
 
 
 @pytest.mark.asyncio

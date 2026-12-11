@@ -22,6 +22,7 @@ from nanobot.cron.types import (
     CronJob,
     CronJobState,
     CronPayload,
+    CronRunFailedError,
     CronRunRecord,
     CronRunResult,
     CronSchedule,
@@ -734,6 +735,12 @@ class CronService:
             job.state.last_status = "skipped"
             job.state.last_error = str(e) or None
             logger.warning("Cron: job '{}' skipped: {}", job.name, job.state.last_error or "")
+        except CronRunFailedError as e:
+            # The run ended normally but its own outcome is a failure (e.g. a
+            # Work task recorded ``failed``): not a crash, so no traceback.
+            job.state.last_status = "error"
+            job.state.last_error = str(e) or None
+            logger.warning("Cron: job '{}' run failed: {}", job.name, job.state.last_error or "")
         except asyncio.CancelledError as e:
             current = asyncio.current_task()
             if current is not None and current.cancelling():

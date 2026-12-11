@@ -97,6 +97,15 @@ class CronRunResult:
     response: str
 
 
+class CronRunFailedError(Exception):
+    """The executor ran the job to its end, but the run's own outcome is a failure.
+
+    Raised by executors whose work is recorded elsewhere (a ``work_task`` job's
+    Work row) so the cron history shows ``error`` with that reason instead of
+    ``ok`` for every run that merely fired.
+    """
+
+
 @dataclass
 class CronRunRecord:
     """A single execution record for a cron job."""

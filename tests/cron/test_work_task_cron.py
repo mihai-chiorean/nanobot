@@ -20,7 +20,7 @@ import pytest
 
 from nanobot.cron.service import CronService
 from nanobot.cron.session_turns import is_bound_cron_job
-from nanobot.cron.types import CronJob, CronPayload, CronSchedule
+from nanobot.cron.types import CronJob, CronPayload, CronRunFailedError, CronSchedule
 from nanobot.cron.work_runner import (
     run_work_task_cron_job,
     work_routing,
@@ -281,8 +281,18 @@ class _FakeWorkStore:
     def append_event(self, task_id: str, name: str, payload: dict[str, Any], **_: Any) -> None:
         self.events.append((task_id, name, payload))
 
-    def update_status(self, task_id: str, status: str, **_: Any) -> None:
+    def update_status(self, task_id: str, status: str, **kwargs: Any) -> None:
         self.statuses.append((task_id, status))
+        for task in self.tasks:
+            if task["task_id"] == task_id and task.get("status") not in _TERMINAL:
+                task["status"] = status
+                task["error"] = kwargs.get("error")
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        return next((task for task in self.tasks if task["task_id"] == task_id), None)
+
+
+_TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 
 
 class _FakeAgent:
@@ -338,6 +348,126 @@ async def test_work_task_records_failure_on_the_task(tmp_path: Path) -> None:
 
     assert ("work_0", "failed") in store.statuses
     assert any(name == "scheduled_run.failed" for _t, name, _p in store.events)
+
+
+_LOOP_GUARD_ERROR = (
+    "This run stopped after the same shell command returned identical output "
+    "six times, despite recovery prompts.\n\nWhat was done: staged the inputs."
+)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_left_its_task_failed_is_reported_as_a_failed_run(
+    tmp_path: Path,
+) -> None:
+    """The turn records ``failed`` itself and returns normally (loop guard, max
+    iterations, model error). The runner must surface that, not report success."""
+    job = CronJob.from_store_dict(OWNER_WORK_JOBS[3])
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+
+    async def guarded(_content: str, **kwargs: Any):
+        store.update_status(kwargs["metadata"]["work_task_id"], "failed", error=_LOOP_GUARD_ERROR)
+        return _FakeResponse(_LOOP_GUARD_ERROR)
+
+    agent.process_direct = guarded  # type: ignore[assignment]
+    delivered: list[Any] = []
+
+    async def _deliver(message: Any) -> None:
+        delivered.append(message)
+
+    with pytest.raises(CronRunFailedError) as caught:
+        await run_work_task_cron_job(job, agent=agent, deliver=_deliver)
+
+    reason = str(caught.value)
+    assert reason.startswith("Work task work_0 failed: This run stopped after the same shell")
+    assert "\n" not in reason and len(reason) <= 300
+    names = [name for _task, name, _payload in store.events]
+    assert "scheduled_run.failed" in names
+    assert "scheduled_run.completed" not in names
+    assert store.get_task("work_0")["status"] == "failed"
+    # The owner still sees the turn's own explanation.
+    assert [m.content for m in delivered] == [_LOOP_GUARD_ERROR]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["interrupted", "cancelled"])
+async def test_an_interrupted_or_cancelled_task_is_a_failed_run(
+    tmp_path: Path, status: str
+) -> None:
+    job = CronJob.from_store_dict(OWNER_WORK_JOBS[0])
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+
+    async def stopped(_content: str, **kwargs: Any):
+        store.update_status(kwargs["metadata"]["work_task_id"], status)
+        return None
+
+    agent.process_direct = stopped  # type: ignore[assignment]
+
+    with pytest.raises(CronRunFailedError, match=f"^Work task work_0 {status}$"):
+        await run_work_task_cron_job(job, agent=agent)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_against_the_real_work_store(tmp_path: Path) -> None:
+    from nanobot.work.store import WorkStore
+
+    job = CronJob.from_store_dict(OWNER_WORK_JOBS[3])
+    store = WorkStore(tmp_path)
+    agent = _FakeAgent(store, tmp_path)  # type: ignore[arg-type]
+    seen: list[str] = []
+
+    async def stalled(_content: str, **kwargs: Any):
+        task_id = kwargs["metadata"]["work_task_id"]
+        seen.append(task_id)
+        store.update_status(task_id, "running")
+        store.update_status(
+            task_id,
+            "failed",
+            error="Error calling LLM: stream stalled for more than 90 seconds",
+        )
+        return _FakeResponse("Error calling LLM: stream stalled for more than 90 seconds")
+
+    agent.process_direct = stalled  # type: ignore[assignment]
+
+    with pytest.raises(CronRunFailedError, match="stream stalled for more than 90 seconds"):
+        await run_work_task_cron_job(job, agent=agent)
+    (task_id,) = seen
+    task = store.get_task(task_id)
+    assert task is not None and task["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cron_history_records_a_failed_run_as_an_error(tmp_path: Path) -> None:
+    """``lastStatus``/``runHistory`` say ``error`` with the reason, not ``ok``."""
+
+    async def executor(job: CronJob) -> str:
+        raise CronRunFailedError("Work task work_9 failed: model stalled")
+
+    service = CronService(tmp_path / "cron" / "jobs.json", on_job=executor)
+    await service.start()
+    try:
+        job = service.add_job(
+            name="scheduled work",
+            schedule=CronSchedule(kind="every", every_ms=3_600_000),
+            message="do the thing",
+            payload_kind="work_task",
+            channel="websocket",
+            to="chat-1",
+            channel_meta={"work_chat_id": "chat-1"},
+            session_key="websocket:chat-1",
+        )
+        assert await service.run_job(job.id)
+        stored = service.get_job(job.id)
+        assert stored is not None
+        assert stored.state.last_status == "error"
+        assert stored.state.last_error == "Work task work_9 failed: model stalled"
+        assert stored.state.run_history[-1].status == "error"
+        assert stored.state.run_history[-1].error == "Work task work_9 failed: model stalled"
+        assert stored.enabled  # a failed run never disables the job
+    finally:
+        service.stop()
 
 
 # --------------------------------------------------------------------------

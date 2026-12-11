@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY, read_only_value
-from nanobot.cron.types import CronJob
+from nanobot.cron.types import CronJob, CronRunFailedError
 from nanobot.work.context import reset_work_context, set_work_context
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -35,6 +35,25 @@ WORK_TASK_META_MODE = "work_mode"
 WORK_TASK_META_CRON_JOB_ID = "cron_job_id"
 WORK_TASK_META_READ_ONLY = READ_ONLY_META_KEY
 WORK_TASK_ROUTING_READ_ONLY = "work_read_only"
+
+# Terminal Work statuses the agent turn records for a run that did not succeed
+# (loop guard, max iterations, model error, cancellation). The turn returns
+# normally in all of these, so the runner must read the row to see them.
+_FAILED_RUN_STATUSES = frozenset({"failed", "interrupted", "cancelled"})
+_FAILURE_REASON_CHARS = 300
+
+
+def _failure_reason(task_id: str, status: str, error: Any) -> str:
+    """One bounded line for the cron history: which run, how it ended, why."""
+    first_line = ""
+    if isinstance(error, str):
+        first_line = next((line.strip() for line in error.splitlines() if line.strip()), "")
+    reason = f"Work task {task_id} {status}"
+    if first_line:
+        reason = f"{reason}: {first_line}"
+    if len(reason) > _FAILURE_REASON_CHARS:
+        reason = reason[: _FAILURE_REASON_CHARS - 1].rstrip() + "…"
+    return reason
 
 
 class WorkCronAgent(Protocol):
@@ -83,6 +102,10 @@ async def run_work_task_cron_job(
     optional in practice: all four owner jobs are ``deliver: false`` at the cron
     layer and ``process_direct`` does not publish, so without it a scheduled run
     burns tokens, writes a Work row, and posts nothing.
+
+    Raises ``CronRunFailedError`` when the turn returned but left its Work task
+    ``failed``, ``interrupted`` or ``cancelled``, so the cron history records
+    the run as an error with the Work row's reason.
     """
     store = agent.work_store
     routing = work_routing(job)
@@ -200,6 +223,28 @@ async def run_work_task_cron_job(
         await deliver(response)
 
     content = response.content if response is not None else None
+
+    # The agent turn records its own terminal status (``_record_work_outcome``)
+    # and returns normally even when that status is ``failed``. Read it back so
+    # a failed run is reported as one, not as ``ok`` on the cron job.
+    final = await store.run_io(store.get_task, task_id)
+    final_status = final.get("status") if isinstance(final, dict) else None
+    if final_status in _FAILED_RUN_STATUSES:
+        reason = _failure_reason(task_id, str(final_status), final.get("error"))
+        if plan_task_id:
+            await store.run_io(
+                store.append_event,
+                plan_task_id,
+                "scheduled_run.failed",
+                {
+                    "cron_job_id": job.id,
+                    "run_task_id": task_id,
+                    "status": final_status,
+                },
+                actor="scheduler",
+            )
+        raise CronRunFailedError(reason)
+
     await store.run_io(
         store.update_status,
         task_id,
