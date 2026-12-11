@@ -462,6 +462,11 @@ class WebSocketChannel(BaseChannel):
         self._outbound = WebUIOutboundProjector(self, self._session_projection)
 
         self._stream_text_buffers: dict[tuple[str, str], list[str]] = {}
+        # Wire fields (no text) of the newest chunk of each open answer stream,
+        # kept only while the stream is open so a late subscriber can be handed
+        # the text so far. ``None`` marks a stream whose earlier text is already
+        # a transcript record (a ``merge_next`` boundary): never replayed.
+        self._open_stream_frames: dict[tuple[str, str], dict[str, Any] | None] = {}
         # Ziggy-local (MIT-1404): the text of the last final (non-resuming)
         # stream_end recorded per chat for a turn that asked for an explicit
         # final message. That message repeats the streamed reply on the wire;
@@ -546,8 +551,18 @@ class WebSocketChannel(BaseChannel):
     def webui_connection_chats(self, connection: ServerConnection) -> tuple[str, ...]:
         return tuple(self._conn_chats.get(connection, ()))
 
-    def webui_attach(self, connection: ServerConnection, chat_id: str) -> None:
-        self._attach(connection, chat_id)
+    def webui_attach(
+        self,
+        connection: ServerConnection,
+        chat_id: str,
+        *,
+        replay_open_stream: bool = False,
+    ) -> None:
+        newly_subscribed = self._attach(connection, chat_id)
+        if replay_open_stream and newly_subscribed:
+            # Same event-loop step as the subscription: every chunk is either
+            # in this replay or delivered live after it, never both or neither.
+            self._replay_open_streams(connection, chat_id)
 
     def webui_detach(self, connection: ServerConnection, chat_id: str) -> None:
         self._detach(connection, chat_id)
@@ -691,12 +706,37 @@ class WebSocketChannel(BaseChannel):
             ),
         )
 
-    def _attach(self, connection: ServerConnection, chat_id: str) -> None:
-        """Idempotently subscribe *connection* to *chat_id*."""
+    def _attach(self, connection: ServerConnection, chat_id: str) -> bool:
+        """Idempotently subscribe *connection* to *chat_id*.
+
+        Returns whether this call added the subscription.
+        """
         if not self._register_connection_outbound(connection):
-            return
-        self._subs.setdefault(chat_id, set()).add(connection)
+            return False
+        subscribers = self._subs.setdefault(chat_id, set())
+        if connection in subscribers:
+            return False
+        subscribers.add(connection)
         self._conn_chats.setdefault(connection, set()).add(chat_id)
+        return True
+
+    def _replay_open_streams(self, connection: ServerConnection, chat_id: str) -> None:
+        """Queue the text so far of *chat_id*'s open answer streams for one subscriber.
+
+        The text of an open stream segment is in no transcript record yet, so a
+        client that attaches in the middle of one cannot get it from history.
+        Each open stream is sent as one ``delta`` marked ``replay`` whose text is
+        everything streamed on that ``stream_id`` so far. It carries the turn
+        fields of the newest chunk it includes and takes no sequence number.
+        """
+        for key, frame in tuple(self._open_stream_frames.items()):
+            if key[0] != chat_id or frame is None:
+                continue
+            text = "".join(self._stream_text_buffers.get(key, ()))
+            if not text:
+                continue
+            raw = json.dumps({**frame, "text": text, "replay": True}, ensure_ascii=False)
+            self._queue_frame(connection, raw, label=" stream replay ", optional=True)
 
     def _register_connection_outbound(self, connection: ServerConnection) -> bool:
         if connection in self._retired_connections:
@@ -723,6 +763,9 @@ class WebSocketChannel(BaseChannel):
         for key in tuple(self._stream_text_buffers):
             if key[0] == chat_id:
                 self._stream_text_buffers.pop(key, None)
+        for key in tuple(self._open_stream_frames):
+            if key[0] == chat_id:
+                self._open_stream_frames.pop(key, None)
         for key in tuple(self._reasoning_text_buffers):
             if key[0] == chat_id:
                 self._reasoning_text_buffers.pop(key, None)
@@ -1498,11 +1541,39 @@ class WebSocketChannel(BaseChannel):
         label: str = "",
     ) -> None:
         """Queue one frame without letting this connection block other clients."""
+        if self._queue_frame(connection, raw, label=label):
+            # Give an idle writer a chance to start without waiting for physical I/O.
+            await asyncio.sleep(0)
+
+    def _queue_frame(
+        self,
+        connection: ServerConnection,
+        raw: str,
+        *,
+        label: str = "",
+        optional: bool = False,
+    ) -> bool:
+        """Queue one frame in the current event-loop step.
+
+        Returns False only when the connection has no live outbound queue. A
+        frame that does not fit retires the connection, unless it is *optional*:
+        then the frame alone is dropped.
+        """
         state = self._connection_outbound.get(connection)
         if state is None or state.closing:
-            return
+            return False
         utf8_bytes = len(raw.encode("utf-8"))
         if state.queue.full() or state.buffered_bytes + utf8_bytes > _OUTBOUND_QUEUE_MAX_BYTES:
+            if optional:
+                self.logger.warning(
+                    "skipping optional WebSocket frame{}: outbound queue full "
+                    "({} frames, {} bytes queued, {} bytes skipped)",
+                    label,
+                    state.queue.qsize(),
+                    state.buffered_bytes,
+                    utf8_bytes,
+                )
+                return True
             self.logger.warning(
                 "disconnecting slow WebSocket connection: outbound queue full "
                 "({} frames, {} bytes)",
@@ -1516,8 +1587,7 @@ class WebSocketChannel(BaseChannel):
                 close_code=1013,
                 close_reason="outbound queue full",
             )
-            await asyncio.sleep(0)
-            return
+            return True
         try:
             state.queue.put_nowait(_OutboundFrame(raw, utf8_bytes, label))
         except asyncio.QueueFull:
@@ -1528,12 +1598,10 @@ class WebSocketChannel(BaseChannel):
                 close_code=1013,
                 close_reason="outbound queue full",
             )
-            await asyncio.sleep(0)
-            return
+            return True
         state.buffered_bytes += utf8_bytes
         self._start_connection_writer(connection, state)
-        # Give an idle writer a chance to start without waiting for physical I/O.
-        await asyncio.sleep(0)
+        return True
 
     def _persist_turn_transcript_event(
         self,
@@ -1815,6 +1883,12 @@ class WebSocketChannel(BaseChannel):
             completed_text = rewritten
             if delta or rewritten != full_text:
                 body["text"] = rewritten
+            if merge_next:
+                # The text so far is a transcript record from here on, and the
+                # stream goes on: history serves it, a replay would repeat it.
+                self._open_stream_frames[stream_key] = None
+            else:
+                self._open_stream_frames.pop(stream_key, None)
         else:
             body = {
                 "event": "delta",
@@ -1843,6 +1917,10 @@ class WebSocketChannel(BaseChannel):
             phase="answer",
             include_source=True,
         )
+        if not stream_end and self._open_stream_frames.get(stream_key, body) is not None:
+            self._open_stream_frames[stream_key] = {
+                key: value for key, value in body.items() if key != "text"
+            }
         raw = json.dumps(body, ensure_ascii=False)
         if not conns:
             return

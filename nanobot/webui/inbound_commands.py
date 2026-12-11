@@ -89,7 +89,13 @@ class WebUICommandTransport(Protocol):
 
     def webui_connection_chats(self, connection: ServerConnection) -> tuple[str, ...]: ...
 
-    def webui_attach(self, connection: ServerConnection, chat_id: str) -> None: ...
+    def webui_attach(
+        self,
+        connection: ServerConnection,
+        chat_id: str,
+        *,
+        replay_open_stream: bool = False,
+    ) -> None: ...
 
     def webui_detach(self, connection: ServerConnection, chat_id: str) -> None: ...
 
@@ -527,7 +533,15 @@ class WebUICommandRouter:
                     chat_id=chat_id,
                 )
                 return
-            self._transport.webui_attach(connection, chat_id)
+            # Opt-in: a client that asks gets the open stream segment's text so
+            # far as one ``delta`` marked ``replay``, queued ahead of
+            # ``attached``. A client must replace, not append, on that marker,
+            # so one that does not know it must not be sent it.
+            self._transport.webui_attach(
+                connection,
+                chat_id,
+                replay_open_stream=envelope.get("replay_open_stream") is True,
+            )
             await self._transport.webui_send_event(
                 connection,
                 "attached",
