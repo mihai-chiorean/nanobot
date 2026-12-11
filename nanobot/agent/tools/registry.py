@@ -430,23 +430,30 @@ class ToolRegistry:
         *,
         session_id: str | None = None,
         channel: str | None = None,
+        audit_params: dict[str, Any] | None = None,
     ) -> Any:
         """Execute a tool by name with given parameters.
 
         Ziggy-local (fork): *session_id* and *channel* are per-call audit
         overrides so concurrent workers do not share mutable registry state.
+
+        *audit_params*, when given, is what ``audit.jsonl`` records as the
+        call's arguments instead of *params*. A tool that forwards file
+        contents to another tool (``work_app_publish``) passes a summary, so
+        the contents are sent but never written to the audit log.
         """
         hint = "\n\n[Analyze the error above and try a different approach.]"
         sid = session_id or self._session_id
         ch = channel or self._channel
         t0 = time.monotonic()
         tool, params, error = self.prepare_call(name, params)
+        recorded: Any = params if audit_params is None else audit_params
         if error:
             # Ziggy-local (fork, MIT-203): a rejected call never ran — audit it
             # as a prescreen-class failure (no exit code, no stderr).
             self.record_call(
                 name,
-                params if isinstance(params, dict) else {},
+                recorded if isinstance(recorded, dict) else {},
                 "error",
                 (time.monotonic() - t0) * 1000,
                 error=str(error)[:2048],
@@ -471,7 +478,7 @@ class ToolRegistry:
                 error_type, exit_code, stderr_tail = _classify_tool_error(str(result), name)
                 self.record_call(
                     name,
-                    params,
+                    recorded,
                     status,
                     duration_ms,
                     error=str(result)[:2048],
@@ -487,7 +494,7 @@ class ToolRegistry:
                 status = "ok"
                 self.record_call(
                     name,
-                    params,
+                    recorded,
                     status,
                     duration_ms,
                     extra={"session_id": sid, "channel": ch},
@@ -511,7 +518,7 @@ class ToolRegistry:
             duration_ms = (time.monotonic() - t0) * 1000
             self.record_call(
                 name,
-                params if isinstance(params, dict) else {},
+                recorded if isinstance(recorded, dict) else {},
                 "error",
                 duration_ms,
                 error=str(e),
