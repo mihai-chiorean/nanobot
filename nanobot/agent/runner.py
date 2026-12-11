@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -28,6 +29,7 @@ from nanobot.agent.context_governance import (
 from nanobot.agent.hook import AgentHook, AgentHookContext, AgentRunHookContext
 from nanobot.agent.reasoning_policy import escalation_profile
 from nanobot.agent.tools.ask import AskUserInterrupt
+from nanobot.agent.tools.browser_budget import is_browser_tool
 from nanobot.agent.tools.execution import execute_tool_calls
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.turn_provenance import current_turn_provenance, log_recording_failure
@@ -106,9 +108,10 @@ _REPEATED_EXEC_STOP_MESSAGE = (
     "Review the saved work and continue with a different approach. "
     "This is a repeated-command failure, not a lifetime tool quota."
 )
-# Hard wall-clock bound on the repeated-exec report: one attempt, never
-# retried. The model is known to go silent for 90 s at a time; a report must
-# not hold the turn (and the sequential cron scheduler) longer than this.
+# Hard wall-clock bound on the report that follows a guard stop (repeated exec
+# or failing tool): one attempt, never retried. The model is known to go silent
+# for 90 s at a time; a report must not hold the turn (and the sequential cron
+# scheduler) longer than this.
 _REPEATED_EXEC_REPORT_DEADLINE_S = 60.0
 _REPEATED_EXEC_FINALIZATION_PROMPT = (
     "This run is being stopped: the same shell command returned identical output "
@@ -118,6 +121,32 @@ _REPEATED_EXEC_FINALIZATION_PROMPT = (
     "step. Do not claim the task is complete unless the evidence above clearly "
     "shows it is complete."
 )
+
+# Failing-call guard: consecutive failed calls of one tool within one run. A
+# success of the same tool starts its count again (for the per-site count, a
+# success on that site), so a run that mixes successes and failures is not
+# stopped. Other tools' results do not reset it: a model that alternates a dead
+# site with note-taking is still counted.
+#
+# One note at 5 failures in a row on one site, or 10 of one tool across sites
+# (or of a tool with no site); the run ends 10 failures after either note.
+# The numbers come from replaying the guard over 1010 saved production turns.
+# It ends 13 of them: 24 to 367 consecutive failures of one tool (web_fetch
+# on one site, exec, mail and search tools), each of which ran to the
+# 200-step limit, and only one of which made a successful tool call (one)
+# after the point of the stop. Ending a site streak at 10 instead of 15 would
+# also have ended a turn that fetched three more pages once a rate limit
+# passed. The longest failure run of a tool with no site that a success
+# followed was 16 calls, under the stop at 20; all others were 4 or shorter.
+_FAILING_SITE_NOTE_THRESHOLD = 5
+_FAILING_SITE_STOP_THRESHOLD = 15
+_FAILING_TOOL_NOTE_THRESHOLD = 10
+_FAILING_TOOL_STOP_THRESHOLD = 20
+# First words of every failing-tool stop: how the run is classified
+# (``cron.work_runner``), so they must not change with the tool or site.
+_FAILING_TOOL_STOP_PREFIX = "This run stopped because a tool kept failing"
+_SAFE_HOST_RE = re.compile(r"[a-z0-9.-]{1,253}")
+_SAFE_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 _TRUNCATED_TOOL_CALL_STOP_MESSAGE = (
@@ -210,6 +239,181 @@ class _ExecProgress:
         self.count = self.count + 1 if fingerprint == self.fingerprint else 1
         self.fingerprint = fingerprint
         return self.count
+
+
+def _call_site(arguments: Any) -> str:
+    """The site a call targets: the host of its ``url`` argument, or ""."""
+    url = cast(dict[str, Any], arguments).get("url") if isinstance(arguments, dict) else None
+    if not isinstance(url, str):
+        return ""
+    try:
+        host = (urlsplit(url.strip(" \t\r\n`\"'")).hostname or "").lower()
+    except ValueError:
+        return ""
+    host = host.removeprefix("www.")
+    # The host comes from model-written arguments and is quoted back in notes
+    # and in the stop line, so anything that is not a plain host name is dropped.
+    return host if _SAFE_HOST_RE.fullmatch(host) else ""
+
+
+def _tool_label(name: str) -> str:
+    """A tool name safe to quote: unknown-tool calls carry model-written names."""
+    return f"`{name}`" if _SAFE_TOOL_NAME_RE.fullmatch(name or "") else "a tool"
+
+
+def _browser_reader_name(tools: ToolRegistry) -> str | None:
+    """The page-reading browser tool offered in this run, if there is one."""
+    try:
+        definitions = cast(object, tools.get_definitions())
+    except Exception:
+        return None
+    if not isinstance(definitions, list):
+        return None
+    for definition in cast(list[object], definitions):
+        if not isinstance(definition, dict):
+            continue
+        schema = cast(dict[str, Any], definition)
+        function = schema.get("function", schema)
+        name = cast(dict[str, Any], function).get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and is_browser_tool(name) and name.endswith("browser_read_page"):
+            return name
+    return None
+
+
+@dataclass(frozen=True)
+class _FailingStop:
+    """Why the failing-call guard is ending the run."""
+
+    tool: str
+    site: str
+    count: int
+
+    @property
+    def detail(self) -> str:
+        where = f" for {self.site}" if self.site else ""
+        return f"{_tool_label(self.tool)} failed {self.count} times in a row{where}"
+
+    @property
+    def message(self) -> str:
+        told = "that site could not be read" if self.site else "to stop"
+        return (
+            f"{_FAILING_TOOL_STOP_PREFIX}: {self.detail}, and was called again after "
+            f"being told {told}. Review what was gathered and continue with a "
+            "different source or tool. This is a failing-tool stop, not a lifetime "
+            "tool quota."
+        )
+
+    @property
+    def finalization_prompt(self) -> str:
+        return (
+            f"This run is being stopped: {self.detail}. Tools are now disabled. Based "
+            "only on the conversation and tool results above, write a concise final "
+            "report: what was completed or found (name any files that were saved), "
+            "what could not be reached, and the best next step. Do not claim the "
+            "task is complete unless the evidence above clearly shows it is complete."
+        )
+
+
+def _failing_site_note(tool: str, site: str, count: int, browser_tool: str | None) -> str:
+    """Note appended to a failed result once one site has failed repeatedly."""
+    label = _tool_label(tool)
+    alternative = (
+        f"If the site needs a login or blocks plain requests, `{browser_tool}` can "
+        "open it; that does not help for pages that do not exist. "
+        if browser_tool and tool == "web_fetch"
+        else ""
+    )
+    return (
+        f"\n\n[{label} has now failed {count} times in a row for {site} in this run. "
+        f"{site} cannot be read with {label} in this run: stop calling it for this "
+        f"site, including with other URLs. {alternative}Use what you already have, "
+        "try a different source, or tell the user what could not be read. The run "
+        "will be stopped if these calls keep failing.]"
+    )
+
+
+def _failing_tool_note(tool: str, count: int) -> str:
+    """Note appended to a failed result once a tool has failed repeatedly."""
+    return (
+        f"\n\n[{_tool_label(tool)} has now failed {count} times in a row in this run. "
+        "Stop calling it this way: the same kind of call will keep failing. Use what "
+        "you already have, switch to a different tool or approach, or tell the user "
+        "what is blocked. The run will be stopped if these calls keep failing.]"
+    )
+
+
+@dataclass
+class _FailingCalls:
+    """Track consecutive failing calls per tool, and per tool and site, in one run."""
+
+    tools: dict[str, int] = field(default_factory=dict)
+    sites: dict[tuple[str, str], int] = field(default_factory=dict)
+    # Streaks the model has been shown a note for; ``(tool, "")`` is the
+    # across-sites streak of that tool.
+    noted: set[tuple[str, str]] = field(default_factory=set)
+
+    def _count(self, key: tuple[str, str]) -> int:
+        return self.sites.get(key, 0) if key[1] else self.tools.get(key[0], 0)
+
+    def observe(
+        self,
+        calls: list[ToolCallRequest],
+        results: list[Any],
+        events: list[dict[str, Any]],
+        tools: ToolRegistry,
+    ) -> _FailingStop | None:
+        """Count one batch, append the note where it is due, and decide the stop.
+
+        The run is stopped only for a streak whose note the model had already
+        seen before it made these calls: a single batch of parallel calls can
+        pass both thresholds at once, and the note must come first.
+        """
+        told_before = set(self.noted)
+        due: dict[tuple[str, str], int] = {}
+        for index, (call, event) in enumerate(zip(calls, events)):
+            status = event.get("status")
+            site = _call_site(call.arguments)
+            keys = [(call.name, "")] + ([(call.name, site)] if site else [])
+            if status == "ok":
+                self.tools.pop(call.name, None)
+                self.sites.pop((call.name, site), None)
+                for key in keys:
+                    self.noted.discard(key)
+                    told_before.discard(key)
+                    due.pop(key, None)
+                continue
+            if status != "error":
+                continue
+            self.tools[call.name] = self.tools.get(call.name, 0) + 1
+            if site:
+                self.sites[(call.name, site)] = self.sites.get((call.name, site), 0) + 1
+                if self.sites[(call.name, site)] >= _FAILING_SITE_NOTE_THRESHOLD:
+                    due[(call.name, site)] = index
+            if self.tools[call.name] >= _FAILING_TOOL_NOTE_THRESHOLD:
+                due[(call.name, "")] = index
+
+        browser_tool: str | None = None
+        if any(site for _tool, site in due):
+            browser_tool = _browser_reader_name(tools)
+        for (tool, site), index in due.items():
+            if index >= len(results) or not isinstance(results[index], str):
+                continue
+            count = self._count((tool, site))
+            note = (
+                _failing_site_note(tool, site, count, browser_tool)
+                if site
+                else _failing_tool_note(tool, count)
+            )
+            results[index] = f"{results[index]}{note}"
+            self.noted.add((tool, site))
+
+        # Per-site streaks first: they name the site, which is the useful reason.
+        for key in sorted(told_before, key=lambda item: (not item[1], item)):
+            limit = _FAILING_SITE_STOP_THRESHOLD if key[1] else _FAILING_TOOL_STOP_THRESHOLD
+            count = self._count(key)
+            if count >= limit:
+                return _FailingStop(tool=key[0], site=key[1], count=count)
+        return None
 
 
 def tools_offered_fingerprint(defs: list[dict[str, Any]]) -> tuple[int, str]:
@@ -540,6 +744,7 @@ class AgentRunner:
         incomplete_recovery_count = 0
         truncated_tool_calls = 0
         exec_progress = _ExecProgress()
+        failing_calls = _FailingCalls()
         # Segments from one uninterrupted length-recovery chain. Tool work or
         # injected user input starts a new logical answer and clears the chain.
         length_recovery_parts: list[str] = []
@@ -707,6 +912,9 @@ class AgentRunner:
                     repeated_exec = exec_progress.observe(tool_calls, results, new_events)
                     if repeated_exec >= _REPEATED_EXEC_RECOVERY_THRESHOLD:
                         results[0] += _repeated_exec_hint(repeated_exec)
+                    failing_stop = failing_calls.observe(
+                        tool_calls, results, new_events, spec.tools,
+                    )
                     tool_events.extend(new_events)
                     tools_used.extend(
                         tool_call.name
@@ -780,10 +988,31 @@ class AgentRunner:
                     empty_content_retries = 0
                     truncated_tool_calls = 0
                     length_recovery_parts.clear()
+                    guard_stop: tuple[str, str, str] | None = None
                     if repeated_exec >= _REPEATED_EXEC_STOP_THRESHOLD:
-                        # Three recovery opportunities preceded this stop. Preserve
-                        # checkpoints and never report unfinished work as successful.
-                        final_content = _REPEATED_EXEC_STOP_MESSAGE
+                        # Three recovery opportunities preceded this stop.
+                        guard_stop = (
+                            _REPEATED_EXEC_STOP_MESSAGE,
+                            _REPEATED_EXEC_FINALIZATION_PROMPT,
+                            "Repeated-exec stop",
+                        )
+                    elif failing_stop is not None:
+                        # The model was told this would not work and kept going.
+                        logger.warning(
+                            "Failing-tool stop for {}: {}",
+                            spec.session_key or "default",
+                            failing_stop.detail,
+                        )
+                        guard_stop = (
+                            failing_stop.message,
+                            failing_stop.finalization_prompt,
+                            "Failing-tool stop",
+                        )
+                    if guard_stop is not None:
+                        # Preserve checkpoints and never report unfinished work
+                        # as successful.
+                        stop_message, finalization_prompt, label = guard_stop
+                        final_content = stop_message
                         if (
                             spec.finalize_on_max_iterations
                             and not spec.runtime.provider.may_add_hosted_tools()
@@ -791,7 +1020,8 @@ class AgentRunner:
                             # One no-tools request so the run ends with what was
                             # done and what remains, not only the stop line. The
                             # stop line stays first: it is how the run is
-                            # classified (``work_run``'s ``stopped_repeating``).
+                            # classified (``work_run``'s ``stopped_repeating``,
+                            # the cron failure class).
                             # Skipped when the provider could add hosted tools
                             # (they would run remotely, unseen): bare line then.
                             partial, usage = await self._try_finalize_after_max_iterations(
@@ -803,16 +1033,14 @@ class AgentRunner:
                                 round_usages=round_usages,
                                 finalization_message={
                                     "role": "user",
-                                    "content": _REPEATED_EXEC_FINALIZATION_PROMPT,
+                                    "content": finalization_prompt,
                                 },
                                 iteration=iteration + 1,
-                                label="Repeated-exec stop",
+                                label=label,
                                 single_attempt_deadline_s=_REPEATED_EXEC_REPORT_DEADLINE_S,
                             )
                             if partial:
-                                final_content = (
-                                    f"{_REPEATED_EXEC_STOP_MESSAGE}\n\n{partial.strip()}"
-                                )
+                                final_content = f"{stop_message}\n\n{partial.strip()}"
                         error = final_content
                         stop_reason = "incomplete_response"
                         self._append_final_message(messages, final_content)
@@ -1569,9 +1797,9 @@ class AgentRunner:
     ) -> tuple[str | None, LLMUsage | None]:
         """One no-tools request for a final report; ``None`` means use the fallback.
 
-        Shared by the max-iterations stop and the repeated-exec stop: both end a
-        run that did not finish, and both owe the user what was done and what
-        remains rather than a bare stop line.
+        Shared by the max-iterations stop and the guard stops (repeated exec,
+        failing tool): each ends a run that did not finish, and each owes the
+        user what was done and what remains rather than a bare stop line.
         """
         call_iteration = spec.max_iterations if iteration is None else iteration
         compaction = request_state.compaction
