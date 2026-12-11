@@ -119,6 +119,20 @@ All frames are JSON text. Each message has an `event` field.
 }
 ```
 
+A connection that subscribes while a segment is still open can ask for the text streamed so far by sending `"replay_open_stream": true` on its `attach` envelope (see [Client → Server](#client--server)). It then receives one `delta` marked `replay` for each open stream of the chat, queued before `attached` and before any later chunk of that stream:
+
+```json
+{
+  "event": "delta",
+  "chat_id": "uuid-v4",
+  "text": "Hello, wor",
+  "stream_id": "s1",
+  "replay": true
+}
+```
+
+`text` is the whole text of `stream_id` so far, not an increment: a client **replaces** whatever it holds for that stream with it, then appends the chunks that follow as usual. The frame takes no sequence number of its own; it repeats the turn fields of the newest chunk it contains. It is sent only on the attach that subscribes the connection (a repeated `attach` on the same connection replays nothing), only for answer text (not reasoning), never for a segment that has closed (history serves those), and never to a client that did not ask. The server keeps this text in memory only while the segment is open.
+
 **`stream_end`** — signals the end of a streaming segment:
 
 ```json
@@ -199,7 +213,7 @@ Recognized fields: `content`, `text`, `message` (checked in that order). Invalid
 | `type` | Fields | Effect |
 |--------|--------|--------|
 | `new_chat` | — | Server mints a new `chat_id`, subscribes this connection, replies with `attached`. |
-| `attach` | `chat_id` | Subscribe to an existing `chat_id` (e.g. after a page reload). Replies with `attached`. |
+| `attach` | `chat_id`, `replay_open_stream` (optional) | Subscribe to an existing `chat_id` (e.g. after a page reload). Replies with `attached`. With `"replay_open_stream": true`, a newly subscribed connection is first sent the text so far of any open stream segment as a `delta` marked `replay`. |
 | `message` | `chat_id`, `content` | Send `content` on `chat_id`. First use auto-attaches; no explicit `attach` needed. |
 
 See [Multi-chat multiplexing](#multi-chat-multiplexing) for the full flow.
