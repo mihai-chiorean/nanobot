@@ -381,16 +381,18 @@ class WorkAppPublishTool(Tool):
         Returns the connector-shaped ``{path: contents}`` map and the exact
         byte payload the idempotency key hashes.
         """
-        single = (source_path or "").strip()
-        directory = (source_dir or "").strip()
-        if single and directory:
+        # Stripping only decides whether an argument was given. The path is
+        # resolved exactly as supplied: "app " and "app" are two directories.
+        single = source_path or ""
+        directory = source_dir or ""
+        if single.strip() and directory.strip():
             raise WorkAppPublishError("give source_path or source_dir, not both.")
-        if not single and not directory:
+        if not single.strip() and not directory.strip():
             raise WorkAppPublishError(
                 "source_path (one .tsx file) or source_dir (a directory holding "
                 "src/) is required."
             )
-        if single:
+        if single.strip():
             payload = self._read_file(
                 single,
                 "source_path",

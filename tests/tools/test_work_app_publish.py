@@ -1270,6 +1270,82 @@ async def test_one_file_and_a_one_file_directory_are_the_same_request(tmp_path: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("argument", "plain", "spaced"),
+    [
+        ("source_dir", "app", "app "),
+        ("source_dir", "app", " app"),
+        ("source_path", "scripts/digest_app.tsx", " scripts/digest_app.tsx"),
+        ("source_path", "scripts/digest_app.tsx", "scripts /digest_app.tsx"),
+        ("data_path", "out/board.json", "out /board.json"),
+        ("data_path", "out/board.json", " out/board.json"),
+    ],
+)
+async def test_a_path_with_outer_whitespace_names_its_own_file(
+    tmp_path: Path, argument: str, plain: str, spaced: str
+) -> None:
+    """``app`` and ``app `` are two directories: each name publishes its own bytes."""
+    session = _RecordingSession(poll_result=_poll_result("ready"))
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    workspace = _single_file_workspace(tmp_path)
+    for name, label in ((plain, "plain"), (spaced, "spaced")):
+        if argument == "source_dir":
+            target = workspace / name / "src" / "App.tsx"
+            body = f"export default () => '{label}'".encode()
+        elif argument == "source_path":
+            target = workspace / name
+            body = f"export default () => '{label}'".encode()
+        else:
+            target = workspace / name
+            body = json.dumps({"which": label}).encode()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+
+    published: dict[str, Any] = {}
+    for name, label in ((plain, "plain"), (spaced, "spaced")):
+        args = _single_file_args(**{argument: name})
+        if argument == "source_dir":
+            del args["source_path"]
+        result = await tool.execute(**args)
+        assert json.loads(str(result))["status"] == "ready", (name, str(result))
+        sent = session.calls[-2]["arguments"]
+        published[label] = (
+            sent["data"]["which"] if argument == "data_path" else sent["source"]["src/App.tsx"]
+        )
+
+    if argument == "data_path":
+        assert published == {"plain": "plain", "spaced": "spaced"}
+    else:
+        assert published == {
+            "plain": "export default () => 'plain'",
+            "spaced": "export default () => 'spaced'",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_path": "   ", "source_dir": None},
+        {"source_path": None, "source_dir": " \t"},
+        {"data_path": "  "},
+    ],
+)
+async def test_a_whitespace_only_path_is_a_missing_argument(
+    tmp_path: Path, overrides: dict[str, Any]
+) -> None:
+    session = _RecordingSession()
+    tool = _make_tool(tmp_path, registry=_connector_registry(session))
+    _single_file_workspace(tmp_path)
+
+    result = await tool.execute(**_single_file_args(**overrides))
+
+    assert _is_error(result)
+    assert "is required" in str(result)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("overrides", "expected"),
     [
         ({"source_dir": "scripts"}, "not both"),
