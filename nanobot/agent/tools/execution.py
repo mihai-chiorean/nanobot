@@ -199,12 +199,17 @@ async def execute_tool_calls(
     context: AgentHookContext,
     model_messages: list[dict[str, Any]] | None = None,
     compacted_tool_results: set[str] | None = None,
+    executed_arguments: dict[str, Any] | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]], BaseException | None]:
     """Execute one model response's tool calls in stable result order.
 
     Returns ``(results, events, fatal_error)``. A fatal error is the first
     turn-aborting signal seen (today only :class:`AskUserInterrupt`); later
     batches are skipped once one is observed so nothing runs past the pause.
+
+    ``executed_arguments``, when given, is filled with the arguments each call
+    was run with, by tool call id: the model's arguments after the registry's
+    repairs. A call refused before it was prepared has no entry.
     """
     @cache
     def read_results() -> dict[str, str]:
@@ -229,6 +234,7 @@ async def execute_tool_calls(
                     hook,
                     context,
                     read_results,
+                    executed_arguments,
                 )
                 for tool_call in batch
             ))
@@ -244,6 +250,7 @@ async def execute_tool_calls(
                     hook,
                     context,
                     read_results,
+                    executed_arguments,
                 )
                 tool_results.append(result)
                 batch_results.append(result)
@@ -269,6 +276,7 @@ async def _execute_tool_call(
     hook: AgentHook,
     context: AgentHookContext,
     read_results: Callable[[], dict[str, str]],
+    executed_arguments: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], BaseException | None]:
     lookup_error = repeated_external_lookup_error(
         tool_call.name,
@@ -324,6 +332,8 @@ async def _execute_tool_call(
                     tool, params, prep_error = cast(tuple[Any, Any, str | None], prepared_tuple)
     if repairs:
         _note_args_repairs(repairs)
+    if executed_arguments is not None:
+        executed_arguments[tool_call.id] = params
     if prep_error:
         # Ziggy-local (MIT-1849): a call the gates refused still gets its
         # exactly-one audit row — ``refused`` for the policy gates, ``error``

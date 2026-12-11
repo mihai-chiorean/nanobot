@@ -122,22 +122,30 @@ _REPEATED_EXEC_FINALIZATION_PROMPT = (
     "shows it is complete."
 )
 
-# Failing-call guard: consecutive failed calls of one tool within one run. A
-# success of the same tool starts its count again (for the per-site count, a
+# Failing-call guard: consecutive failed calls of a network lookup tool within
+# one run. It watches only the tools named here, the ones production data shows
+# looping on failures (a model that guesses URLs or rewrites a query when the
+# network says no). For every other tool a failure can be the answer: a file
+# that is not there, a command that exits non-zero, a denied approval. Those
+# never feed a streak and never cause this stop; the step limit is their bound.
+# The browser page reader is not listed: it answers with its own failure
+# envelope that says what to do next, and it has a per-turn call budget.
+_FAILING_GUARD_TOOLS = frozenset({"web_fetch", "web_search"})
+# A success of the same tool starts its count again (for the per-site count, a
 # success on that site), so a run that mixes successes and failures is not
 # stopped. Other tools' results do not reset it: a model that alternates a dead
 # site with note-taking is still counted.
 #
-# One note at 5 failures in a row on one site, or 10 of one tool across sites
-# (or of a tool with no site); the run ends 10 failures after either note.
-# The numbers come from replaying the guard over 1010 saved production turns.
-# It ends 13 of them: 24 to 367 consecutive failures of one tool (web_fetch
-# on one site, exec, mail and search tools), each of which ran to the
-# 200-step limit, and only one of which made a successful tool call (one)
-# after the point of the stop. Ending a site streak at 10 instead of 15 would
-# also have ended a turn that fetched three more pages once a rate limit
-# passed. The longest failure run of a tool with no site that a success
-# followed was 16 calls, under the stop at 20; all others were 4 or shorter.
+# A note at 5 failures in a row on one site, or 10 of one tool across sites
+# (or of a tool with no site, web_search); the run ends at 15 and 20. The run
+# is ended only by a new failure on a streak whose note was in an earlier
+# request to the model: a streak that gets no further failures ends nothing.
+# The numbers come from replaying the guard over 1010 saved production turns:
+# it ends 8 of them, 91 to 367 consecutive failures of web_fetch on one site
+# (seven turns) or of web_search (one), each of which ran to the 200-step
+# limit, and only one of which made a successful tool call (one) after the
+# point of the stop. Ending a site streak at 10 instead of 15 would also have
+# ended a turn that fetched three more pages once a rate limit passed.
 _FAILING_SITE_NOTE_THRESHOLD = 5
 _FAILING_SITE_STOP_THRESHOLD = 15
 _FAILING_TOOL_NOTE_THRESHOLD = 10
@@ -146,7 +154,6 @@ _FAILING_TOOL_STOP_THRESHOLD = 20
 # (``cron.work_runner``), so they must not change with the tool or site.
 _FAILING_TOOL_STOP_PREFIX = "This run stopped because a tool kept failing"
 _SAFE_HOST_RE = re.compile(r"[a-z0-9.-]{1,253}")
-_SAFE_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 _TRUNCATED_TOOL_CALL_STOP_MESSAGE = (
@@ -256,11 +263,6 @@ def _call_site(arguments: Any) -> str:
     return host if _SAFE_HOST_RE.fullmatch(host) else ""
 
 
-def _tool_label(name: str) -> str:
-    """A tool name safe to quote: unknown-tool calls carry model-written names."""
-    return f"`{name}`" if _SAFE_TOOL_NAME_RE.fullmatch(name or "") else "a tool"
-
-
 def _browser_reader_name(tools: ToolRegistry) -> str | None:
     """The page-reading browser tool offered in this run, if there is one."""
     try:
@@ -291,7 +293,7 @@ class _FailingStop:
     @property
     def detail(self) -> str:
         where = f" for {self.site}" if self.site else ""
-        return f"{_tool_label(self.tool)} failed {self.count} times in a row{where}"
+        return f"`{self.tool}` failed {self.count} times in a row{where}"
 
     @property
     def message(self) -> str:
@@ -315,8 +317,7 @@ class _FailingStop:
 
 
 def _failing_site_note(tool: str, site: str, count: int, browser_tool: str | None) -> str:
-    """Note appended to a failed result once one site has failed repeatedly."""
-    label = _tool_label(tool)
+    """Note put in front of a failed result once one site has failed repeatedly."""
     alternative = (
         f"If the site needs a login or blocks plain requests, `{browser_tool}` can "
         "open it; that does not help for pages that do not exist. "
@@ -324,8 +325,8 @@ def _failing_site_note(tool: str, site: str, count: int, browser_tool: str | Non
         else ""
     )
     return (
-        f"\n\n[{label} has now failed {count} times in a row for {site} in this run. "
-        f"{site} cannot be read with {label} in this run: stop calling it for this "
+        f"[`{tool}` has now failed {count} times in a row for {site} in this run. "
+        f"{site} cannot be read with `{tool}` in this run: stop calling it for this "
         f"site, including with other URLs. {alternative}Use what you already have, "
         "try a different source, or tell the user what could not be read. The run "
         "will be stopped if these calls keep failing.]"
@@ -333,57 +334,115 @@ def _failing_site_note(tool: str, site: str, count: int, browser_tool: str | Non
 
 
 def _failing_tool_note(tool: str, count: int) -> str:
-    """Note appended to a failed result once a tool has failed repeatedly."""
+    """Note put in front of a failed result once a tool has failed repeatedly."""
     return (
-        f"\n\n[{_tool_label(tool)} has now failed {count} times in a row in this run. "
+        f"[`{tool}` has now failed {count} times in a row in this run. "
         "Stop calling it this way: the same kind of call will keep failing. Use what "
         "you already have, switch to a different tool or approach, or tell the user "
         "what is blocked. The run will be stopped if these calls keep failing.]"
     )
 
 
+def _with_failing_note(content: Any, note: str) -> Any:
+    """Put *note* at the head of an already normalized tool result.
+
+    The head is the part every later size cut keeps (truncation and the
+    saved-output preview both keep the start), so the note is added after the
+    result was normalized and in front of it.
+    """
+    if isinstance(content, str):
+        return f"{note}\n\n{content}"
+    if isinstance(content, list):
+        return [{"type": "text", "text": note}, *cast(list[Any], content)]
+    return content
+
+
+def _tool_result_texts(messages: list[dict[str, Any]]) -> list[str]:
+    """Text of the tool results that follow the last assistant message."""
+    texts: list[str] = []
+    for message in reversed(messages):
+        role = message.get("role")
+        if role == "assistant":
+            break
+        if role != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for block in cast(list[object], content):
+                text = cast(dict[str, Any], block).get("text") if isinstance(block, dict) else None
+                if isinstance(text, str):
+                    texts.append(text)
+    return texts
+
+
 @dataclass
 class _FailingCalls:
-    """Track consecutive failing calls per tool, and per tool and site, in one run."""
+    """Track consecutive failing calls of the guarded tools in one run."""
 
     tools: dict[str, int] = field(default_factory=dict)
     sites: dict[tuple[str, str], int] = field(default_factory=dict)
-    # Streaks the model has been shown a note for; ``(tool, "")`` is the
-    # across-sites streak of that tool.
+    # Streaks whose note was found in a request sent to the model;
+    # ``(tool, "")`` is the across-sites streak of that tool.
     noted: set[tuple[str, str]] = field(default_factory=set)
+    # Notes handed out for the latest batch, not yet seen in a request.
+    pending: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def _count(self, key: tuple[str, str]) -> int:
         return self.sites.get(key, 0) if key[1] else self.tools.get(key[0], 0)
 
+    def confirm_delivered(self, request_messages: list[dict[str, Any]]) -> None:
+        """Record which pending notes are in the request the model was sent.
+
+        A note that normalization or the context budget removed is not counted
+        as delivered: its streak cannot end the run, and the next failure gets
+        the note again.
+        """
+        if not self.pending:
+            return
+        texts = _tool_result_texts(request_messages)
+        for key, note in self.pending.items():
+            if any(note in text for text in texts):
+                self.noted.add(key)
+        self.pending.clear()
+
     def observe(
         self,
         calls: list[ToolCallRequest],
-        results: list[Any],
         events: list[dict[str, Any]],
+        executed_arguments: dict[str, Any],
         tools: ToolRegistry,
-    ) -> _FailingStop | None:
-        """Count one batch, append the note where it is due, and decide the stop.
+    ) -> tuple[dict[int, str], _FailingStop | None]:
+        """Count one batch; return the notes due, by call index, and the stop.
 
-        The run is stopped only for a streak whose note the model had already
-        seen before it made these calls: a single batch of parallel calls can
-        pass both thresholds at once, and the note must come first.
+        The site comes from the arguments the call was executed with, so a
+        call whose arguments the registry repaired counts for the site it
+        really reached. The caller adds each note to the result the model will
+        receive. The run is stopped only for a streak that fails again in this
+        batch and whose note the model was sent before it made these calls: a
+        single batch of parallel calls can pass both thresholds at once, and
+        the note must come first.
         """
-        told_before = set(self.noted)
+        failed_now: set[tuple[str, str]] = set()
         due: dict[tuple[str, str], int] = {}
         for index, (call, event) in enumerate(zip(calls, events)):
+            if call.name not in _FAILING_GUARD_TOOLS:
+                continue
             status = event.get("status")
-            site = _call_site(call.arguments)
+            site = _call_site(executed_arguments.get(call.id, call.arguments))
             keys = [(call.name, "")] + ([(call.name, site)] if site else [])
             if status == "ok":
                 self.tools.pop(call.name, None)
                 self.sites.pop((call.name, site), None)
                 for key in keys:
                     self.noted.discard(key)
-                    told_before.discard(key)
+                    failed_now.discard(key)
                     due.pop(key, None)
                 continue
             if status != "error":
                 continue
+            failed_now.update(keys)
             self.tools[call.name] = self.tools.get(call.name, 0) + 1
             if site:
                 self.sites[(call.name, site)] = self.sites.get((call.name, site), 0) + 1
@@ -395,25 +454,24 @@ class _FailingCalls:
         browser_tool: str | None = None
         if any(site for _tool, site in due):
             browser_tool = _browser_reader_name(tools)
+        notes: dict[int, str] = {}
         for (tool, site), index in due.items():
-            if index >= len(results) or not isinstance(results[index], str):
-                continue
             count = self._count((tool, site))
             note = (
                 _failing_site_note(tool, site, count, browser_tool)
                 if site
                 else _failing_tool_note(tool, count)
             )
-            results[index] = f"{results[index]}{note}"
-            self.noted.add((tool, site))
+            self.pending[(tool, site)] = note
+            notes[index] = f"{notes[index]}\n\n{note}" if index in notes else note
 
         # Per-site streaks first: they name the site, which is the useful reason.
-        for key in sorted(told_before, key=lambda item: (not item[1], item)):
+        for key in sorted(failed_now & self.noted, key=lambda item: (not item[1], item)):
             limit = _FAILING_SITE_STOP_THRESHOLD if key[1] else _FAILING_TOOL_STOP_THRESHOLD
             count = self._count(key)
             if count >= limit:
-                return _FailingStop(tool=key[0], site=key[1], count=count)
-        return None
+                return notes, _FailingStop(tool=key[0], site=key[1], count=count)
+        return notes, None
 
 
 def tools_offered_fingerprint(defs: list[dict[str, Any]]) -> tuple[int, str]:
@@ -838,6 +896,7 @@ class AgentRunner:
                 context.latency_ms = (time.monotonic() - _t0) * 1000
                 assert request_state.messages is not None
                 messages_for_model = request_state.messages
+                failing_calls.confirm_delivered(messages_for_model)
                 conversation_state.observe_response(response, messages)
                 if request_state.compaction is not None:
                     request_state.compaction.accept_request(
@@ -898,6 +957,7 @@ class AgentRunner:
 
                     await hook.before_execute_tools(context)
 
+                    executed_arguments: dict[str, Any] = {}
                     results, new_events, fatal_error = await execute_tool_calls(
                         spec.tools,
                         tool_calls,
@@ -908,12 +968,13 @@ class AgentRunner:
                         context=context,
                         model_messages=messages_for_model,
                         compacted_tool_results=request_state.compacted_tool_results,
+                        executed_arguments=executed_arguments,
                     )
                     repeated_exec = exec_progress.observe(tool_calls, results, new_events)
                     if repeated_exec >= _REPEATED_EXEC_RECOVERY_THRESHOLD:
                         results[0] += _repeated_exec_hint(repeated_exec)
-                    failing_stop = failing_calls.observe(
-                        tool_calls, results, new_events, spec.tools,
+                    failing_notes, failing_stop = failing_calls.observe(
+                        tool_calls, new_events, executed_arguments, spec.tools,
                     )
                     tool_events.extend(new_events)
                     tools_used.extend(
@@ -924,21 +985,28 @@ class AgentRunner:
                     context.tool_results = list(results)
                     context.tool_events = list(new_events)
                     completed_tool_results: list[dict[str, Any]] = []
-                    for tool_call, result in zip(tool_calls, results):
+                    for call_index, (tool_call, result) in enumerate(zip(tool_calls, results)):
                         if isinstance(fatal_error, AskUserInterrupt) and tool_call.name == "ask_user":
                             # The parked turn is resumed by turning the user's
                             # next message into this call's tool result.
                             continue
+                        tool_content = self.context_governor.normalize_tool_result(
+                            governance_config,
+                            tool_call.id,
+                            tool_call.name,
+                            result,
+                        )
+                        if call_index in failing_notes:
+                            # After normalization and in front: a long error
+                            # body cannot push the note out of what is kept.
+                            tool_content = _with_failing_note(
+                                tool_content, failing_notes[call_index],
+                            )
                         tool_message = {
                             "role": "tool",
                             "tool_call_id": tool_call.id,
                             "name": tool_call.name,
-                            "content": self.context_governor.normalize_tool_result(
-                                governance_config,
-                                tool_call.id,
-                                tool_call.name,
-                                result,
-                            ),
+                            "content": tool_content,
                         }
                         messages.append(tool_message)
                         completed_tool_results.append(tool_message)
