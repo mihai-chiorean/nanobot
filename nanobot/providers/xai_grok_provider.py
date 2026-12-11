@@ -83,6 +83,10 @@ class XAIGrokProvider(LLMProvider):
         self.proxy = proxy or None
         self._extra_body = dict(extra_body or {})
 
+    def may_add_hosted_tools(self) -> bool:
+        # Backend x_search can be enabled per model, not only by configuration.
+        return True
+
     async def _supports_backend_search(self, model: str) -> bool:
         catalog = await asyncio.to_thread(
             get_xai_grok_model_catalog,

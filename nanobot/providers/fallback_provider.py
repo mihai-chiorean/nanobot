@@ -168,6 +168,10 @@ class FallbackProvider(LLMProvider):
     ) -> bool:
         return self._primary.can_resume_conversation_state(state, model)
 
+    def may_add_hosted_tools(self) -> bool:
+        # A fallback provider is built lazily, so its tools are unknown here.
+        return self._has_fallbacks or self._primary.may_add_hosted_tools()
+
     def supports_native_compaction(self, model: str | None = None) -> bool:
         return self._primary.supports_native_compaction(model)
 
@@ -227,7 +231,8 @@ class FallbackProvider(LLMProvider):
                 provider_context,
                 call_kwargs.get("model"),
             )
-        if not self._has_fallbacks:
+        # A single-attempt caller gets the primary once and no fallback chain.
+        if not self._has_fallbacks or retry_mode == "single":
             call_kwargs.update({
                 "retry_mode": retry_mode,
                 "on_retry_wait": on_retry_wait,

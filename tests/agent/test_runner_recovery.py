@@ -19,6 +19,7 @@ Re-integrates three production behaviours the rewritten 0.3.0 runner lacked:
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -37,6 +38,8 @@ from nanobot.utils.prompt_templates import render_template
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 _EXEC_HINT_MARKER = "The same shell command has returned identical output"
 _EXEC_STOP_MARKER = "identical output six times"
+_EXEC_REPORT_MARKER = "Tools are now disabled"
+_EXEC_STOP_PREFIX = "This run stopped after the same shell command returned identical output"
 _RECOVERY_MARKER = "promise to act"  # distinctive fragment of the completion instruction
 _FINALIZATION_MARKER = "Please provide your response to the user"
 
@@ -51,12 +54,17 @@ def _script_provider(responses: list[LLMResponse]) -> tuple[MagicMock, list[dict
     requests: list[dict] = []
 
     async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
-        requests.append({"messages": [dict(message) for message in messages], "tools": tools})
+        requests.append({
+            "messages": [dict(message) for message in messages],
+            "tools": tools,
+            "retry_mode": kwargs.get("retry_mode"),
+        })
         if not responses:
             raise AssertionError("provider called beyond the scripted responses")
         return responses.pop(0)
 
     provider.chat_stream_with_retry = chat_stream_with_retry
+    provider.may_add_hosted_tools.return_value = False
     return provider, requests
 
 
@@ -151,9 +159,13 @@ async def test_persistent_identical_exec_result_stops_before_seventh_request():
 
     result = await AgentRunner().run(spec)
 
-    # Six identical executions produce six requests; the stop decision fires
-    # before a seventh request is issued.
-    assert len(requests) == 6
+    # Six identical executions produce six tool requests; the stop decision
+    # fires before a seventh tool request. The only further request is the
+    # no-tools final report, and when it fails the bare stop line remains.
+    assert len(requests) == 7
+    assert not any(_EXEC_REPORT_MARKER in _contents(request) for request in requests[:6])
+    assert _EXEC_REPORT_MARKER in requests[6]["messages"][-1]["content"]
+    assert requests[6]["tools"] is None
     assert tools.execute.await_count == 6
     assert result.stop_reason == "incomplete_response"
     assert result.error is not None and _EXEC_STOP_MARKER in result.error
@@ -164,6 +176,146 @@ async def test_persistent_identical_exec_result_stops_before_seventh_request():
     checkpoints = [call.args[0] for call in checkpoint.await_args_list]
     assert checkpoints[-1]["phase"] == "tools_completed"
     assert checkpoints[-1]["iteration"] == 5
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_ends_with_a_partial_report():
+    """The stop keeps its classifying first line and adds what was done/remains."""
+    report = "Done: staged the inputs in tmp/run.json.\nRemaining: publish step.\nNext: run publish."
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 7)] + [_final(report)]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    assert len(requests) == 7
+    assert requests[6]["tools"] is None
+    assert tools.execute.await_count == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(_EXEC_STOP_PREFIX)
+    assert result.final_content.endswith(report)
+    assert result.error == result.final_content
+    assert result.messages[-1] == {"role": "assistant", "content": result.final_content}
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_ignores_tool_calls_in_the_report_request():
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 8)]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    # The seventh response asks for the same command again; it is not run and
+    # the run ends on the bare stop line.
+    assert len(requests) == 7
+    assert tools.execute.await_count == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(_EXEC_STOP_PREFIX)
+    assert result.final_content.rstrip().endswith("not a lifetime tool quota.")
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_stop_skips_the_report_when_finalization_is_off():
+    provider, requests = _script_provider([_exec_call(index) for index in range(1, 7)])
+    tools = _registry(result="unchanged\nExit code: 0")
+    spec = _run_spec(provider, tools, max_iterations=12)
+    spec.finalize_on_max_iterations = False
+
+    result = await AgentRunner().run(spec)
+
+    assert len(requests) == 6
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None and _EXEC_STOP_MARKER in result.final_content
+
+
+@pytest.mark.asyncio
+async def test_repeated_exec_report_is_one_attempt_even_under_persistent_retry():
+    """Production turns retry persistently; the report must never inherit that."""
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 7)] + [_final("Done: x. Remaining: y.")]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+    spec = _run_spec(provider, tools, max_iterations=12)
+    spec.provider_retry_mode = "persistent"
+
+    await AgentRunner().run(spec)
+
+    assert [request["retry_mode"] for request in requests[:6]] == ["persistent"] * 6
+    assert requests[6]["retry_mode"] == "single"
+
+
+@pytest.mark.asyncio
+async def test_a_silent_report_request_is_cancelled_at_the_deadline(monkeypatch):
+    """A model that goes silent must not hold the turn: the request is cancelled."""
+    monkeypatch.setattr("nanobot.agent.runner._REPEATED_EXEC_REPORT_DEADLINE_S", 0.05)
+    provider, requests = _script_provider([_exec_call(index) for index in range(1, 7)])
+    scripted = provider.chat_stream_with_retry
+    cancelled: list[bool] = []
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        if len(requests) < 6:
+            return await scripted(messages=messages, tools=tools, **kwargs)
+        requests.append({"messages": messages, "tools": tools, "retry_mode": kwargs.get("retry_mode")})
+        try:
+            await asyncio.Event().wait()  # never answers
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError("unreachable")
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await asyncio.wait_for(
+        AgentRunner().run(_run_spec(provider, tools, max_iterations=12)), timeout=5
+    )
+
+    assert len(requests) == 7
+    assert cancelled == [True]
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.rstrip().endswith("not a lifetime tool quota.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        LLMResponse(content="503 upstream", finish_reason="error", usage=_reported_usage()),
+        LLMResponse(content=None, finish_reason="cancelled", usage=_reported_usage()),
+        LLMResponse(content="  ", tool_calls=[], usage=_reported_usage()),
+    ],
+)
+async def test_a_failed_report_falls_back_to_the_bare_stop_line(reply):
+    provider, requests = _script_provider(
+        [_exec_call(index) for index in range(1, 7)] + [reply]
+    )
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    assert len(requests) == 7
+    assert result.final_content is not None
+    assert result.final_content.rstrip().endswith("not a lifetime tool quota.")
+
+
+@pytest.mark.asyncio
+async def test_no_report_when_the_provider_can_add_hosted_tools():
+    """Hosted tools (e.g. web_search) would run remotely and unseen: skip the report."""
+    provider, requests = _script_provider([_exec_call(index) for index in range(1, 7)])
+    provider.may_add_hosted_tools.return_value = True
+    tools = _registry(result="unchanged\nExit code: 0")
+
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=12))
+
+    assert len(requests) == 6
+    assert result.final_content is not None
+    assert result.final_content.rstrip().endswith("not a lifetime tool quota.")
 
 
 @pytest.mark.asyncio

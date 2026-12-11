@@ -820,6 +820,21 @@ class LLMProvider(ABC):
         """Whether requests may include provider-native context compaction."""
         return False
 
+    def may_add_hosted_tools(self) -> bool:
+        """Whether a request sent with ``tools=None`` can still carry hosted tools.
+
+        Hosted tools (for example a configured or default ``web_search``) run
+        on the provider's side and never appear in ``response.tool_calls``, so
+        a caller that must not let the model act cannot see or stop them.
+        Conservative: any configured ``extra_body.tools`` or spec default tools
+        count.
+        """
+        extra_body = getattr(self, "_extra_body", None)
+        if isinstance(extra_body, dict) and "tools" in extra_body:
+            return True
+        spec = getattr(self, "_spec", None)
+        return bool(getattr(spec, "responses_default_tools", ()))
+
     @staticmethod
     def _sanitize_empty_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Sanitize message content: fix empty blocks, strip internal _meta fields.
@@ -1757,6 +1772,9 @@ class LLMProvider(ABC):
         should_retry_guard: Callable[[], bool] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
     ) -> LLMResponse:
+        if retry_mode == "single":
+            # Exactly one attempt: the caller owns its own deadline and fallback.
+            return await call(**kw)
         attempt = 0
         delays = list(self._CHAT_RETRY_DELAYS)
         persistent = retry_mode == "persistent"

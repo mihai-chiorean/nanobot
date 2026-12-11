@@ -368,6 +368,9 @@ async def test_scheduled_work_cannot_restore_or_undo(tmp_path) -> None:
         def update_status(self, *args, **kwargs):
             return None
 
+        def get_task(self, task_id):
+            return None
+
     agent = SimpleNamespace(
         work_store=_Store(), workspace=workspace, model="m",
         process_direct=loop.process_direct,

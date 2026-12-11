@@ -99,6 +99,18 @@ _REPEATED_EXEC_STOP_MESSAGE = (
     "Review the saved work and continue with a different approach. "
     "This is a repeated-command failure, not a lifetime tool quota."
 )
+# Hard wall-clock bound on the repeated-exec report: one attempt, never
+# retried. The model is known to go silent for 90 s at a time; a report must
+# not hold the turn (and the sequential cron scheduler) longer than this.
+_REPEATED_EXEC_REPORT_DEADLINE_S = 60.0
+_REPEATED_EXEC_FINALIZATION_PROMPT = (
+    "This run is being stopped: the same shell command returned identical output "
+    "six times in a row. Tools are now disabled. Based only on the conversation "
+    "and tool results above, write a concise final report: what was completed "
+    "(name any files that were saved), what remains undone, and the best next "
+    "step. Do not claim the task is complete unless the evidence above clearly "
+    "shows it is complete."
+)
 
 
 def _restore_outer_whitespace(content: str, original: str | None) -> str:
@@ -736,6 +748,35 @@ class AgentRunner:
                         # Three recovery opportunities preceded this stop. Preserve
                         # checkpoints and never report unfinished work as successful.
                         final_content = _REPEATED_EXEC_STOP_MESSAGE
+                        if (
+                            spec.finalize_on_max_iterations
+                            and not spec.runtime.provider.may_add_hosted_tools()
+                        ):
+                            # One no-tools request so the run ends with what was
+                            # done and what remains, not only the stop line. The
+                            # stop line stays first: it is how the run is
+                            # classified (``work_run``'s ``stopped_repeating``).
+                            # Skipped when the provider could add hosted tools
+                            # (they would run remotely, unseen): bare line then.
+                            partial, usage = await self._try_finalize_after_max_iterations(
+                                spec,
+                                hook,
+                                messages,
+                                usage,
+                                request_state=request_state,
+                                round_usages=round_usages,
+                                finalization_message={
+                                    "role": "user",
+                                    "content": _REPEATED_EXEC_FINALIZATION_PROMPT,
+                                },
+                                iteration=iteration + 1,
+                                label="Repeated-exec stop",
+                                single_attempt_deadline_s=_REPEATED_EXEC_REPORT_DEADLINE_S,
+                            )
+                            if partial:
+                                final_content = (
+                                    f"{_REPEATED_EXEC_STOP_MESSAGE}\n\n{partial.strip()}"
+                                )
                         error = final_content
                         stop_reason = "incomplete_response"
                         self._append_final_message(messages, final_content)
@@ -1435,31 +1476,56 @@ class AgentRunner:
         *,
         request_state: ModelRequestState,
         round_usages: list[LLMUsage],
+        finalization_message: dict[str, str] | None = None,
+        iteration: int | None = None,
+        label: str = "Budget-exhausted",
+        single_attempt_deadline_s: float | None = None,
     ) -> tuple[str | None, LLMUsage | None]:
+        """One no-tools request for a final report; ``None`` means use the fallback.
+
+        Shared by the max-iterations stop and the repeated-exec stop: both end a
+        run that did not finish, and both owe the user what was done and what
+        remains rather than a bare stop line.
+        """
+        call_iteration = spec.max_iterations if iteration is None else iteration
         compaction = request_state.compaction
         request_messages = (
             compaction.request_messages(messages)
             if compaction is not None
             else messages
         )
-        retry_messages = self._budget_exhausted_finalization_messages(request_messages)
+        if finalization_message is None:
+            retry_messages = self._budget_exhausted_finalization_messages(request_messages)
+        else:
+            retry_messages = [*request_messages, finalization_message]
         try:
             # The last iteration's span has closed by now; budget finalization
             # is its own provider call, so it gets its own iteration span and
             # its zero-tool fingerprint lands there (TP-05).
             with observe_llm_iteration(
-                iteration=spec.max_iterations, model=spec.runtime.model
+                iteration=call_iteration, model=spec.runtime.model
             ):
-                response = await self._request_no_tools(
+                request = self._request_no_tools(
                     spec,
                     retry_messages,
                     request_state=request_state,
                     transcript=messages if compaction is not None else None,
-                    iteration=spec.max_iterations,
+                    iteration=call_iteration,
+                    retry_mode="single" if single_attempt_deadline_s is not None else None,
                 )
+                if single_attempt_deadline_s is None:
+                    response = await request
+                else:
+                    # wait_for cancels the request at the deadline (the
+                    # provider re-raises cancellation), so a silent model
+                    # cannot hold the turn past it.
+                    response = await asyncio.wait_for(
+                        request, timeout=single_attempt_deadline_s
+                    )
         except Exception:
             logger.exception(
-                "Budget-exhausted finalization failed for {}; using fallback",
+                "{} finalization failed for {}; using fallback",
+                label,
                 spec.session_key or "default",
             )
             return None, usage
@@ -1467,10 +1533,11 @@ class AgentRunner:
         raw_usage = self._record_request_usage(spec, request_state, response)
         round_usages.append(raw_usage)
         usage = self._merge_usage(usage, raw_usage)
-        if response.finish_reason == "error" or response.has_tool_calls:
+        if response.finish_reason in {"error", "cancelled"} or response.has_tool_calls:
             logger.warning(
-                "Budget-exhausted finalization returned finish_reason='{}' "
+                "{} finalization returned finish_reason='{}' "
                 "with {} tool call(s) for {}; using fallback",
+                label,
                 response.finish_reason,
                 len(response.tool_calls),
                 spec.session_key or "default",
@@ -1478,7 +1545,7 @@ class AgentRunner:
             return None, usage
 
         context = AgentHookContext(
-            iteration=spec.max_iterations,
+            iteration=call_iteration,
             messages=messages,
             response=response,
             usage=raw_usage,
@@ -1552,6 +1619,7 @@ class AgentRunner:
         request_state: ModelRequestState,
         transcript: list[dict[str, Any]] | None = None,
         iteration: int,
+        retry_mode: str | None = None,
     ) -> LLMResponse:
         self._record_model_call(spec, iteration, [])
         messages, provider_context = await self.context_governor.prepare_request(
@@ -1565,6 +1633,8 @@ class AgentRunner:
             messages,
             tools=None,
         )
+        if retry_mode is not None:
+            kwargs["retry_mode"] = retry_mode
         response = await spec.runtime.provider.chat_stream_with_retry(
             **kwargs,
             provider_context=provider_context,
