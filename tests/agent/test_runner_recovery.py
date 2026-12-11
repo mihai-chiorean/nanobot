@@ -634,12 +634,13 @@ async def test_a_cut_off_tool_call_gets_a_corrective_note_not_a_continue_prompt(
 
 @pytest.mark.asyncio
 async def test_repeated_cut_off_tool_calls_fail_with_a_clear_reason():
-    provider, requests = _script_provider([_truncated_write(index) for index in range(1, 4)])
+    provider, requests = _script_provider([_truncated_write(index) for index in range(1, 5)])
     tools = _registry(result="ok")
 
     result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=10))
 
-    assert len(requests) == 3
+    # Same attempt budget the generic length recovery gave: 1 + 3 retries.
+    assert len(requests) == 4
     assert tools.execute.await_count == 0
     assert result.stop_reason == "incomplete_response"
     assert result.final_content is not None
@@ -651,18 +652,60 @@ async def test_repeated_cut_off_tool_calls_fail_with_a_clear_reason():
 
 @pytest.mark.asyncio
 async def test_a_completed_tool_call_resets_the_cut_off_budget():
+    """Three cut-offs, a completed call, then a fresh budget of four that does stop."""
     provider, requests = _script_provider([
-        _truncated_write(1),
-        _truncated_write(2),
-        _tool_call(3, "write_file", {"path": "a.json", "content": "small"}),
-        _truncated_write(4),
-        _truncated_write(5),
-        _final("done"),
+        *(_truncated_write(index) for index in range(1, 4)),
+        _tool_call(4, "write_file", {"path": "a.json", "content": "small"}),
+        *(_truncated_write(index) for index in range(5, 9)),
     ])
     tools = _registry(result="ok")
 
-    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=10))
+    result = await AgentRunner().run(_run_spec(provider, tools, max_iterations=20))
 
-    assert result.stop_reason == "completed"
-    assert result.final_content == "done"
-    assert len(requests) == 6
+    # Without the reset the 4th cut-off overall would have stopped the run
+    # before the completed call; without the guard it would never stop.
+    assert len(requests) == 8
+    assert tools.execute.await_count == 1
+    assert result.stop_reason == "incomplete_response"
+    assert _TRUNCATED_STOP_MARKER in (result.final_content or "")
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_tool_call_still_gets_the_reasoning_escalation():
+    """Auto->Fast: a call that fits only in the escalated budget must recover."""
+    requests: list[int] = []
+    provider = MagicMock(spec=LLMProvider)
+    provider.may_add_hosted_tools.return_value = False
+    needed_tokens = 10_000
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        budget = kwargs["max_tokens"]
+        requests.append(budget)
+        if len(requests) > 6:
+            raise AssertionError("runaway")
+        if any(message.get("role") == "tool" for message in messages):
+            return _final("file written")
+        if budget < needed_tokens:
+            return _truncated_write(len(requests))
+        return _tool_call(len(requests), "write_file", {"path": "out.json", "content": "big"})
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = _registry(result="ok")
+    spec = make_run_spec(
+        provider,
+        initial_messages=[{"role": "user", "content": "do the task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=10,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+        max_tokens=8192,
+        reasoning_profile="fast",
+        allow_reasoning_escalation=True,
+    )
+
+    result = await AgentRunner().run(spec)
+
+    assert result.stop_reason == "completed", requests
+    assert result.final_content == "file written"
+    assert requests[0] == 8192 and requests[1] >= needed_tokens
+    assert tools.execute.await_count == 1

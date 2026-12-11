@@ -41,7 +41,7 @@ from nanobot.agent.reasoning_policy import (
     parse_reasoning_profile,
     resolve_reasoning_profile,
 )
-from nanobot.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
+from nanobot.agent.runner import RUN_INTERNAL_META, AgentRunner, AgentRunResult, AgentRunSpec
 from nanobot.agent.skills import skill_file_sha
 from nanobot.agent.subagent import SubagentManager
 from nanobot.agent.tools.ask import (
@@ -3990,6 +3990,10 @@ class AgentLoop:
                 else []
             )
             internal_meta = cast(object, entry.pop("_meta", None))
+            if isinstance(internal_meta, dict) and cast(dict[str, Any], internal_meta).get(
+                RUN_INTERNAL_META
+            ):
+                continue  # recovery scaffolding that only exists inside one run
             runtime_context_meta = (
                 cast(dict[str, Any], internal_meta).get(
                     RUNTIME_CONTEXT_MESSAGE_META

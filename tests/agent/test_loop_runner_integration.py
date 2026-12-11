@@ -711,3 +711,50 @@ async def test_subagent_max_iterations_announces_existing_fallback(tmp_path, mon
     args = mgr._announce_result.await_args.args
     assert args[3] == "Task completed but no final response was generated."
     assert args[5] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_cut_off_tool_call_note_stays_out_of_the_saved_session(tmp_path):
+    """The corrective note and the cut-off reply exist only inside the run."""
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.bus.events import InboundMessage
+    from nanobot.bus.queue import MessageBus
+
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.may_add_hosted_tools.return_value = False
+    provider.chat_stream_with_retry = AsyncMock(side_effect=[
+        LLMResponse(
+            content="Writing the report now.",
+            tool_calls=[ToolCallRequest(id="cut", name="write_file", arguments={})],
+            finish_reason="length",
+            usage=None,
+        ),
+        LLMResponse(content="report written in parts", usage=None),
+    ])
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    session = loop.sessions.get_or_create("cli:direct")
+
+    await loop._process_message(InboundMessage(
+        channel="cli", sender_id="user", chat_id="direct", content="write the report",
+    ))
+
+    second_request = provider.chat_stream_with_retry.await_args_list[1].kwargs["messages"]
+    assert any(
+        "hit the output limit while writing a call to `write_file`" in str(m.get("content"))
+        for m in second_request
+    ), "the model itself must still get the note"
+
+    for history in (session.messages, session.get_history()):
+        text = "\n".join(str(message.get("content")) for message in history)
+        assert "output limit" not in text
+        assert "discarded" not in text
+        assert "Writing the report now." not in text
+        assert not any("_meta" in message for message in history)
+    assert session.messages[-1]["role"] == "assistant"
+    assert session.messages[-1]["content"] == "report written in parts"
+    loop.sessions.invalidate(session.key)
+    reloaded = loop.sessions.get_or_create(session.key)
+    assert reloaded is not session and reloaded.messages
+    assert "output limit" not in "\n".join(str(m.get("content")) for m in reloaded.messages)

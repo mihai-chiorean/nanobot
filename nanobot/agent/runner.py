@@ -84,7 +84,13 @@ _PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model 
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
 _MAX_INCOMPLETE_RECOVERIES = 2
-_MAX_TRUNCATED_TOOL_CALL_RECOVERIES = 2
+# Same number of retries the generic length recovery gave a cut-off tool call
+# before this branch existed, so nothing that recovered then fails now.
+_MAX_TRUNCATED_TOOL_CALL_RECOVERIES = _MAX_LENGTH_RECOVERIES
+# ``_meta`` flag on transcript entries that exist only inside one run (the
+# cut-off reply and the corrective note). Providers strip ``_meta``; the loop's
+# ``_save_turn`` drops flagged entries so they never reach the saved session.
+RUN_INTERNAL_META = "run_internal"
 _REPEATED_EXEC_RECOVERY_THRESHOLD = 3
 _REPEATED_EXEC_STOP_THRESHOLD = 6
 _INCOMPLETE_FINAL_RECOVERY_PROMPT = (
@@ -116,10 +122,17 @@ _REPEATED_EXEC_FINALIZATION_PROMPT = (
 
 _TRUNCATED_TOOL_CALL_STOP_MESSAGE = (
     "This run stopped because the reply hit the output limit while writing a "
-    "tool call, three times in a row. The cut-off calls were discarded and not "
+    "tool call, four times in a row. The cut-off calls were discarded and not "
     "run. Retry with the work split into smaller steps, for example writing a "
     "large file in parts or generating it with a script."
 )
+
+
+def _run_internal(message: dict[str, Any]) -> dict[str, Any]:
+    meta = message.get("_meta")
+    merged = dict(meta) if isinstance(meta, dict) else {}
+    merged[RUN_INTERNAL_META] = True
+    return {**message, "_meta": merged}
 
 
 def _truncated_tool_call_note(names: list[str]) -> str:
@@ -822,7 +835,12 @@ class AgentRunner:
                     # The reply was cut off inside a tool call. The generic
                     # length recovery ("continue from the endpoint") only makes
                     # the model emit the same oversized call again, so tell it
-                    # what happened and to split the work.
+                    # what happened and to split the work. The reasoning
+                    # escalation is kept exactly as the generic path does it:
+                    # a call that fits only in the larger budget still recovers.
+                    escalated = self._escalate_reasoning(spec, trigger="length")
+                    if escalated is not None:
+                        spec = escalated
                     truncated_tool_calls += 1
                     names = sorted({call.name for call in response.tool_calls if call.name})
                     if hook.wants_streaming():
@@ -840,18 +858,19 @@ class AgentRunner:
                             _MAX_TRUNCATED_TOOL_CALL_RECOVERIES,
                         )
                         if not is_blank_text(clean):
-                            messages.append(conversation_state.project_response_message(
+                            cut_off = conversation_state.project_response_message(
                                 build_assistant_message(
                                     clean,
                                     reasoning_content=response.reasoning_content,
                                     thinking_blocks=response.thinking_blocks,
                                 ),
                                 response,
-                            ))
-                        messages.append({
+                            )
+                            messages.append(_run_internal(cut_off))
+                        messages.append(_run_internal({
                             "role": "user",
                             "content": _truncated_tool_call_note(names),
-                        })
+                        }))
                         await hook.after_iteration(context)
                         continue
                     final_content = _TRUNCATED_TOOL_CALL_STOP_MESSAGE
