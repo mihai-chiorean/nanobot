@@ -770,6 +770,17 @@ class WebSocketChannel(BaseChannel):
             if key[0] == chat_id:
                 self._reasoning_text_buffers.pop(key, None)
 
+    def _clear_all_stream_buffers(self) -> None:
+        """Drop the text of every stream still open, in every chat.
+
+        A stopped channel delivers no ``stream_end`` or ``turn_end`` for the
+        turns it interrupts, so nothing else would free their text, and a
+        later subscriber on the same channel object must not be handed it.
+        """
+        self._stream_text_buffers.clear()
+        self._open_stream_frames.clear()
+        self._reasoning_text_buffers.clear()
+
     async def _cleanup_connection(self, connection: ServerConnection) -> None:
         """Remove *connection* from every subscription set; safe to call multiple times."""
         self._retired_connections.add(connection)
@@ -1373,6 +1384,7 @@ class WebSocketChannel(BaseChannel):
             and not self._connection_outbound
             and not self._outbound_retire_tasks
         ):
+            self._clear_all_stream_buffers()
             return
         self._running = False
         if self._stop_event:
@@ -1398,6 +1410,7 @@ class WebSocketChannel(BaseChannel):
         self._subs.clear()
         self._conn_chats.clear()
         self._conn_default.clear()
+        self._clear_all_stream_buffers()
         if self.work is not None:
             self.work.clear()
 

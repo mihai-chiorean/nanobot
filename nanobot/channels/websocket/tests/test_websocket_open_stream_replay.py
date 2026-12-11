@@ -254,8 +254,13 @@ async def test_segment_closed_before_attach_comes_from_history_only() -> None:
 async def test_open_segment_is_not_in_history_and_not_persisted_by_the_replay() -> None:
     channel = _channel()
     await _first_segment_then_open_second(channel)
-    await _attach(channel, _Subscriber())
+    late = _Subscriber()
+    await _attach(channel, late)
 
+    # The replay went out on the wire, and only there.
+    assert [(frame["text"], frame.get("replay")) for frame in late.deltas()] == [
+        ("The strike runs Tuesday ", True),
+    ]
     body = build_webui_thread_response(SESSION, projection="events")
     assert body is not None
     assert [(event["event"], event.get("text")) for event in body["events"]] == [
@@ -377,6 +382,31 @@ async def test_error_frees_the_open_segment() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("subscriber_connected_at_stop", [True, False])
+async def test_channel_stop_frees_the_open_segment(subscriber_connected_at_stop: bool) -> None:
+    channel = _channel()
+    await _first_segment_then_open_second(channel)
+    await channel.send_reasoning_delta(CHAT, "thinking", dict(TURN), stream_id=SECOND)
+    # Control: before the stop, a new subscriber is handed the open segment.
+    before = _Subscriber()
+    await _attach(channel, before)
+    assert [frame["text"] for frame in before.deltas()] == ["The strike runs Tuesday "]
+    if not subscriber_connected_at_stop:
+        await channel._cleanup_connection(cast(Any, before))
+
+    # The channel stops with the segment still open: no stream_end, no turn_end.
+    await channel.stop()
+
+    assert channel._stream_text_buffers == {}
+    assert channel._open_stream_frames == {}
+    assert channel._reasoning_text_buffers == {}
+    # The same channel object, used again, has nothing of the stopped turn.
+    after = _Subscriber()
+    await _attach(channel, after)
+    assert after.events() == ["attached"]
+
+
+@pytest.mark.asyncio
 async def test_restart_keeps_nothing_of_the_open_segment() -> None:
     await _first_segment_then_open_second(_channel())
 
@@ -416,8 +446,15 @@ async def test_replay_too_large_for_the_queue_is_skipped_not_the_connection(
 ) -> None:
     channel = _channel()
     await _chunk(channel, SECOND, "x" * 400)
-    monkeypatch.setattr(runtime, "_OUTBOUND_QUEUE_MAX_BYTES", 300)
 
+    # Control: with room in the queue, this very text is replayed.
+    fits = _Subscriber()
+    await _attach(channel, fits)
+    assert fits.events() == ["delta", "attached"]
+    assert fits.deltas()[0]["text"] == "x" * 400
+    assert fits.deltas()[0]["replay"] is True
+
+    monkeypatch.setattr(runtime, "_OUTBOUND_QUEUE_MAX_BYTES", 300)
     late = _Subscriber()
     await _attach(channel, late)
     await _settle()
