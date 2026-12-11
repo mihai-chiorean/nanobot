@@ -379,9 +379,7 @@ async def test_a_turn_that_left_its_task_failed_is_reported_as_a_failed_run(
     with pytest.raises(CronRunFailedError) as caught:
         await run_work_task_cron_job(job, agent=agent, deliver=_deliver)
 
-    reason = str(caught.value)
-    assert reason.startswith("Work task work_0 failed: This run stopped after the same shell")
-    assert "\n" not in reason and len(reason) <= 300
+    assert str(caught.value) == "Work task work_0: run failed: repeated the same command"
     names = [name for _task, name, _payload in store.events]
     assert "scheduled_run.failed" in names
     assert "scheduled_run.completed" not in names
@@ -405,7 +403,7 @@ async def test_an_interrupted_or_cancelled_task_is_a_failed_run(
 
     agent.process_direct = stopped  # type: ignore[assignment]
 
-    with pytest.raises(CronRunFailedError, match=f"^Work task work_0 {status}$"):
+    with pytest.raises(CronRunFailedError, match=f"^Work task work_0: run {status}$"):
         await run_work_task_cron_job(job, agent=agent)
 
 
@@ -431,11 +429,65 @@ async def test_a_failed_run_against_the_real_work_store(tmp_path: Path) -> None:
 
     agent.process_direct = stalled  # type: ignore[assignment]
 
-    with pytest.raises(CronRunFailedError, match="stream stalled for more than 90 seconds"):
+    with pytest.raises(CronRunFailedError) as caught:
         await run_work_task_cron_job(job, agent=agent)
+    assert str(caught.value).endswith(": run failed: model did not answer")
     (task_id,) = seen
     task = store.get_task(task_id)
     assert task is not None and task["status"] == "failed"
+
+
+_PERSONAL_REPORT = (
+    "Done: read the message from Jane Doe about account 4471 and drafted a reply.\n"
+    "Remaining: send it."
+)
+
+
+class _FakeOutbound:
+    def __init__(self, content: str, stop_reason: str | None) -> None:
+        self.content = content
+        self.metadata = {"_stop_reason": stop_reason} if stop_reason else {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "stop_reason", "expected"),
+    [
+        (_PERSONAL_REPORT, "max_iterations", "run failed: step limit reached"),
+        (_PERSONAL_REPORT, None, "run failed"),
+        (
+            "This run reached its limit of 200 tool iterations without completing the task.",
+            None,
+            "run failed: step limit reached",
+        ),
+        (
+            "I completed the tool steps but couldn't produce a final answer. Please try again.",
+            None,
+            "run failed: no final answer",
+        ),
+        (None, None, "run failed"),
+    ],
+)
+async def test_the_cron_failure_reason_never_copies_model_text(
+    tmp_path: Path, error: str | None, stop_reason: str | None, expected: str
+) -> None:
+    """``Work.error`` can hold the model's own report; only a fixed class leaves it."""
+    job = CronJob.from_store_dict(OWNER_WORK_JOBS[1])
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+
+    async def failed(_content: str, **kwargs: Any):
+        store.update_status(kwargs["metadata"]["work_task_id"], "failed", error=error)
+        return _FakeOutbound(error or "", stop_reason)
+
+    agent.process_direct = failed  # type: ignore[assignment]
+
+    with pytest.raises(CronRunFailedError) as caught:
+        await run_work_task_cron_job(job, agent=agent)
+
+    assert str(caught.value) == f"Work task work_0: {expected}"
+    for fragment in ("Jane", "4471", "Done:", "Remaining"):
+        assert fragment not in str(caught.value)
 
 
 @pytest.mark.asyncio

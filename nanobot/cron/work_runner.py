@@ -40,20 +40,51 @@ WORK_TASK_ROUTING_READ_ONLY = "work_read_only"
 # (loop guard, max iterations, model error, cancellation). The turn returns
 # normally in all of these, so the runner must read the row to see them.
 _FAILED_RUN_STATUSES = frozenset({"failed", "interrupted", "cancelled"})
-_FAILURE_REASON_CHARS = 300
+# Fixed prefixes of the runtime's own failure messages (never model text).
+_REPEATED_EXEC_PREFIX = "This run stopped after the same shell command returned identical output"
+_STEP_LIMIT_PREFIX = "This run reached its limit of"
+_MODEL_ERROR_PREFIXES = (
+    "Error calling LLM",
+    "Sorry, I encountered an error",
+    "The AI provider rejected the request",
+)
+_NO_FINAL_ANSWER_PREFIX = "I completed the tool steps but couldn't produce a final answer"
+_STOP_REASON_CLASSES = {
+    "max_iterations": "run failed: step limit reached",
+    "error": "run failed: model did not answer",
+    "empty_final_response": "run failed: no final answer",
+    "tool_error": "run failed: tool error",
+}
 
 
-def _failure_reason(task_id: str, status: str, error: Any) -> str:
-    """One bounded line for the cron history: which run, how it ended, why."""
-    first_line = ""
-    if isinstance(error, str):
-        first_line = next((line.strip() for line in error.splitlines() if line.strip()), "")
-    reason = f"Work task {task_id} {status}"
-    if first_line:
-        reason = f"{reason}: {first_line}"
-    if len(reason) > _FAILURE_REASON_CHARS:
-        reason = reason[: _FAILURE_REASON_CHARS - 1].rstrip() + "…"
-    return reason
+def _failure_class(status: str, error: Any, stop_reason: Any = None) -> str:
+    """A fixed classification for the cron history and log.
+
+    Never copies text from the Work row: on some failures ``error`` holds the
+    model's own partial report, which can contain personal content. The full
+    text stays on the Work row and in the owner's chat.
+    """
+    if status == "interrupted":
+        return "run interrupted"
+    if status == "cancelled":
+        return "run cancelled"
+    text = error.strip() if isinstance(error, str) else ""
+    if text.startswith(_REPEATED_EXEC_PREFIX):
+        return "run failed: repeated the same command"
+    if text.startswith(_STEP_LIMIT_PREFIX):
+        return "run failed: step limit reached"
+    if text.startswith(_NO_FINAL_ANSWER_PREFIX):
+        return "run failed: no final answer"
+    if text.startswith(_MODEL_ERROR_PREFIXES):
+        return "run failed: model did not answer"
+    if isinstance(stop_reason, str) and stop_reason in _STOP_REASON_CLASSES:
+        return _STOP_REASON_CLASSES[stop_reason]
+    return "run failed"
+
+
+def _failure_reason(task_id: str, status: str, error: Any, stop_reason: Any = None) -> str:
+    """One line for the cron history: which run and a fixed failure class."""
+    return f"Work task {task_id}: {_failure_class(status, error, stop_reason)}"
 
 
 class WorkCronAgent(Protocol):
@@ -105,7 +136,7 @@ async def run_work_task_cron_job(
 
     Raises ``CronRunFailedError`` when the turn returned but left its Work task
     ``failed``, ``interrupted`` or ``cancelled``, so the cron history records
-    the run as an error with the Work row's reason.
+    the run as an error with a fixed failure class (never the Work row's text).
     """
     store = agent.work_store
     routing = work_routing(job)
@@ -230,7 +261,13 @@ async def run_work_task_cron_job(
     final = await store.run_io(store.get_task, task_id)
     final_status = final.get("status") if isinstance(final, dict) else None
     if final_status in _FAILED_RUN_STATUSES:
-        reason = _failure_reason(task_id, str(final_status), final.get("error"))
+        response_meta = getattr(response, "metadata", None)
+        stop_reason = (
+            response_meta.get("_stop_reason") if isinstance(response_meta, dict) else None
+        )
+        reason = _failure_reason(
+            task_id, str(final_status), final.get("error"), stop_reason
+        )
         if plan_task_id:
             await store.run_io(
                 store.append_event,

@@ -935,3 +935,70 @@ async def test_chat_stream_with_retry_normalizes_explicit_none_max_tokens() -> N
     assert response.content == "ok"
     assert provider.last_kwargs["max_tokens"] == 4096
     assert provider.last_kwargs["temperature"] == 0.7
+
+
+# ---------------------------------------------------------------------------
+# Single-attempt mode (repeated-exec report) and hosted-tool capability
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_single_retry_mode_makes_exactly_one_attempt(monkeypatch) -> None:
+    provider = ScriptedProvider([
+        LLMResponse(content="429 rate limit", finish_reason="error"),
+        LLMResponse(content="network connection failed", finish_reason="error"),
+        LLMResponse(content="ok"),
+    ])
+
+    async def _no_sleep(_delay) -> None:
+        raise AssertionError("single mode must not wait for a retry")
+
+    monkeypatch.setattr("nanobot.providers.base.asyncio.sleep", _no_sleep)
+
+    response = await provider.chat_stream_with_retry(
+        messages=[{"role": "user", "content": "hello"}],
+        retry_mode="single",
+    )
+
+    assert response.finish_reason == "error"
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_single_retry_mode_skips_the_fallback_chain() -> None:
+    from nanobot.providers.fallback_provider import FallbackProvider
+
+    primary = ScriptedProvider([LLMResponse(content="503 upstream", finish_reason="error")])
+    fallback = ScriptedProvider([LLMResponse(content="from fallback")])
+    provider = FallbackProvider(primary, [object()], lambda _preset: fallback)
+
+    response = await provider.chat_stream_with_retry(
+        messages=[{"role": "user", "content": "hello"}],
+        retry_mode="single",
+    )
+
+    assert response.finish_reason == "error"
+    assert primary.calls == 1
+    assert fallback.calls == 0
+
+
+def test_may_add_hosted_tools_reflects_configuration() -> None:
+    from nanobot.providers.fallback_provider import FallbackProvider
+    from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+    from nanobot.providers.registry import find_by_name
+    from nanobot.providers.xai_grok_provider import XAIGrokProvider
+
+    plain = OpenAICompatProvider(api_key="k", api_base="http://127.0.0.1:1/v1")
+    assert plain.may_add_hosted_tools() is False
+    configured = OpenAICompatProvider(
+        api_key="k",
+        api_base="http://127.0.0.1:1/v1",
+        extra_body={"tools": [{"type": "web_search"}]},
+    )
+    assert configured.may_add_hosted_tools() is True
+    deepseek = OpenAICompatProvider(api_key="k", spec=find_by_name("deepseek"))
+    assert deepseek.may_add_hosted_tools() is True
+    assert XAIGrokProvider().may_add_hosted_tools() is True
+    assert ScriptedProvider([]).may_add_hosted_tools() is False
+    assert FallbackProvider(plain, [], lambda _p: plain).may_add_hosted_tools() is False
+    assert FallbackProvider(plain, [object()], lambda _p: plain).may_add_hosted_tools() is True
