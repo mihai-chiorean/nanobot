@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import os
 import time
@@ -231,6 +232,10 @@ class CronService:
         self._running = False
         self._active_executions = 0
         self._store_dirty = False
+        # Action-log text this instance has folded into its store while the
+        # log could not be emptied yet (the save, or the emptying, failed).
+        # The next merge skips it instead of applying it a second time.
+        self._applied_actions = ""
         self.max_sleep_ms = max_sleep_ms
         # MIT-1010: entries already written to a quarantine file. ``_load_jobs``
         # runs on essentially every public call, so without this a single bad
@@ -385,13 +390,16 @@ class CronService:
                 return None
         return jobs, version
 
-    def _apply_pending_actions(self, jobs_map: dict[str, CronJob]) -> bool:
-        """Apply the action log's entries to *jobs_map*; return whether any applied.
+    def _apply_pending_actions(self, jobs_map: dict[str, CronJob]) -> tuple[bool, str]:
+        """Apply the action log's entries to *jobs_map*.
 
-        Only reads the log. The caller holds ``self._lock``.
+        Returns whether any entry applied, and the log's whole text. Entries
+        this instance has already folded into its store (``_applied_actions``)
+        are skipped. Only reads the log. The caller holds ``self._lock``.
         """
         changed = False
-        with open(self._action_path, "r", encoding="utf-8") as f:
+        text = self._action_path.read_text(encoding="utf-8")
+        with io.StringIO(text.removeprefix(self._applied_actions)) as f:
             for line in f:
                 try:
                     line = line.strip()
@@ -410,7 +418,7 @@ class CronService:
                 except Exception:
                     logger.exception("load action line error")
                     continue
-        return changed
+        return changed, text
 
     def _merge_action(self) -> None:
         if not self._action_path.exists():
@@ -419,11 +427,19 @@ class CronService:
         jobs_map = {job.id: job for job in self._store.jobs}  # pyright: ignore[reportOptionalMemberAccess]
 
         with self._lock:
-            changed = self._apply_pending_actions(jobs_map)
+            changed, log_text = self._apply_pending_actions(jobs_map)
             self._store.jobs = list(jobs_map.values())  # pyright: ignore[reportOptionalMemberAccess]
-            if self._should_persist_store() and changed:
+            if self._should_persist_store() and (changed or self._applied_actions):
+                # Save first, then empty the log: a failed save must leave the
+                # queued actions on disk for a restarted process. Until the
+                # log is empty this instance remembers what it has applied, so
+                # a later merge does not put those actions on top of changes
+                # made since (a job removed here would come back).
+                self._applied_actions = log_text
+                if changed:
+                    self._save_store()
                 self._action_path.write_text("", encoding="utf-8")
-                self._save_store()
+                self._applied_actions = ""
         return
 
     def peek_jobs(self) -> list[CronJob]:
