@@ -47,6 +47,11 @@ if TYPE_CHECKING:
     from nanobot.agent.tools.mcp_oauth import MCPOAuthHandlers
     from nanobot.config.schema import Config, MCPServerConfig
 
+# Streamable-HTTP client timeouts; they mirror the MCP SDK's httpx defaults
+# (MCP_DEFAULT_TIMEOUT / MCP_DEFAULT_SSE_READ_TIMEOUT).
+_HTTP_TIMEOUT = 30.0
+_HTTP_READ_TIMEOUT = 300.0
+
 # Transient connection errors that warrant a single retry.
 # These typically happen when an MCP server restarts or a network
 # connection is interrupted between calls.
@@ -1391,7 +1396,16 @@ async def connect_mcp_servers(
                     "headers": cfg.headers or None,
                     "event_hooks": {"request": [_mcp_request_validator(loopback_origins)]},
                     "follow_redirects": True,
-                    "timeout": httpx.Timeout(30.0, connect=10.0),
+                    # Read must outlast the tool call. A server that answers
+                    # with one JSON response sends nothing until the tool is
+                    # done; a shorter read timeout drops that response inside
+                    # the SDK's transport and the caller waits out tool_timeout
+                    # for a call the server has already answered.
+                    "timeout": httpx.Timeout(
+                        _HTTP_TIMEOUT,
+                        connect=10.0,
+                        read=max(_HTTP_READ_TIMEOUT, cfg.tool_timeout),
+                    ),
                     **_pinned_transport_kwargs(loopback_origins),
                 }
                 if oauth_auth is not None:
