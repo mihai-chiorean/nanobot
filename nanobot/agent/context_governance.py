@@ -94,6 +94,16 @@ class ContextWindowExceededError(RuntimeError):
         )
 
 
+def _request_extends_measured(
+    measured: list[dict[str, Any]],
+    current: list[dict[str, Any]],
+) -> bool:
+    """Return whether measured messages are an unchanged prefix of the request."""
+    return len(current) >= len(measured) and all(
+        current[index] == measured[index] for index in range(len(measured))
+    )
+
+
 def _tool_call_name_is_valid(tool_call: Any) -> bool:
     """Whether a persisted OpenAI-style tool_call carries a usable name.
 
@@ -388,10 +398,18 @@ class ContextGovernor:
         usage: LLMUsage | None,
         *,
         usage_matches_messages: bool,
+        usage_prefixes_messages: bool,
         tool_definitions: list[dict[str, Any]] | None,
         request_context_tokens: int | None = None,
     ) -> tuple[int, str] | None:
-        """Return the authoritative measurement when a request is pressured."""
+        """Return the authoritative measurement when a request is pressured.
+
+        ``usage_prefixes_messages`` says the request that *usage* was reported
+        for is still an unchanged prefix of *messages*. The provider's own
+        count for that prefix is then a lower bound for this request, and it
+        replaces a local estimate that is lower: a local tokenizer can count
+        fewer tokens than the model's, and the trigger would never fire.
+        """
         if not config.context_window_tokens:
             return None
         budget = self.input_budget(config)
@@ -412,6 +430,15 @@ class ContextGovernor:
                 messages,
                 tool_definitions,
             )
+            if (
+                usage_prefixes_messages
+                and usage is not None
+                and usage.reported_tokens > 0
+                and usage.context_tokens is not None
+                and usage.context_tokens > measured
+            ):
+                measured = usage.context_tokens
+                source = "prior provider usage plus pending messages"
         if budget > 0 and measured < budget:
             return None
         return measured, source
@@ -625,6 +652,14 @@ class ContextGovernor:
             and prepared == state.messages
             and tool_definitions == state.tool_definitions
         )
+        # Append-only growth since the last measured request: every local
+        # rewrite (compaction, message merge, result normalization) breaks the
+        # prefix and leaves the local estimate alone.
+        usage_prefixes_messages = (
+            state.messages is not None
+            and tool_definitions == state.tool_definitions
+            and _request_extends_measured(state.messages, prepared)
+        )
         request_was_fitted = False
         compaction = state.compaction
         if compaction is None:
@@ -633,6 +668,7 @@ class ContextGovernor:
                 prepared,
                 state.usage,
                 usage_matches_messages=usage_matches_messages,
+                usage_prefixes_messages=usage_prefixes_messages,
                 tool_definitions=tool_definitions,
                 request_context_tokens=request_context_tokens,
             )
@@ -662,6 +698,7 @@ class ContextGovernor:
                 prepared,
                 state.usage,
                 usage_matches_messages=usage_matches_messages,
+                usage_prefixes_messages=usage_prefixes_messages,
                 tool_definitions=tool_definitions,
                 request_context_tokens=request_context_tokens,
             )

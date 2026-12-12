@@ -2080,13 +2080,18 @@ class AgentRunner:
         response: LLMResponse,
     ) -> LLMUsage:
         assert state.messages is not None
-        state.usage = self._usage_or_estimate(
+        usage = self._usage_or_estimate(
             spec,
             state.messages,
             response,
             tool_definitions=state.tool_definitions,
         )
-        return state.usage
+        # The count is kept to bound the next request (see request_pressure).
+        # A rewritten input or another model's count cannot bound it.
+        state.usage = (
+            None if response.provider_compaction_applied or response.is_fallback else usage
+        )
+        return usage
 
     def _estimate_response_usage(
         self,
