@@ -8,7 +8,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from types import EllipsisType
@@ -741,6 +741,9 @@ class CronService:
 
     async def _execute_job(self, job: CronJob) -> None:
         """Execute a single job."""
+        # update_job installs a new schedule object only for a real change, so
+        # identity tells whether the job was rescheduled during this run.
+        schedule = job.schedule
         start_ms = _now_ms()
         logger.info("Cron: executing job '{}' ({})", job.name, job.id)
         result: str | CronRunResult | None = None
@@ -787,6 +790,12 @@ class CronService:
             run_id=result.run_id if isinstance(result, CronRunResult) else None,
         ))
         job.state.run_history = job.state.run_history[-self._MAX_RUN_HISTORY:]
+
+        # Completion belongs to the schedule that started this run. A schedule
+        # set while the callback ran already has its own next run; consuming
+        # it here would drop a new one-shot time or postpone a new interval.
+        if job.schedule is not schedule:
+            return
 
         # Handle one-shot jobs
         if job.schedule.kind == "at":
@@ -996,7 +1005,10 @@ class CronService:
         schedule_changed = schedule is not None and schedule != job.schedule
         if schedule is not None:
             _validate_schedule_for_add(schedule)
-            job.schedule = schedule
+            if schedule_changed:
+                # A detached copy: a run in progress tells a reschedule from a
+                # resent schedule by object identity (see _execute_job).
+                job.schedule = replace(schedule)
         if name is not None:
             job.name = name
         if message is not None:
