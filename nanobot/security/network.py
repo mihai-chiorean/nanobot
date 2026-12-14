@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import re
 import socket
-from contextlib import contextmanager, suppress
+import time
 from collections.abc import Iterable
-from typing import Any, cast
+from contextlib import suppress
+from contextvars import ContextVar
+from typing import cast
 from urllib.parse import urlparse
 from urllib.request import getproxies, proxy_bypass
 
+import httpcore
 import httpx
 
 _BLOCKED_NETWORKS = [
@@ -246,52 +248,6 @@ def _no_proxy_mount_pattern(hostname: str) -> str | None:
     return f"all://*{hostname}"
 
 
-@contextmanager
-def pin_resolved_url_dns(url: str, resolved_ips: tuple[str, ...]):
-    """Pin DNS lookups for the URL hostname to previously validated IPs.
-
-    This temporarily overrides process-global resolver state. Do not use it
-    directly across awaits unless the caller serializes access; prefer
-    PinnedDNSAsyncTransport for HTTP requests.
-    """
-    try:
-        hostname = urlparse(url).hostname
-    except Exception:
-        hostname = None
-    if not hostname or not resolved_ips:
-        yield
-        return
-
-    pinned_host = hostname.rstrip(".").lower()
-    original_getaddrinfo = socket.getaddrinfo
-
-    def _getaddrinfo(
-        host: Any,
-        port: Any,
-        family: int = 0,
-        type: int = 0,  # noqa: A002
-        proto: int = 0,
-        flags: int = 0,
-    ) -> list[Any]:
-        if str(host).rstrip(".").lower() != pinned_host:
-            return original_getaddrinfo(host, port, family, type, proto, flags)
-        infos: list[Any] = []
-        for ip in resolved_ips:
-            addr = ipaddress.ip_address(ip)
-            addr_family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
-            if family not in (0, socket.AF_UNSPEC, addr_family):
-                continue
-            sockaddr = (ip, port or 0, 0, 0) if addr_family == socket.AF_INET6 else (ip, port or 0)
-            infos.append((addr_family, type or socket.SOCK_STREAM, proto, "", sockaddr))
-        return infos
-
-    socket.getaddrinfo = cast(Any, _getaddrinfo)
-    try:
-        yield
-    finally:
-        socket.getaddrinfo = original_getaddrinfo
-
-
 class UnsafeURLRequestError(httpx.RequestError):
     """Raised when an outgoing request is rejected by URL safety validation."""
 
@@ -318,8 +274,118 @@ def is_loopback_origin(origin: URLOrigin | None) -> bool:
     return origin is not None and is_loopback_host(origin[1])
 
 
+# The host of the request being sent and the addresses validated for it.
+# ``PinnedDNSAsyncTransport`` sets it for one request; ``_ValidatedAddressBackend``
+# reads it where the TCP connection is opened. A context variable belongs to the
+# task that set it, so concurrent requests cannot see each other's addresses.
+_validated_addresses: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar(
+    "nanobot_validated_addresses", default=None
+)
+
+
+class _ValidatedAddressBackend(httpcore.AsyncNetworkBackend):
+    """Open TCP connections only to the addresses validated for the current request.
+
+    httpcore asks its network backend for a connection to a host name, and the
+    stock backend resolves that name itself. That second lookup, after the one
+    the URL was validated with, is the DNS rebinding window. This backend does
+    not resolve anything: it connects to the validated addresses and refuses
+    when there are none for the host it is asked for.
+
+    Only the TCP connection is made here. httpcore then starts TLS on the
+    returned stream with the host name, so SNI and the certificate check are
+    unchanged, and so is the Host header.
+    """
+
+    def __init__(self, backend: httpcore.AsyncNetworkBackend | None = None) -> None:
+        # The cast is for the type checker only: httpcore also declares a stub
+        # AnyIOBackend for installs without anyio, which httpx always brings.
+        self._backend = backend or cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        validated = _validated_addresses.get()
+        addresses = validated[1] if validated is not None and validated[0] == host else ()
+        if not addresses:
+            raise httpcore.ConnectError(f"No validated address to connect to for {host}")
+
+        # The addresses are tried in resolver order and share the connect timeout.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        error: Exception = httpcore.ConnectTimeout(f"Timed out connecting to {host}")
+        for index, address in enumerate(addresses):
+            share = None
+            if deadline is not None:
+                share = (deadline - time.monotonic()) / (len(addresses) - index)
+                if share <= 0:
+                    break
+            try:
+                return await self._backend.connect_tcp(
+                    address,
+                    port,
+                    timeout=share,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets are not reachable through a pinned transport")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+class _ValidatedAddressTransport(httpx.AsyncHTTPTransport):
+    """httpx's HTTP transport over a connection pool that uses ``_ValidatedAddressBackend``.
+
+    httpx has no parameter for the network backend, so the pool it built is
+    replaced with one that has the same settings and the backend. If a future
+    httpx keeps its pool somewhere else, this fails here instead of sending
+    requests through a pool that resolves host names again.
+    """
+
+    def __init__(self, network_backend: httpcore.AsyncNetworkBackend | None = None) -> None:
+        ssl_context = httpx.create_ssl_context()
+        super().__init__(verify=ssl_context)
+        if not isinstance(getattr(self, "_pool", None), httpcore.AsyncConnectionPool):
+            raise RuntimeError("Unsupported httpx version: cannot pin connection addresses")
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)  # httpx defaults
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            network_backend=_ValidatedAddressBackend(network_backend),
+        )
+
+
 class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
-    """HTTPX transport that pins each request to the IPs validated for its URL.
+    """HTTPX transport that connects each request to the IPs validated for its URL.
+
+    The URL's host is resolved and checked once per request. The connection is
+    then made to those addresses, without a second lookup, so it does not
+    matter what the resolver answers afterwards. Nothing process-wide is
+    changed for this and nothing is locked: a request does not wait for any
+    other request.
+
+    A pooled connection is reused only for the host name it was opened for,
+    and only after that request's own validation has passed.
+
+    ``inner`` replaces the transport that sends the validated request. It is
+    for tests: only the default transport pins the connection address.
 
     Ziggy-local (MIT-1405): ``loopback_origins`` lets an operator-configured
     endpoint (an MCP server URL or its token URL) on a literal loopback host be
@@ -327,8 +393,6 @@ class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
     transport, including a redirect to another loopback port, keeps the full
     SSRF policy. The process-wide loopback default is not consulted or changed.
     """
-
-    _resolver_lock = asyncio.Lock()
 
     def __init__(
         self,
@@ -341,7 +405,7 @@ class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
         self._loopback_origins = frozenset(
             origin for origin in loopback_origins if is_loopback_origin(origin)
         )
-        self._inner = inner or httpx.AsyncHTTPTransport()
+        self._inner = inner or _ValidatedAddressTransport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -351,9 +415,11 @@ class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
         ok, error, resolved_ips = resolve_url_target(url, allow_loopback=allow_loopback)
         if not ok:
             raise UnsafeURLRequestError(error, request=request)
-        async with self._resolver_lock:
-            with pin_resolved_url_dns(url, resolved_ips):
-                return await self._inner.handle_async_request(request)
+        token = _validated_addresses.set((request.url.raw_host.decode("ascii"), resolved_ips))
+        try:
+            return await self._inner.handle_async_request(request)
+        finally:
+            _validated_addresses.reset(token)
 
     async def aclose(self) -> None:
         await self._inner.aclose()

@@ -8,12 +8,14 @@ import socket
 from unittest.mock import patch
 from urllib.request import getproxies_environment
 
+import httpcore
 import httpx
 import pytest
 
 from nanobot.agent.tools import web as web_module
 from nanobot.agent.tools.web import WebFetchTool, _get_with_safe_redirects
 from nanobot.config.schema import WebFetchConfig
+from nanobot.security import network as security_network
 from nanobot.security.network import PinnedDNSAsyncTransport
 from nanobot.security.workspace_access import (
     bind_workspace_scope,
@@ -158,22 +160,31 @@ async def test_safe_redirect_requests_use_independent_pinned_dns_concurrently(mo
         ip = public_ips[host] if calls[host] <= 2 else "169.254.169.254"
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 0))]
 
-    class ResolvingTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    class RecordingStream(httpcore.AsyncMockStream):
+        """An in-memory connection that notes which host name TLS was started for."""
+
+        def __init__(self, address: str) -> None:
+            super().__init__([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+            self._address = address
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            seen[f"https://{server_hostname}/"] = self._address
+            return self
+
+    class RecordingNetwork(httpcore.AsyncNetworkBackend):
+        """Stands in for the sockets: the address it is asked for is the address dialed."""
+
+        async def connect_tcp(
+            self, host, port, timeout=None, local_address=None, socket_options=None
+        ):
             await asyncio.sleep(0)
-            infos = socket.getaddrinfo(
-                request.url.host,
-                request.url.port or 443,
-                socket.AF_UNSPEC,
-                socket.SOCK_STREAM,
-            )
-            seen[str(request.url)] = infos[0][4][0]
-            return httpx.Response(200, request=request)
+            return RecordingStream(host)
 
     async def _fetch(url: str) -> tuple[httpx.Response | None, str | None]:
-        async with httpx.AsyncClient(
-            transport=PinnedDNSAsyncTransport(inner=ResolvingTransport())
-        ) as client:
+        transport = PinnedDNSAsyncTransport(
+            inner=security_network._ValidatedAddressTransport(RecordingNetwork())
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
             return await _get_with_safe_redirects(client, url)
 
     monkeypatch.setattr("nanobot.security.network.socket.getaddrinfo", _rebinding_resolver)

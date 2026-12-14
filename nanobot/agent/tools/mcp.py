@@ -407,9 +407,8 @@ def _tool_call_read_timeout(tool_timeout: float) -> Callable[[httpx.Request], Aw
 
     The read timeout is the tool timeout and no more. The caller stops waiting
     at ``tool_timeout``, but the request it gave up on stays open until the read
-    timeout, and ``PinnedDNSAsyncTransport`` holds its process-wide lock while a
-    request waits for response headers. A longer read timeout would keep every
-    other pinned request waiting behind a call nobody is waiting for.
+    timeout. A longer read timeout would only keep a connection busy with a
+    call nobody is waiting for.
     """
     read = max(_HTTP_TIMEOUT, float(tool_timeout))
 
