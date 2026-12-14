@@ -399,8 +399,6 @@ def compressed_loopback_transport(monkeypatch: pytest.MonkeyPatch):
     """Let nanobot reach 127.0.0.1, with every read timeout divided by ``_REAL_TIME_SCALE``."""
 
     class CompressedReadTimeoutTransport(security_network.PinnedDNSAsyncTransport):
-        _resolver_lock = asyncio.Lock()
-
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             timeout = dict(request.extensions.get("timeout") or {})
             if timeout.get("read") is not None:

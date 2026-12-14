@@ -15,7 +15,6 @@ from nanobot.security.network import (
     env_proxy_applies_to_url,
     httpx_env_proxy_mounts,
     is_loopback_host,
-    pin_resolved_url_dns,
     resolve_url_target,
     validate_url_target,
 )
@@ -238,17 +237,6 @@ def test_resolve_url_target_does_not_delegate_local_targets(url: str):
         ok, _, _ = resolve_url_target(url, trust_remote_dns=True)
 
     assert not ok
-
-
-def test_pin_resolved_url_dns_prevents_second_resolution_rebind():
-    def _rebinding_resolver(hostname, port, family=0, type_=0):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 0))]
-
-    with patch("nanobot.security.network.socket.getaddrinfo", _rebinding_resolver):
-        with pin_resolved_url_dns("http://example.com/page", ("93.184.216.34",)):
-            infos = socket.getaddrinfo("example.com", 80, socket.AF_UNSPEC, socket.SOCK_STREAM)
-
-    assert infos[0][4][0] == "93.184.216.34"
 
 
 def test_allows_normal_https():
