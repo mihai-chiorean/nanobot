@@ -108,6 +108,270 @@ def test_save_store_failure_does_not_corrupt_existing_file(
     assert store_path.read_bytes() == original
 
 
+def _queue_action(writer: CronService, operation: str) -> None:
+    """Queue one action from an instance that does not own the store."""
+    job = writer.list_jobs(include_disabled=True)[0]
+    if operation == "add":
+        writer.add_job(
+            name="New reminder",
+            schedule=CronSchedule(kind="every", every_ms=60_000),
+            message="hello",
+            session_key="websocket:chat-1",
+            origin_channel="websocket",
+            origin_chat_id="chat-1",
+        )
+    elif operation == "update":
+        writer.update_job(job.id, name="Updated reminder")
+    else:
+        assert writer.remove_job(job.id) == "removed"
+
+
+def _fail_write(path: Path, content: str) -> None:
+    raise OSError(errno.ENOSPC, "simulated disk full")
+
+
+@pytest.mark.parametrize("operation", ["add", "update", "delete"])
+def test_action_log_survives_failed_store_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Queued actions stay on disk until the store that holds them is saved.
+
+    Port of HKUDS/nanobot#5933. The log used to be emptied before the save, so
+    a failed save left the old store and an empty log: the accepted add, edit
+    or delete existed only in the memory of the process that failed.
+    """
+    writer, store_path = _seeded_store(tmp_path)
+    _queue_action(writer, operation)
+    expected = [(j.id, j.name) for j in writer.list_jobs(include_disabled=True)]
+    action_path = store_path.parent / "action.jsonl"
+    pending_actions = action_path.read_bytes()
+    original_store = store_path.read_bytes()
+    assert pending_actions
+
+    owner = CronService(store_path)
+    owner._running = True
+    monkeypatch.setattr(owner, "_atomic_write", _fail_write)
+    with pytest.raises(OSError, match="simulated disk full"):
+        owner._load_store()
+
+    assert store_path.read_bytes() == original_store
+    assert action_path.read_bytes() == pending_actions
+
+    # Recover from disk alone, as a restarted process does.
+    restarted = CronService(store_path)
+    restarted._running = True
+    assert [(j.id, j.name) for j in restarted.list_jobs(include_disabled=True)] == expected
+    assert action_path.read_bytes() == b""
+    assert [
+        (j.id, j.name) for j in CronService(store_path).list_jobs(include_disabled=True)
+    ] == expected
+
+
+@pytest.mark.parametrize("operation", ["add", "update", "delete"])
+async def test_same_process_recovers_after_failed_merge_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """The process whose save failed ends with each action applied exactly once."""
+    writer, store_path = _seeded_store(tmp_path)
+    _queue_action(writer, operation)
+    expected = sorted((j.id, j.name) for j in writer.list_jobs(include_disabled=True))
+    action_path = store_path.parent / "action.jsonl"
+
+    owner = CronService(store_path)
+    owner._running = True
+    monkeypatch.setattr(owner, "_arm_timer", lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_atomic_write", _fail_write)
+        with pytest.raises(OSError, match="simulated disk full"):
+            owner._load_store()
+    assert owner._store_dirty is True
+
+    # First healthy tick persists the unsaved snapshot; the next one finds the
+    # retained actions already applied and only has to empty the log.
+    await owner._on_timer()
+    assert owner._store_dirty is False
+    await owner._on_timer()
+
+    assert action_path.read_bytes() == b""
+    assert sorted((j.id, j.name) for j in owner.list_jobs(include_disabled=True)) == expected
+    saved = json.loads(store_path.read_text(encoding="utf-8"))["jobs"]
+    assert sorted((entry["id"], entry["name"]) for entry in saved) == expected
+
+
+async def test_queued_due_job_runs_once_when_merge_save_fails_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retaining the log on a failed save must not run a queued job twice."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    now = 1_900_000_000_000
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: now)
+    calls: list[str] = []
+
+    async def on_job(job: CronJob) -> None:
+        calls.append(job.id)
+
+    job = CronService(store_path).add_job(
+        name="Queued reminder",
+        schedule=CronSchedule(kind="every", every_ms=60_000),
+        message="hello",
+        session_key="websocket:chat-1",
+        origin_channel="websocket",
+        origin_chat_id="chat-1",
+    )
+    action_path = store_path.parent / "action.jsonl"
+    pending_actions = action_path.read_bytes()
+    now += 60_000  # the queued job is due
+
+    owner = CronService(store_path, on_job=on_job)
+    owner._running = True
+    monkeypatch.setattr(owner, "_arm_timer", lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_atomic_write", _fail_write)
+        await owner._on_timer()  # the tick logs the failed save and survives
+    assert calls == []
+    assert action_path.read_bytes() == pending_actions
+
+    await owner._on_timer()  # persists the unsaved snapshot, runs nothing
+    assert calls == []
+    await owner._on_timer()
+    assert calls == [job.id]
+    assert action_path.read_bytes() == b""
+    await owner._on_timer()
+    assert calls == [job.id]
+
+    persisted = CronService(store_path).get_job(job.id)
+    assert persisted is not None
+    assert persisted.state.next_run_at_ms == now + 60_000
+    assert len(persisted.state.run_history) == 1
+
+
+@pytest.mark.parametrize("change", ["remove", "rename"])
+def test_owner_change_after_failed_merge_save_is_not_undone_by_retained_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The retained log is not applied a second time over later changes.
+
+    After a failed save the owning instance keeps the merged jobs in memory and
+    the queued actions stay on disk. A change made through that instance before
+    the log is emptied must win over the older queued action.
+    """
+    store_path = tmp_path / "cron" / "jobs.json"
+    job = CronService(store_path).add_job(
+        name="Queued reminder",
+        schedule=CronSchedule(kind="every", every_ms=60_000),
+        message="hello",
+        session_key="websocket:chat-1",
+        origin_channel="websocket",
+        origin_chat_id="chat-1",
+    )
+    action_path = store_path.parent / "action.jsonl"
+    pending_actions = action_path.read_bytes()
+
+    owner = CronService(store_path)
+    owner._running = True
+    monkeypatch.setattr(owner, "_arm_timer", lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_atomic_write", _fail_write)
+        with pytest.raises(OSError, match="simulated disk full"):
+            owner._load_store()
+    assert action_path.read_bytes() == pending_actions
+
+    if change == "remove":
+        assert owner.remove_job(job.id) == "removed"
+        expected: list[str] = []
+    else:
+        assert isinstance(owner.update_job(job.id, name="Renamed reminder"), CronJob)
+        expected = ["Renamed reminder"]
+    # That save succeeded, so the queued action is in the store; the log is not empty yet.
+    assert owner._store_dirty is False
+    assert action_path.read_bytes() == pending_actions
+    assert [j.name for j in owner.peek_jobs()] == expected
+
+    assert [j.name for j in owner.list_jobs(include_disabled=True)] == expected
+    assert action_path.read_bytes() == b""
+    assert [
+        j.name for j in CronService(store_path).list_jobs(include_disabled=True)
+    ] == expected
+
+
+def test_actions_queued_after_failed_merge_save_are_still_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the part of the log that was applied is skipped on the next merge."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    writer = CronService(store_path)
+
+    def queue(name: str) -> CronJob:
+        return writer.add_job(
+            name=name,
+            schedule=CronSchedule(kind="every", every_ms=60_000),
+            message="hello",
+            session_key="websocket:chat-1",
+            origin_channel="websocket",
+            origin_chat_id="chat-1",
+        )
+
+    first = queue("First")
+    owner = CronService(store_path)
+    owner._running = True
+    monkeypatch.setattr(owner, "_arm_timer", lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_atomic_write", _fail_write)
+        with pytest.raises(OSError, match="simulated disk full"):
+            owner._load_store()
+
+    assert owner.remove_job(first.id) == "removed"
+    queue("Second")
+
+    assert [j.name for j in owner.list_jobs(include_disabled=True)] == ["Second"]
+    assert (store_path.parent / "action.jsonl").read_bytes() == b""
+    assert [
+        j.name for j in CronService(store_path).list_jobs(include_disabled=True)
+    ] == ["Second"]
+
+
+def test_saved_actions_can_be_replayed_if_log_cleanup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Save succeeded, emptying the log failed: the next load replays it harmlessly."""
+    writer, store_path = _seeded_store(tmp_path)
+    job = writer.add_job(
+        name="New reminder",
+        schedule=CronSchedule(kind="every", every_ms=60_000),
+        message="hello",
+        session_key="websocket:chat-1",
+        origin_channel="websocket",
+        origin_chat_id="chat-1",
+    )
+    action_path = store_path.parent / "action.jsonl"
+    pending_actions = action_path.read_bytes()
+    real_write_text = Path.write_text
+
+    def fail_cleanup(path: Path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if path == action_path:
+            raise OSError("simulated action log cleanup failure")
+        return real_write_text(path, *args, **kwargs)
+
+    owner = CronService(store_path)
+    owner._running = True
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", fail_cleanup)
+        with pytest.raises(OSError, match="simulated action log cleanup failure"):
+            owner._load_store()
+
+    saved_ids = [entry["id"] for entry in json.loads(store_path.read_text())["jobs"]]
+    assert saved_ids.count(job.id) == 1
+    assert action_path.read_bytes() == pending_actions
+
+    restarted = CronService(store_path)
+    restarted._running = True
+    assert {j.id for j in restarted.list_jobs(include_disabled=True)} == set(saved_ids)
+    assert action_path.read_bytes() == b""
+    persisted = CronService(store_path).list_jobs(include_disabled=True)
+    assert len(persisted) == len(saved_ids)
+    assert {j.id for j in persisted} == set(saved_ids)
+
+
 def test_atomic_write_ignores_unsupported_directory_fsync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

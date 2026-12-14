@@ -1427,3 +1427,163 @@ def test_load_jobs_skips_null_run_history_elements(tmp_path) -> None:
     assert len(jobs[0].state.run_history) == 1
     assert jobs[0].state.run_history[0].run_at_ms == 1
     assert jobs[0].state.run_history[0].status == "ok"
+
+
+# ── interval jobs across restarts (port of HKUDS/nanobot#6167) ──
+
+_T0 = 1_800_000_000_000
+_MINUTE = 60_000
+_HOUR = 60 * _MINUTE
+
+
+def _interval_system_job(every_ms: int) -> CronJob:
+    return CronJob(
+        id="tidy",
+        name="tidy",
+        # An interval schedule may carry a timezone; it must survive the store round trip.
+        schedule=CronSchedule(kind="every", every_ms=every_ms, tz="UTC"),
+        payload=CronPayload(kind="system_event"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("restart_hours", "expected_hours"),
+    [
+        (23, 24),  # still pending: the restart must not push it back
+        (25, 49),  # overdue while stopped: no catch-up run, next is now + interval
+    ],
+)
+async def test_restart_keeps_pending_every_job_run(
+    tmp_path, monkeypatch, restart_hours, expected_hours
+) -> None:
+    store_path = tmp_path / "cron" / "jobs.json"
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: _T0)
+    service = CronService(store_path)
+    await service.start()
+    job = service.add_job(
+        name="daily",
+        schedule=CronSchedule(kind="every", every_ms=24 * _HOUR),
+        message="hello",
+        **_bound_chat(),
+    )
+    service.stop()
+    assert job.state.next_run_at_ms == _T0 + 24 * _HOUR
+
+    # Two restarts a quarter of an hour apart: the second must agree with the first.
+    for elapsed in (restart_hours * _HOUR, restart_hours * _HOUR + _HOUR // 4):
+        monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: _T0 + elapsed)
+        restarted = CronService(store_path)
+        await restarted.start()
+        try:
+            reloaded = restarted.get_job(job.id)
+            assert reloaded is not None
+            assert reloaded.state.next_run_at_ms == _T0 + expected_hours * _HOUR
+        finally:
+            restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_reregistering_system_job_keeps_pending_every_run(tmp_path, monkeypatch) -> None:
+    store_path = tmp_path / "cron" / "jobs.json"
+
+    async def boot(now: int, every_ms: int) -> int | None:
+        # Same order as the gateway: register the system job, then start.
+        monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: now)
+        service = CronService(store_path)
+        service.register_system_job(_interval_system_job(every_ms))
+        await service.start()
+        try:
+            job = service.get_job("tidy")
+            assert job is not None
+            return job.state.next_run_at_ms
+        finally:
+            service.stop()
+
+    assert await boot(_T0, 120 * _MINUTE) == _T0 + 120 * _MINUTE
+    # A restart before the interval elapses must not push the job back.
+    assert await boot(_T0 + 90 * _MINUTE, 120 * _MINUTE) == _T0 + 120 * _MINUTE
+    # A changed interval is a new schedule and is computed from now.
+    assert await boot(_T0 + 100 * _MINUTE, 60 * _MINUTE) == _T0 + 160 * _MINUTE
+    assert await boot(_T0 + 110 * _MINUTE, 60 * _MINUTE) == _T0 + 160 * _MINUTE
+    # An overdue interval keeps the existing no-catch-up behavior.
+    assert await boot(_T0 + 170 * _MINUTE, 60 * _MINUTE) == _T0 + 230 * _MINUTE
+
+
+@pytest.mark.asyncio
+async def test_restart_recomputes_every_run_further_than_one_interval_away(
+    tmp_path, monkeypatch
+) -> None:
+    """A stored next run that the schedule could not have produced is not trusted."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: _T0)
+    service = CronService(store_path)
+    await service.start()
+    job = service.add_job(
+        name="hourly",
+        schedule=CronSchedule(kind="every", every_ms=_HOUR),
+        message="hello",
+        **_bound_chat(),
+    )
+    job.state.next_run_at_ms = _T0 + 5 * _HOUR
+    service._save_store()
+    service.stop()
+
+    restarted = CronService(store_path)
+    await restarted.start()
+    try:
+        reloaded = restarted.get_job(job.id)
+        assert reloaded is not None
+        assert reloaded.state.next_run_at_ms == _T0 + _HOUR
+    finally:
+        restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_restart_still_recomputes_cron_and_at_jobs(tmp_path, monkeypatch) -> None:
+    """Only ``every`` schedules resume a stored run; the others are unchanged."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: _T0)
+    service = CronService(store_path)
+    await service.start()
+    hourly = service.add_job(
+        name="on the hour",
+        schedule=CronSchedule(kind="cron", expr="0 * * * *", tz="UTC"),
+        message="hello",
+        **_bound_chat("cron"),
+    )
+    once = service.add_job(
+        name="once",
+        schedule=CronSchedule(kind="at", at_ms=_T0 + 3 * _HOUR),
+        message="hello",
+        **_bound_chat("at"),
+    )
+    system = service.register_system_job(CronJob(
+        id="sweep",
+        name="sweep",
+        schedule=CronSchedule(kind="cron", expr="0 * * * *", tz="UTC"),
+        payload=CronPayload(kind="system_event"),
+    ))
+    first_hour = hourly.state.next_run_at_ms
+    assert first_hour is not None and system.state.next_run_at_ms == first_hour
+    # A stored value that the expression does not produce must not survive.
+    hourly.state.next_run_at_ms = first_hour + 7 * _MINUTE
+    system.state.next_run_at_ms = first_hour + 7 * _MINUTE
+    service._save_store()
+    service.stop()
+
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: _T0 + 2 * _MINUTE)
+    restarted = CronService(store_path)
+    restarted.register_system_job(CronJob(
+        id="sweep",
+        name="sweep",
+        schedule=CronSchedule(kind="cron", expr="0 * * * *", tz="UTC"),
+        payload=CronPayload(kind="system_event"),
+    ))
+    await restarted.start()
+    try:
+        assert restarted.get_job(hourly.id).state.next_run_at_ms == first_hour
+        assert restarted.get_job("sweep").state.next_run_at_ms == first_hour
+        assert restarted.get_job(once.id).state.next_run_at_ms == _T0 + 3 * _HOUR
+    finally:
+        restarted.stop()

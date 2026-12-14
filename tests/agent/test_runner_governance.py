@@ -10,15 +10,18 @@ from agent.runner_helpers import make_run_spec
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.context_governance import (
     BACKFILL_CONTENT,
+    ContextCompactionState,
     ContextGovernanceConfig,
     ContextGovernor,
     ContextWindowExceededError,
     ModelRequestState,
+    _request_extends_measured,
 )
 from nanobot.agent.runner import AgentRunner, AgentRunSpec
-from nanobot.config.schema import AgentDefaults
+from nanobot.config.schema import AgentDefaults, ModelPresetConfig
 from nanobot.events import ContextCompactionEvent, EventSink
 from nanobot.providers.base import (
+    GenerationSettings,
     LLMProvider,
     LLMResponse,
     LLMUsage,
@@ -26,6 +29,7 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.providers.conversation_state import ProviderConversationStateController
+from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
 
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
@@ -1005,6 +1009,410 @@ async def test_changed_messages_use_local_estimate_after_reported_usage(monkeypa
     estimate.assert_called_once()
 
 
+# ── reported usage as a floor for the compaction trigger (port of HKUDS/nanobot#6260) ──
+#
+# Every spec below has a 1,624-token window and 100 output tokens, so the input
+# budget is 1,624 - 100 - 1,024 = 500 tokens.
+
+
+@pytest.mark.parametrize(
+    ("first_usage", "expect_compaction"),
+    [
+        # Reported above the budget while the local count says 100: must compact.
+        (LLMUsage.reported(input_tokens=900, output_tokens=10), True),
+        # Reported below the budget: nothing to do.
+        (LLMUsage.reported(input_tokens=200, output_tokens=10), False),
+        # The provider reports no usage: the local count decides, as before.
+        (None, False),
+    ],
+)
+async def test_runner_compacts_when_reported_usage_exceeds_budget_but_estimate_does_not(
+    monkeypatch, first_usage, expect_compaction,
+):
+    provider = MagicMock(spec=LLMProvider)
+    provider.can_resume_conversation_state.return_value = False
+    responses = [
+        LLMResponse(
+            content=None,
+            tool_calls=[ToolCallRequest(id="call-1", name="inspect", arguments={})],
+            usage=first_usage,
+        ),
+        LLMResponse(content="done"),
+    ]
+    requests: list[list[dict]] = []
+
+    async def request(*, messages, **_kwargs):
+        requests.append(messages)
+        return responses.pop(0)
+
+    provider.chat_stream_with_retry = request
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    tools.execute = AsyncMock(return_value="inspection complete")
+    # The local tokenizer under-counts: every request looks like 100 tokens.
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        lambda *_args, **_kwargs: (100, "test-counter"),
+    )
+    consolidate = AsyncMock(return_value="fresh checkpoint")
+
+    result = await AgentRunner().run(make_run_spec(
+        provider,
+        initial_messages=None,
+        transcript_input=TranscriptInput(history=[], current_message="inspect the project"),
+        transcript_builder=_build_transcript,
+        consolidate_history=consolidate,
+        tools=tools,
+        model="test-model",
+        context_window_tokens=1_624,
+        max_tokens=100,
+        max_iterations=2,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    assert result.final_content == "done"
+    assert requests[0] == [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "inspect the project"},
+    ]
+    assert [message["role"] for message in requests[1]] == [
+        "system", "user", "assistant", "tool",
+    ]
+    assert requests[1][-1]["content"] == "inspection complete"
+    if expect_compaction:
+        consolidate.assert_awaited_once_with(
+            [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "inspect the project"},
+            ],
+            None,
+        )
+        assert requests[1][0] == {"role": "system", "content": "fresh checkpoint"}
+        assert requests[1][1]["content"] == SUMMARY_CONTINUATION_TEXT
+        assert result.summary_checkpoint is not None
+        assert result.summary_checkpoint.summary == "fresh checkpoint"
+    else:
+        consolidate.assert_not_awaited()
+        assert requests[1][:2] == requests[0]
+        assert result.summary_checkpoint is None
+
+
+def _floor_state(provider, tools, spec, *, usage, measured_messages, consolidate):
+    return ModelRequestState(
+        config=_governance_config(provider, tools, spec),
+        conversation=ProviderConversationStateController(
+            provider=provider, model=spec.runtime.model, messages=spec.initial_messages,
+        ),
+        compaction=ContextCompactionState.from_transcript(
+            TranscriptInput(history=[], current_message="previous request"),
+            _build_transcript,
+            consolidate,
+            None,
+        )[1],
+        usage=usage,
+        messages=measured_messages,
+        tool_definitions=[],
+    )
+
+
+def _floor_spec(provider, tools):
+    return make_run_spec(
+        provider,
+        initial_messages=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "previous request"},
+        ],
+        tools=tools,
+        model="local-model",
+        context_window_tokens=1_624,
+        max_tokens=100,
+        max_iterations=1,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "measured_is_prefix", "expect_compaction"),
+    [
+        # Reported 900 for a request the current one only extends: floor applies.
+        (LLMUsage.reported(input_tokens=900, output_tokens=10), True, True),
+        # Reported, but below the budget.
+        (LLMUsage.reported(input_tokens=200, output_tokens=10), True, False),
+        # A locally estimated count is not a measurement and is no floor.
+        (LLMUsage.estimated(input_tokens=900, output_tokens=10), True, False),
+        # No usage at all.
+        (None, True, False),
+        # The measured request was rewritten since: its count bounds nothing.
+        (LLMUsage.reported(input_tokens=900, output_tokens=10), False, False),
+    ],
+)
+async def test_reported_usage_floor_applies_only_to_an_extended_measured_request(
+    monkeypatch, usage, measured_is_prefix, expect_compaction,
+):
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    spec = _floor_spec(provider, tools)
+    estimate = MagicMock(return_value=(100, "test-counter"))
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        estimate,
+    )
+    consolidate = AsyncMock(return_value="checkpoint")
+    measured = (
+        spec.initial_messages
+        if measured_is_prefix
+        else [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "an earlier wording of the request"},
+        ]
+    )
+    state = _floor_state(
+        provider, tools, spec,
+        usage=usage, measured_messages=measured, consolidate=consolidate,
+    )
+    current = [*spec.initial_messages, {"role": "assistant", "content": "appended response"}]
+
+    messages, _context = await ContextGovernor().prepare_request(
+        state,
+        current,
+        tool_definitions=tools.get_definitions(),
+    )
+
+    if expect_compaction:
+        consolidate.assert_awaited_once()
+        assert messages[0] == {"role": "system", "content": "checkpoint"}
+        assert messages[-1] == {"role": "assistant", "content": "appended response"}
+    else:
+        consolidate.assert_not_awaited()
+        assert messages == current
+        estimate.assert_called_once()
+
+
+async def test_reported_usage_floor_is_reported_as_the_pressure_source(monkeypatch):
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    spec = _floor_spec(provider, tools)
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        lambda *_args, **_kwargs: (100, "test-counter"),
+    )
+    # No summary can be produced, so the pressure itself surfaces as the error.
+    state = _floor_state(
+        provider, tools, spec,
+        usage=LLMUsage.reported(input_tokens=900, output_tokens=10),
+        measured_messages=spec.initial_messages,
+        consolidate=AsyncMock(return_value=None),
+    )
+
+    with pytest.raises(ContextWindowExceededError) as exc_info:
+        await ContextGovernor().prepare_request(
+            state,
+            [*spec.initial_messages, {"role": "assistant", "content": "appended response"}],
+            tool_definitions=tools.get_definitions(),
+        )
+
+    assert exc_info.value.estimated_tokens == 900
+    assert exc_info.value.source == "prior provider usage plus pending messages"
+
+
+async def test_reported_usage_floor_ignored_when_tool_definitions_changed(monkeypatch):
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    spec = _floor_spec(provider, tools)
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        lambda *_args, **_kwargs: (100, "test-counter"),
+    )
+    consolidate = AsyncMock(return_value="checkpoint")
+    state = _floor_state(
+        provider, tools, spec,
+        usage=LLMUsage.reported(input_tokens=900, output_tokens=10),
+        measured_messages=spec.initial_messages,
+        consolidate=consolidate,
+    )
+    # The measured request carried tool definitions; this one carries none.
+    state.tool_definitions = [{"type": "function", "function": {"name": "inspect"}}]
+    current = [*spec.initial_messages, {"role": "assistant", "content": "appended response"}]
+
+    messages, _context = await ContextGovernor().prepare_request(
+        state, current, tool_definitions=[],
+    )
+
+    consolidate.assert_not_awaited()
+    assert messages == current
+
+
+@pytest.mark.parametrize(
+    ("measured", "current", "expected"),
+    [
+        (
+            [{"role": "user", "content": "question"}],
+            [{"role": "user", "content": "question"}],
+            True,
+        ),
+        (
+            [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer"},
+            ],
+            [{"role": "user", "content": "question"}],
+            False,
+        ),
+        (
+            [{"role": "user", "content": "question"}],
+            [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer"},
+            ],
+            True,
+        ),
+        (
+            [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer"},
+            ],
+            [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "rewritten answer"},
+            ],
+            False,
+        ),
+    ],
+)
+def test_request_extends_measured_prefix_cases(measured, current, expected):
+    assert _request_extends_measured(measured, current) is expected
+
+
+@pytest.mark.parametrize(
+    ("estimated_tokens", "expected_pressure"),
+    [(100, None), (900, (900, "test-counter"))],
+)
+def test_missing_usage_falls_back_to_pure_estimate(monkeypatch, estimated_tokens, expected_pressure):
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    spec = _floor_spec(provider, tools)
+    estimate = MagicMock(return_value=(estimated_tokens, "test-counter"))
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        estimate,
+    )
+
+    pressure = ContextGovernor().request_pressure(
+        _governance_config(provider, tools, spec),
+        spec.initial_messages,
+        None,
+        usage_matches_messages=False,
+        usage_prefixes_messages=True,
+        tool_definitions=tools.get_definitions(),
+    )
+
+    assert pressure == expected_pressure
+    estimate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("response_kwargs", "kept"),
+    [
+        ({}, True),
+        # The provider rewrote its input: the count no longer bounds the next request.
+        ({"provider_compaction_applied": True}, False),
+        # Another model answered: its count says nothing about the primary's.
+        ({"is_fallback": True}, False),
+    ],
+)
+def test_recorded_usage_is_kept_as_a_floor_only_for_the_primary_unrewritten_request(
+    response_kwargs, kept,
+):
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    spec = _floor_spec(provider, tools)
+    state = _floor_state(
+        provider, tools, spec,
+        usage=None, measured_messages=spec.initial_messages, consolidate=AsyncMock(),
+    )
+
+    usage = AgentRunner()._record_request_usage(
+        spec,
+        state,
+        LLMResponse(
+            content="done",
+            usage=LLMUsage.reported(input_tokens=900, output_tokens=10),
+            **response_kwargs,
+        ),
+    )
+
+    # The usage is always returned for accounting.
+    assert usage.input_tokens == 900
+    if kept:
+        assert state.usage is not None
+        assert state.usage.input_tokens == 900
+    else:
+        assert state.usage is None
+
+
+async def test_runner_does_not_compact_primary_request_from_fallback_usage(monkeypatch):
+    primary = MagicMock(spec=LLMProvider)
+    primary.provider_name = "primary"
+    primary.generation = GenerationSettings(max_tokens=100)
+    primary.supports_native_compaction.return_value = False
+    primary.chat_stream_with_retry = AsyncMock(side_effect=[
+        LLMResponse(content="unavailable", finish_reason="error", error_status_code=503),
+        LLMResponse(content="done", usage=LLMUsage.reported(input_tokens=100, output_tokens=10)),
+    ])
+    fallback = MagicMock(spec=LLMProvider)
+    fallback.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(
+        content=None,
+        tool_calls=[ToolCallRequest(id="call-1", name="inspect", arguments={})],
+        finish_reason="tool_calls",
+        usage=LLMUsage.reported(input_tokens=600, output_tokens=10),
+    ))
+    provider = FallbackProvider(
+        primary=primary,
+        fallback_presets=[ModelPresetConfig(model="backup", max_tokens=100)],
+        provider_factory=lambda _preset: fallback,
+    )
+    tools = MagicMock()
+    tools.get_definitions.return_value = [{
+        "type": "function",
+        "function": {
+            "name": "inspect",
+            "description": "Inspect the project.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }]
+    tools.execute = AsyncMock(return_value="inspection complete")
+    consolidate = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
+        lambda *_args, **_kwargs: (100, "test-counter"),
+    )
+
+    result = await AgentRunner().run(make_run_spec(
+        provider,
+        initial_messages=None,
+        transcript_input=TranscriptInput(history=[], current_message="inspect the project"),
+        transcript_builder=_build_transcript,
+        consolidate_history=consolidate,
+        tools=tools,
+        model="primary",
+        context_window_tokens=1_624,
+        max_iterations=2,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    assert result.final_content == "done"
+    assert result.tools_used == ["inspect"]
+    consolidate.assert_not_awaited()
+    assert [usage.input_tokens for usage in result.round_usages] == [600, 100]
+    assert result.usage is not None
+    assert result.usage.input_tokens == 700
+
+
 def test_resumed_provider_context_avoids_full_transcript_estimate(monkeypatch):
     provider = MagicMock(spec=LLMProvider)
     tools = MagicMock()
@@ -1031,6 +1439,7 @@ def test_resumed_provider_context_avoids_full_transcript_estimate(monkeypatch):
         spec.initial_messages,
         LLMUsage.reported(input_tokens=900, output_tokens=10),
         usage_matches_messages=False,
+        usage_prefixes_messages=False,
         tool_definitions=tools.get_definitions(),
         request_context_tokens=100,
     )

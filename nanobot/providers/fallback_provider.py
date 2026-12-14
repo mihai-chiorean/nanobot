@@ -592,6 +592,7 @@ class FallbackProvider(LLMProvider):
             fallback_response, fallback_exception = await self._call_provider(
                 call, fallback_provider, fallback_kwargs
             )
+            fallback_response.is_fallback = True
             if fallback_exception is not None:
                 logger.warning(
                     "Fallback '{}' raised {}",

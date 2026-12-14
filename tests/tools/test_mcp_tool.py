@@ -1459,12 +1459,25 @@ async def test_connect_mcp_servers_rolls_back_completed_batch_on_cancellation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_timeout", "expected_tool_call_read"),
+    [
+        (10, 30.0),  # never below the timeout every other request has
+        (30, 30.0),  # default tool timeout: nothing changes
+        (240, 240.0),  # long-running tools: read must not cut the call short
+        (600, 600.0),
+    ],
+)
 async def test_connect_mcp_servers_streamable_http_uses_finite_timeout(
     fake_mcp_runtime: dict[str, object | None],
     monkeypatch: pytest.MonkeyPatch,
+    tool_timeout: int,
+    expected_tool_call_read: float,
 ) -> None:
+    """Every request is bounded; only a tools/call may wait past 30 s, up to the tool timeout."""
     fake_mcp_runtime["session"] = _make_fake_session(["demo"])
     captured: dict[str, object] = {}
+    read_timeouts: dict[str, float | None] = {}
 
     async def _reachable(_url: str) -> bool:
         return True
@@ -1472,9 +1485,18 @@ async def test_connect_mcp_servers_streamable_http_uses_finite_timeout(
     def _validate(_url: str) -> tuple[bool, str]:
         return True, ""
 
+    def _record(request: httpx.Request) -> httpx.Response:
+        kind = json.loads(request.content)["method"] if request.method == "POST" else request.method
+        read_timeouts[kind] = request.extensions["timeout"]["read"]
+        return httpx.Response(200, request=request)
+
     @asynccontextmanager
     async def _capturing_streamable_http_client(_url: str, http_client=None):
         captured["timeout"] = http_client.timeout
+        for method in ("initialize", "tools/list", "tools/call", "resources/read", "prompts/get"):
+            await http_client.post(_url, json={"jsonrpc": "2.0", "id": 1, "method": method})
+        await http_client.get(_url)
+        await http_client.delete(_url)
         yield object(), object(), object()
 
     monkeypatch.setattr(mcp_mod, "validate_url_target", _validate)
@@ -1482,7 +1504,7 @@ async def test_connect_mcp_servers_streamable_http_uses_finite_timeout(
     monkeypatch.setattr(
         mcp_mod,
         "PinnedDNSAsyncTransport",
-        lambda: httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
+        lambda: httpx.MockTransport(_record),
     )
     monkeypatch.setattr(
         sys.modules["mcp.client.streamable_http"],
@@ -1492,7 +1514,11 @@ async def test_connect_mcp_servers_streamable_http_uses_finite_timeout(
 
     registry = ToolRegistry()
     stacks = await connect_mcp_servers(
-        {"test": MCPServerConfig(url="https://mcp.example.com/mcp")},
+        {
+            "test": MCPServerConfig(
+                url="https://mcp.example.com/mcp", tool_timeout=tool_timeout
+            )
+        },
         registry,
     )
     for stack in stacks.values():
@@ -1503,6 +1529,15 @@ async def test_connect_mcp_servers_streamable_http_uses_finite_timeout(
     assert timeout.read == 30.0
     assert timeout.write == 30.0
     assert timeout.pool == 30.0
+    assert read_timeouts == {
+        "initialize": 30.0,
+        "tools/list": 30.0,
+        "tools/call": expected_tool_call_read,
+        "resources/read": 30.0,
+        "prompts/get": 30.0,
+        "GET": 30.0,
+        "DELETE": 30.0,
+    }
 
 
 @pytest.mark.parametrize("transport", ["sse", "streamableHttp"])
@@ -1585,7 +1620,11 @@ async def test_connect_mcp_servers_attaches_oauth_to_remote_http_client(
         client_kwargs = captured["client_kwargs"]
         assert isinstance(client_kwargs, dict)
         assert client_kwargs["auth"] is oauth_auth
-        assert client_kwargs["event_hooks"] == {"request": [mcp_mod._validate_mcp_request_url]}
+        # The URL check runs first; the second hook only sets a tool call's read timeout.
+        assert list(client_kwargs["event_hooks"]) == ["request"]
+        request_hooks = client_kwargs["event_hooks"]["request"]
+        assert request_hooks[0] is mcp_mod._validate_mcp_request_url
+        assert len(request_hooks) == 2
 
 
 @pytest.mark.asyncio

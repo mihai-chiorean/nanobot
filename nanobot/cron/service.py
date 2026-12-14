@@ -3,12 +3,13 @@
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import os
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from types import EllipsisType
@@ -69,6 +70,26 @@ def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
             return None
 
     return None
+
+
+def _resume_next_run(schedule: CronSchedule, persisted_ms: int | None, now_ms: int) -> int | None:
+    """Return the next run for a reloaded job, keeping a pending interval run.
+
+    ``every`` schedules are relative to the previous run, so recomputing them
+    from ``now`` on every startup postpones the job by a full interval each
+    time the service restarts. A persisted next run is kept while it is still
+    in the future and no more than one interval away; anything else falls back
+    to :func:`_compute_next_run`.
+    """
+    if (
+        schedule.kind == "every"
+        and schedule.every_ms
+        and schedule.every_ms > 0
+        and persisted_ms is not None
+        and now_ms < persisted_ms <= now_ms + schedule.every_ms
+    ):
+        return persisted_ms
+    return _compute_next_run(schedule, now_ms)
 
 
 def _validate_schedule_for_add(schedule: CronSchedule) -> None:
@@ -211,6 +232,10 @@ class CronService:
         self._running = False
         self._active_executions = 0
         self._store_dirty = False
+        # Action-log text this instance has folded into its store while the
+        # log could not be emptied yet (the save, or the emptying, failed).
+        # The next merge skips it instead of applying it a second time.
+        self._applied_actions = ""
         self.max_sleep_ms = max_sleep_ms
         # MIT-1010: entries already written to a quarantine file. ``_load_jobs``
         # runs on essentially every public call, so without this a single bad
@@ -365,13 +390,16 @@ class CronService:
                 return None
         return jobs, version
 
-    def _apply_pending_actions(self, jobs_map: dict[str, CronJob]) -> bool:
-        """Apply the action log's entries to *jobs_map*; return whether any applied.
+    def _apply_pending_actions(self, jobs_map: dict[str, CronJob]) -> tuple[bool, str]:
+        """Apply the action log's entries to *jobs_map*.
 
-        Only reads the log. The caller holds ``self._lock``.
+        Returns whether any entry applied, and the log's whole text. Entries
+        this instance has already folded into its store (``_applied_actions``)
+        are skipped. Only reads the log. The caller holds ``self._lock``.
         """
         changed = False
-        with open(self._action_path, "r", encoding="utf-8") as f:
+        text = self._action_path.read_text(encoding="utf-8")
+        with io.StringIO(text.removeprefix(self._applied_actions)) as f:
             for line in f:
                 try:
                     line = line.strip()
@@ -390,7 +418,7 @@ class CronService:
                 except Exception:
                     logger.exception("load action line error")
                     continue
-        return changed
+        return changed, text
 
     def _merge_action(self) -> None:
         if not self._action_path.exists():
@@ -399,11 +427,19 @@ class CronService:
         jobs_map = {job.id: job for job in self._store.jobs}  # pyright: ignore[reportOptionalMemberAccess]
 
         with self._lock:
-            changed = self._apply_pending_actions(jobs_map)
+            changed, log_text = self._apply_pending_actions(jobs_map)
             self._store.jobs = list(jobs_map.values())  # pyright: ignore[reportOptionalMemberAccess]
-            if self._should_persist_store() and changed:
+            if self._should_persist_store() and (changed or self._applied_actions):
+                # Save first, then empty the log: a failed save must leave the
+                # queued actions on disk for a restarted process. Until the
+                # log is empty this instance remembers what it has applied, so
+                # a later merge does not put those actions on top of changes
+                # made since (a job removed here would come back).
+                self._applied_actions = log_text
+                if changed:
+                    self._save_store()
                 self._action_path.write_text("", encoding="utf-8")
-                self._save_store()
+                self._applied_actions = ""
         return
 
     def peek_jobs(self) -> list[CronJob]:
@@ -626,7 +662,9 @@ class CronService:
             if self._enforce_agent_binding(job):
                 continue
             if job.enabled:
-                job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+                job.state.next_run_at_ms = _resume_next_run(
+                    job.schedule, job.state.next_run_at_ms, now
+                )
 
     def _get_next_wake_ms(self) -> int | None:
         """Get the earliest next run time across all jobs."""
@@ -719,6 +757,9 @@ class CronService:
 
     async def _execute_job(self, job: CronJob) -> None:
         """Execute a single job."""
+        # update_job installs a new schedule object only for a real change, so
+        # identity tells whether the job was rescheduled during this run.
+        schedule = job.schedule
         start_ms = _now_ms()
         logger.info("Cron: executing job '{}' ({})", job.name, job.id)
         result: str | CronRunResult | None = None
@@ -765,6 +806,12 @@ class CronService:
             run_id=result.run_id if isinstance(result, CronRunResult) else None,
         ))
         job.state.run_history = job.state.run_history[-self._MAX_RUN_HISTORY:]
+
+        # Completion belongs to the schedule that started this run. A schedule
+        # set while the callback ran already has its own next run; consuming
+        # it here would drop a new one-shot time or postpone a new interval.
+        if job.schedule is not schedule:
+            return
 
         # Handle one-shot jobs
         if job.schedule.kind == "at":
@@ -871,7 +918,15 @@ class CronService:
         """Register an internal system job (idempotent on restart)."""
         store = self._require_store()
         now = _now_ms()
-        job.state = CronJobState(next_run_at_ms=_compute_next_run(job.schedule, now))
+        # Re-registering on every boot must not restart a pending interval:
+        # keep the stored run when the same schedule is already registered.
+        existing = next((j for j in store.jobs if j.id == job.id), None)
+        persisted_ms = (
+            existing.state.next_run_at_ms
+            if existing is not None and existing.enabled and existing.schedule == job.schedule
+            else None
+        )
+        job.state = CronJobState(next_run_at_ms=_resume_next_run(job.schedule, persisted_ms, now))
         job.created_at_ms = now
         job.updated_at_ms = now
         store.jobs = [j for j in store.jobs if j.id != job.id]
@@ -966,7 +1021,10 @@ class CronService:
         schedule_changed = schedule is not None and schedule != job.schedule
         if schedule is not None:
             _validate_schedule_for_add(schedule)
-            job.schedule = schedule
+            if schedule_changed:
+                # A detached copy: a run in progress tells a reschedule from a
+                # resent schedule by object identity (see _execute_job).
+                job.schedule = replace(schedule)
         if name is not None:
             job.name = name
         if message is not None:

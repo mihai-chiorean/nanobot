@@ -1,6 +1,8 @@
 """Editing task instructions must not postpone or drop an existing occurrence."""
 
+import asyncio
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -64,3 +66,148 @@ async def test_metadata_edit_preserves_due_occurrence(tmp_path, monkeypatch, kin
         assert finished.state.next_run_at_ms > now
         assert len(finished.state.run_history) == 1
         assert finished.state.last_status == "ok"
+
+
+def _schedule(kind: str, now: int, step_ms: int) -> CronSchedule:
+    if kind == "at":
+        return CronSchedule(kind="at", at_ms=now + step_ms)
+    return CronSchedule(kind="every", every_ms=step_ms)
+
+
+@pytest.mark.parametrize(
+    ("original_kind", "delete_after_run"),
+    [("at", False), ("at", True), ("every", False)],
+)
+@pytest.mark.parametrize("replacement_kind", ["at", "every"])
+@pytest.mark.parametrize("roundtrip", [False, True])
+async def test_reschedule_during_execution_preserves_new_occurrence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    original_kind: str,
+    delete_after_run: bool,
+    replacement_kind: str,
+    roundtrip: bool,
+) -> None:
+    """A run that finishes must not consume a schedule set while it was running.
+
+    Port of HKUDS/nanobot#6071. Before it, the finishing run applied its
+    completion to whatever schedule the job had by then: a new one-shot time
+    was disabled or deleted unrun, and a new interval was restarted from the
+    time the run finished.
+    """
+    now = 1_900_000_000_000
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: now)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def execute(job: CronJob) -> None:
+        calls.append(job.id)
+        entered.set()
+        await release.wait()
+
+    service = CronService(tmp_path / "cron" / "jobs.json", on_job=execute)
+    original = _schedule(original_kind, now, 60_000)
+    job = service.add_job(
+        name="Report",
+        schedule=original,
+        message="Summarize the latest figures",
+        session_key="websocket:report",
+        origin_channel="websocket",
+        origin_chat_id="report",
+        delete_after_run=delete_after_run,
+    )
+    pending = asyncio.create_task(service.run_job(job.id))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            replacement = _schedule(replacement_kind, now, 120_000)
+            updated = service.update_job(job.id, schedule=replacement)
+            assert isinstance(updated, CronJob)
+            if roundtrip:
+                # Away and back to the first schedule during the same run.
+                now += 5_000
+                replacement = original
+                updated = service.update_job(job.id, schedule=original)
+                assert isinstance(updated, CronJob)
+            next_run = updated.state.next_run_at_ms
+            assert next_run is not None
+            now += 10_000
+            release.set()
+            assert await pending
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    restored = CronService(service.store_path, on_job=execute)
+    saved = restored.get_job(job.id)
+    assert saved is not None
+    assert saved.enabled
+    assert saved.schedule == replacement
+    assert saved.state.next_run_at_ms == next_run
+    # The finished run is still recorded.
+    assert saved.state.last_status == "ok"
+    assert len(saved.state.run_history) == 1
+
+    now = next_run
+    await restored._on_timer()
+    assert calls == [job.id, job.id]
+
+
+@pytest.mark.parametrize("delete_after_run", [False, True])
+async def test_same_schedule_resent_during_execution_still_completes_one_shot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_after_run: bool
+) -> None:
+    """Resending an unchanged schedule mid-run is not a reschedule.
+
+    The finishing run must still consume its one-shot occurrence; otherwise the
+    job stays enabled with a due time in the past and runs a second time.
+    """
+    now = 1_900_000_000_000
+    monkeypatch.setattr("nanobot.cron.service._now_ms", lambda: now)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def execute(job: CronJob) -> None:
+        calls.append(job.id)
+        entered.set()
+        await release.wait()
+
+    service = CronService(tmp_path / "cron" / "jobs.json", on_job=execute)
+    job = service.add_job(
+        name="Report",
+        schedule=CronSchedule(kind="at", at_ms=now + 60_000),
+        message="Summarize the latest figures",
+        session_key="websocket:report",
+        origin_channel="websocket",
+        origin_chat_id="report",
+        delete_after_run=delete_after_run,
+    )
+    now += 60_000
+    pending = asyncio.create_task(service.run_job(job.id))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            updated = service.update_job(
+                job.id, name="Renamed report", schedule=replace(job.schedule)
+            )
+            assert isinstance(updated, CronJob)
+            release.set()
+            assert await pending
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    restored = CronService(service.store_path, on_job=execute)
+    saved = restored.get_job(job.id)
+    if delete_after_run:
+        assert saved is None
+    else:
+        assert saved is not None
+        assert saved.name == "Renamed report"
+        assert not saved.enabled
+        assert saved.state.next_run_at_ms is None
+    now += 60_000
+    await restored._on_timer()
+    assert calls == [job.id]
