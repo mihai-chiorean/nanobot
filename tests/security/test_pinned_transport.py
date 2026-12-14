@@ -42,6 +42,11 @@ METADATA = "169.254.169.254"
 # No test may hang: a request that waits for another one is a failure.
 DEADLINE_SECONDS = 5.0
 
+# What a refusal has to say. An error of the right type is not enough: a name
+# that fails to resolve also ends in an error, and must not pass for a refusal.
+BLOCKED = "resolves to private/internal address"
+NO_VALIDATED_ADDRESS = "No validated address to connect to"
+
 
 class _Resolver:
     """Stands in for ``socket.getaddrinfo``.
@@ -49,15 +54,25 @@ class _Resolver:
     ``records`` can be changed at any time. ``after_next_lookup`` is applied to
     it right after the next lookup (``None`` removes a name), which is what a
     rebinding DNS server does between the validation and the connection.
+
+    Validation looks a host up without a port. A lookup with a port comes from
+    code that is about to connect, and a pinned transport must never make one:
+    it is recorded in ``connection_lookups`` and fails the test on the spot.
+    Without this, a test that expects a refusal would also pass when the name
+    is resolved again and that lookup fails.
     """
 
     def __init__(self) -> None:
         self.records: dict[str, list[str]] = {}
         self.after_next_lookup: dict[str, list[str] | None] = {}
         self.lookups: list[str] = []
+        self.connection_lookups: list[str] = []
 
     def __call__(self, host: Any, port: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
         name = host.decode("ascii") if isinstance(host, bytes) else str(host)
+        if port is not None:
+            self.connection_lookups.append(name)
+            raise AssertionError(f"{name!r} was resolved again for a connection to port {port}")
         self.lookups.append(name)
         addresses = self.records.get(name)
         for changed, new_addresses in self.after_next_lookup.items():
@@ -81,10 +96,12 @@ class _Resolver:
 
 
 @pytest.fixture
-def resolver(monkeypatch: pytest.MonkeyPatch) -> _Resolver:
+def resolver(monkeypatch: pytest.MonkeyPatch):
     fake = _Resolver()
     monkeypatch.setattr("nanobot.security.network.socket.getaddrinfo", fake)
-    return fake
+    yield fake
+    # Whatever else a test asserted: nothing may have resolved a name to connect.
+    assert fake.connection_lookups == []
 
 
 class _FakeStream(httpcore.AsyncNetworkStream):
@@ -369,7 +386,7 @@ async def test_new_connection_for_the_same_host_uses_that_requests_validated_add
         await _within_deadline(client.get("http://a.example.test/2"))
         # Now it points at an internal address.
         resolver.records["a.example.test"] = [METADATA]
-        with pytest.raises(UnsafeURLRequestError):
+        with pytest.raises(UnsafeURLRequestError, match=BLOCKED):
             await _within_deadline(client.get("http://a.example.test/3"))
 
     assert net.dialed == [ADDRESS_A, ADDRESS_A2]
@@ -388,7 +405,7 @@ async def test_failed_connect_is_retried_only_on_the_other_validated_addresses(
 
         net.refused.add(ADDRESS_A2)
         resolver.records["b.example.test"] = [ADDRESS_A, ADDRESS_A2]
-        with pytest.raises(httpx.ConnectError):
+        with pytest.raises(httpx.ConnectError, match="connection refused"):
             await _within_deadline(client.get("http://b.example.test/"))
 
     assert net.dialed == [ADDRESS_A, ADDRESS_A2, ADDRESS_A, ADDRESS_A2]
@@ -463,7 +480,7 @@ async def test_redirect_to_a_blocked_address_is_refused_before_any_connection(
     )
 
     async with pinned_client() as client:
-        with pytest.raises(UnsafeURLRequestError):
+        with pytest.raises(UnsafeURLRequestError, match=BLOCKED):
             await _within_deadline(client.get("http://a.example.test/start"))
 
     assert net.dialed == [ADDRESS_A]
@@ -555,6 +572,7 @@ async def test_real_connection_goes_to_the_validated_address_not_to_the_resolver
         assert response.text == "ok"
         assert server.hosts == [f"pinned-host.example.test:{server.port}"]
         assert resolver.lookups == ["pinned-host.example.test"]
+        assert resolver.connection_lookups == []
 
 
 def _certificate_for(host: str, directory: Path) -> tuple[Path, ssl.SSLContext]:
@@ -660,6 +678,7 @@ async def test_tls_certificate_is_checked_against_the_host_name_not_the_address(
 
     assert server.hosts == [f"pinned-host.example.test:{server.port}"]
     assert resolver.lookups == ["pinned-host.example.test", "other-host.example.test"]
+    assert resolver.connection_lookups == []
 
 
 # ── 3. blocked networks stay blocked ──
@@ -695,7 +714,7 @@ async def test_host_that_resolves_to_a_blocked_address_is_never_dialed(
             "https://mixed.example.test/",
             f"http://{literal}/",
         ):
-            with pytest.raises(UnsafeURLRequestError):
+            with pytest.raises(UnsafeURLRequestError, match=BLOCKED):
                 await _within_deadline(client.get(url))
 
     assert net.dialed == []
@@ -710,7 +729,7 @@ async def test_pooled_connection_is_not_used_once_the_host_resolves_to_a_blocked
     async with pinned_client() as client:
         await _within_deadline(client.get("http://a.example.test/1"))
         resolver.records["a.example.test"] = [METADATA]
-        with pytest.raises(UnsafeURLRequestError):
+        with pytest.raises(UnsafeURLRequestError, match=BLOCKED):
             await _within_deadline(client.get("http://a.example.test/2"))
 
     assert net.dialed == [ADDRESS_A]
@@ -719,19 +738,29 @@ async def test_pooled_connection_is_not_used_once_the_host_resolves_to_a_blocked
 
 
 @pytest.mark.asyncio
-async def test_no_connection_is_opened_without_a_validated_address(net: _FakeNetwork):
-    """The part that opens sockets refuses on its own, whoever calls it."""
+async def test_no_connection_is_opened_without_a_validated_address(
+    resolver: _Resolver, net: _FakeNetwork
+):
+    """The part that opens sockets refuses on its own, whoever calls it.
+
+    Each refusal must be the backend's own. The names would resolve, to an
+    internal address, so a transport that looked them up instead of refusing
+    gets no failed lookup to hide behind; the lookup itself fails the test
+    (see ``_Resolver``).
+    """
+    resolver.records["a.example.test"] = [METADATA]
+    resolver.records["b.example.test"] = [METADATA]
     transport = network._ValidatedAddressTransport(net)
 
     async with httpx.AsyncClient(transport=transport) as client:
         # No validation ran for this request at all.
-        with pytest.raises(httpx.ConnectError):
+        with pytest.raises(httpx.ConnectError, match=NO_VALIDATED_ADDRESS):
             await _within_deadline(client.get("http://a.example.test/"))
 
         # Addresses validated for one host are not used for another.
         token = network._validated_addresses.set(("a.example.test", (ADDRESS_A,)))
         try:
-            with pytest.raises(httpx.ConnectError):
+            with pytest.raises(httpx.ConnectError, match=NO_VALIDATED_ADDRESS):
                 await _within_deadline(client.get("http://b.example.test/"))
         finally:
             network._validated_addresses.reset(token)
@@ -739,12 +768,13 @@ async def test_no_connection_is_opened_without_a_validated_address(net: _FakeNet
         # Validation that produced no address is not a licence to resolve again.
         token = network._validated_addresses.set(("a.example.test", ()))
         try:
-            with pytest.raises(httpx.ConnectError):
+            with pytest.raises(httpx.ConnectError, match=NO_VALIDATED_ADDRESS):
                 await _within_deadline(client.get("http://a.example.test/"))
         finally:
             network._validated_addresses.reset(token)
 
     assert net.dialed == []
+    assert resolver.lookups == []
 
 
 @pytest.mark.asyncio
@@ -757,7 +787,7 @@ async def test_loopback_origin_is_reachable_only_at_its_own_port(
     async with pinned_client(loopback_origins=[origin]) as client:
         response = await _within_deadline(client.get("http://127.0.0.1:8765/mcp"))
         assert response.text == "served by 127.0.0.1"
-        with pytest.raises(UnsafeURLRequestError):
+        with pytest.raises(UnsafeURLRequestError, match=BLOCKED):
             await _within_deadline(client.get("http://127.0.0.1:8766/mcp"))
 
     assert net.dialed == ["127.0.0.1"]
