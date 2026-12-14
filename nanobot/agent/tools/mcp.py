@@ -47,10 +47,10 @@ if TYPE_CHECKING:
     from nanobot.agent.tools.mcp_oauth import MCPOAuthHandlers
     from nanobot.config.schema import Config, MCPServerConfig
 
-# Streamable-HTTP client timeouts; they mirror the MCP SDK's httpx defaults
-# (MCP_DEFAULT_TIMEOUT / MCP_DEFAULT_SSE_READ_TIMEOUT).
+# Streamable-HTTP client timeout for every request except a tool call's own
+# response, which may take as long as the tool timeout (see
+# ``_tool_call_read_timeout``).
 _HTTP_TIMEOUT = 30.0
-_HTTP_READ_TIMEOUT = 300.0
 
 # Transient connection errors that warrant a single retry.
 # These typically happen when an MCP server restarts or a network
@@ -378,6 +378,49 @@ def _mcp_request_validator(
         await _check_mcp_request_url(request, loopback_origins)
 
     return validate
+
+
+def _is_tool_call_request(request: httpx.Request) -> bool:
+    """Whether *request* is the POST that carries a JSON-RPC ``tools/call``."""
+    if request.method != "POST":
+        return False
+    try:
+        payload = json.loads(request.content)
+    except (ValueError, httpx.RequestNotRead):
+        return False
+    return isinstance(payload, dict) and payload.get("method") == "tools/call"
+
+
+def _tool_call_read_timeout(tool_timeout: float) -> Callable[[httpx.Request], Awaitable[None]]:
+    """Request hook for one server: a tool call's response may take ``tool_timeout``.
+
+    A server that answers with one JSON response sends nothing until the tool
+    is done. If the read timeout ends first, the response is dropped inside the
+    SDK's transport and the caller waits out ``tool_timeout`` for a call the
+    server has already answered.
+
+    Only the ``tools/call`` request is given the longer read timeout. Session
+    setup, listings, the notification stream and the DELETE that ends a session
+    keep the client's ``_HTTP_TIMEOUT``: a reconnect runs outside a call's
+    ``tool_timeout``, so a server that hangs on one of those must not hold the
+    caller for minutes.
+
+    The read timeout is the tool timeout and no more. The caller stops waiting
+    at ``tool_timeout``, but the request it gave up on stays open until the read
+    timeout, and ``PinnedDNSAsyncTransport`` holds its process-wide lock while a
+    request waits for response headers. A longer read timeout would keep every
+    other pinned request waiting behind a call nobody is waiting for.
+    """
+    read = max(_HTTP_TIMEOUT, float(tool_timeout))
+
+    async def extend(request: httpx.Request) -> None:
+        if _is_tool_call_request(request):
+            request.extensions["timeout"] = {
+                **(request.extensions.get("timeout") or {}),
+                "read": read,
+            }
+
+    return extend
 
 
 def _client_credentials_auth(cfg: MCPServerConfig) -> httpx.Auth:
@@ -1394,18 +1437,14 @@ async def connect_mcp_servers(
 
                 http_client_kwargs: dict[str, Any] = {
                     "headers": cfg.headers or None,
-                    "event_hooks": {"request": [_mcp_request_validator(loopback_origins)]},
+                    "event_hooks": {
+                        "request": [
+                            _mcp_request_validator(loopback_origins),
+                            _tool_call_read_timeout(cfg.tool_timeout),
+                        ]
+                    },
                     "follow_redirects": True,
-                    # Read must outlast the tool call. A server that answers
-                    # with one JSON response sends nothing until the tool is
-                    # done; a shorter read timeout drops that response inside
-                    # the SDK's transport and the caller waits out tool_timeout
-                    # for a call the server has already answered.
-                    "timeout": httpx.Timeout(
-                        _HTTP_TIMEOUT,
-                        connect=10.0,
-                        read=max(_HTTP_READ_TIMEOUT, cfg.tool_timeout),
-                    ),
+                    "timeout": httpx.Timeout(_HTTP_TIMEOUT, connect=10.0),
                     **_pinned_transport_kwargs(loopback_origins),
                 }
                 if oauth_auth is not None:
