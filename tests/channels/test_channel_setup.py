@@ -49,6 +49,11 @@ INTERNAL_CHANNEL_FIELDS = {
         "pingTimeoutS",
         "port",
         "publicWsUrl",
+        # Ziggy-local shared rooms and listener choice: written by the
+        # provisioner, never edited from a WebUI dialog.
+        "sharedRoomCollaborationEnabled",
+        "sharedRoomConnectorServer",
+        "sharedRoomsEnabled",
         "sslCertfile",
         "sslKeyfile",
         "streaming",
@@ -56,6 +61,7 @@ INTERNAL_CHANNEL_FIELDS = {
         "tokenIssuePath",
         "tokenIssueSecret",
         "tokenTtlS",
+        "transport",
         "trustedProxyAuth",
         "unixSocketPath",
         "websocketRequiresToken",
@@ -199,24 +205,39 @@ def test_channel_locales_cover_authoritative_setup_contracts() -> None:
             assert setup_messages.get("officialLabel"), f"{name} has no localized official label"
 
 
-def test_every_runtime_channel_field_has_a_webui_contract() -> None:
-    for name, plugin in discover_plugins().items():
-        runtime_fields = _flatten_channel_fields(plugin.load_channel_class().default_config())
-        runtime_fields.discard("enabled")
-        setup = plugin.setup
-        assert setup is not None
-        contract_fields = set(setup.fields)
-        internal_fields = INTERNAL_CHANNEL_FIELDS.get(name, set())
-
-        assert not runtime_fields - contract_fields - internal_fields, (
-            f"{name} runtime fields missing from WebUI contract: "
-            f"{sorted(runtime_fields - contract_fields - internal_fields)}"
+# One case per channel, so a channel whose runtime cannot be imported fails on
+# its own and does not hide contract gaps in the channels after it.
+@pytest.mark.parametrize("name", sorted(EXPECTED_CHANNELS))
+def test_every_runtime_channel_field_has_a_webui_contract(name: str) -> None:
+    plugin = discover_plugins()[name]
+    try:
+        channel_cls = plugin.load_channel_class()
+    except ImportError as exc:
+        # Not a skip: CI installs every channel's dependencies, so a missing
+        # one there is a real failure. Locally, install them with
+        # ``python -m scripts.install_channel_dependencies --all-channels``.
+        pytest.fail(
+            f"{name} runtime could not be imported, so its WebUI contract was not "
+            f"checked: {exc} (cause: {exc.__cause__!r}). Install channel dependencies "
+            "with `python -m scripts.install_channel_dependencies --all-channels`.",
+            pytrace=False,
         )
-        assert not {
-            field_name
-            for field_name in runtime_fields - internal_fields
-            if field_name not in setup.route_field_types
-        }, f"{name} has user-configurable runtime fields that WebUI cannot save"
+    runtime_fields = _flatten_channel_fields(channel_cls.default_config())
+    runtime_fields.discard("enabled")
+    setup = plugin.setup
+    assert setup is not None
+    contract_fields = set(setup.fields)
+    internal_fields = INTERNAL_CHANNEL_FIELDS.get(name, set())
+
+    assert not runtime_fields - contract_fields - internal_fields, (
+        f"{name} runtime fields missing from WebUI contract: "
+        f"{sorted(runtime_fields - contract_fields - internal_fields)}"
+    )
+    assert not {
+        field_name
+        for field_name in runtime_fields - internal_fields
+        if field_name not in setup.route_field_types
+    }, f"{name} has user-configurable runtime fields that WebUI cannot save"
 
 
 def test_channel_manifests_only_import_contract_modules() -> None:
