@@ -138,6 +138,18 @@ def _basic_handler(bus: Any, **kw: Any) -> GatewayServices:
     )
 
 
+def _session_manager_mock(sessions_dir: Path) -> MagicMock:
+    """A mocked SessionManager whose ``sessions_dir`` is a real directory.
+
+    The WebUI command router opens the attachment vault at
+    ``<sessions_dir>/attachment-locks.json`` when the channel is built, so the
+    directory must be a real path, not an auto-created MagicMock attribute.
+    """
+    sm = MagicMock()
+    sm.sessions_dir = sessions_dir
+    return sm
+
+
 async def _connect_when_ready(url: str) -> Any:
     while True:
         try:
@@ -3780,9 +3792,9 @@ async def test_hydrate_noop_without_session_manager() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hydrate_skips_when_no_goal_on_disk() -> None:
+async def test_hydrate_skips_when_no_goal_on_disk(tmp_path: Path) -> None:
     bus = MagicMock()
-    sm = MagicMock()
+    sm = _session_manager_mock(tmp_path)
     sm.read_session_metadata.return_value = None
     channel = WebSocketChannel(
         {"enabled": True, "allowFrom": ["*"]},
@@ -3796,9 +3808,9 @@ async def test_hydrate_skips_when_no_goal_on_disk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hydrate_notifies_when_goal_active_on_disk() -> None:
+async def test_hydrate_notifies_when_goal_active_on_disk(tmp_path: Path) -> None:
     bus = MagicMock()
-    sm = MagicMock()
+    sm = _session_manager_mock(tmp_path)
     sm.read_session_metadata.return_value = {
         "metadata": {
             "goal_state": {
@@ -3827,9 +3839,9 @@ async def test_hydrate_notifies_when_goal_active_on_disk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hydrate_restores_blocked_attention_on_disk() -> None:
+async def test_hydrate_restores_blocked_attention_on_disk(tmp_path: Path) -> None:
     bus = MagicMock()
-    sm = MagicMock()
+    sm = _session_manager_mock(tmp_path)
     sm.read_session_metadata.return_value = {
         "metadata": {
             "goal_state": {
@@ -5555,7 +5567,7 @@ def test_parse_envelope_rejects_legacy_and_garbage() -> None:
     assert _parse_envelope('{"type":123}') is None
 
 
-def test_sessions_list_includes_active_run_started_at(monkeypatch) -> None:
+def test_sessions_list_includes_active_run_started_at(monkeypatch, tmp_path: Path) -> None:
     from websockets.datastructures import Headers
     from websockets.http11 import Request
 
@@ -5563,7 +5575,7 @@ def test_sessions_list_includes_active_run_started_at(monkeypatch) -> None:
     from nanobot.webui import ws_http as ws_http_module
 
     bus = MagicMock()
-    session_manager = MagicMock()
+    session_manager = _session_manager_mock(tmp_path)
     sessions = [
         {
             "key": "websocket:chat-1",
