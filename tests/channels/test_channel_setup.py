@@ -49,6 +49,11 @@ INTERNAL_CHANNEL_FIELDS = {
         "pingTimeoutS",
         "port",
         "publicWsUrl",
+        # Ziggy-local shared rooms and listener choice: written by the
+        # provisioner, never edited from a WebUI dialog.
+        "sharedRoomCollaborationEnabled",
+        "sharedRoomConnectorServer",
+        "sharedRoomsEnabled",
         "sslCertfile",
         "sslKeyfile",
         "streaming",
@@ -56,6 +61,7 @@ INTERNAL_CHANNEL_FIELDS = {
         "tokenIssuePath",
         "tokenIssueSecret",
         "tokenTtlS",
+        "transport",
         "trustedProxyAuth",
         "unixSocketPath",
         "websocketRequiresToken",
