@@ -111,8 +111,8 @@ async def test_brave_search_returns_clear_rate_limit_after_retries(monkeypatch):
     result = await tool.execute(query="nanobot", count=1)
 
     assert calls["n"] == 2
-    assert "Brave search rate limited" in result
-    assert "consecutive web_search" in result
+    assert result.startswith("Error: web search is unavailable (Brave search rate limited")
+    assert "Do not rephrase the query and search again" in result
 
 
 @pytest.mark.asyncio
@@ -199,7 +199,7 @@ async def test_keenable_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="keenable", api_key="bad-keen-key")
     result = await tool.execute(query="keenable")
-    assert "Error: Keenable search failed (401)" in result
+    assert result.startswith("Error: web search is unavailable (Keenable search failed (401)")
 
 
 def test_serper_without_api_key_is_treated_as_duckduckgo(monkeypatch):
@@ -271,7 +271,7 @@ async def test_serper_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="serper", api_key="bad-serper-key")
     result = await tool.execute(query="serper")
-    assert "Error: Serper search failed (403)" in result
+    assert result.startswith("Error: web search is unavailable (Serper search failed (403)")
     assert is_tool_error_result(result)
 
 
@@ -369,7 +369,7 @@ async def test_anysearch_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="anysearch", api_key="bad-anysearch-key")
     result = await tool.execute(query="anysearch")
-    assert "Error: AnySearch search failed (403)" in result
+    assert result.startswith("Error: web search is unavailable (AnySearch search failed (403)")
     assert is_tool_error_result(result)
 
 
@@ -696,7 +696,7 @@ async def test_exa_search_http_error(monkeypatch):
     tool = _tool(provider="exa", api_key="bad-exa-key")
     result = await tool.execute(query="test")
 
-    assert "Error: Exa search failed (401)" in result
+    assert result.startswith("Error: web search is unavailable (Exa search failed (401)")
 
 
 @pytest.mark.asyncio
@@ -918,8 +918,10 @@ async def test_olostep_package_missing_returns_install_hint(monkeypatch):
     tool = _tool(provider="olostep", api_key="olostep-key")
     result = await tool.execute(query="test query")
 
-    assert result == (
-        "Error: Olostep support is not installed. Run `nanobot plugins enable olostep`."
+    assert is_tool_error_result(result)
+    assert result.startswith(
+        "Error: web search is unavailable (Olostep support is not installed. "
+        "Run `nanobot plugins enable olostep`)"
     )
 
 

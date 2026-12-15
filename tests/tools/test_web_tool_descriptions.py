@@ -14,14 +14,15 @@ WEB_SEARCH_DESCRIPTION = (
     "releases. Start here for anything that isn't in the user's own accounts. "
     "Returns titles, URLs and snippets (count defaults to 5, max 10); snippets aren't "
     "live quotes, so use web_fetch on a result to confirm. Some providers support "
-    "timeRange, authLevel and queryRewrite."
+    "timeRange, authLevel and queryRewrite. If it fails, carry on without web research."
 )
 
 WEB_FETCH_DESCRIPTION = (
     "Fetch one public URL over HTTP and extract readable content "
     "(HTML → markdown/text). Output is capped at maxChars (default 50 000). "
     "Fast; try this before browser_read_page. "
-    "May fail on login-walled or JS-heavy sites."
+    "May fail on login-walled or JS-heavy sites. "
+    "Does not open search engine results pages; use web_search to search."
 )
 
 

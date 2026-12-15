@@ -145,15 +145,22 @@ class ToolResult(str):
     """String-compatible tool output with structured status."""
 
     is_error: bool
+    # False for an error whose text already says what to do next and that
+    # trying again will not help: the runtime then does not append its
+    # generic "try a different approach" hint, which would contradict it.
+    retry_hint: bool
 
-    def __new__(cls, content: str, *, is_error: bool = False) -> ToolResult:
+    def __new__(
+        cls, content: str, *, is_error: bool = False, retry_hint: bool = True,
+    ) -> ToolResult:
         obj = str.__new__(cls, content)
         obj.is_error = is_error
+        obj.retry_hint = retry_hint
         return obj
 
     @classmethod
-    def error(cls, content: str) -> ToolResult:
-        return cls(content, is_error=True)
+    def error(cls, content: str, *, retry_hint: bool = True) -> ToolResult:
+        return cls(content, is_error=True, retry_hint=retry_hint)
 
 
 class Tool(ABC):
