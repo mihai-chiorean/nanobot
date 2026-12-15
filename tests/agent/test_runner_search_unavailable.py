@@ -9,9 +9,10 @@ the run hit the 200-step limit without starting the last steps of its job.
 
 With the change, those fetches are refused before any request; refusals are
 failures, so the failing-call guard ends a model that ignores them. web_search
-stops calling the provider after two failures in a row, and its answers tell
-the model to carry on without web research, so a model that does carry on
-finishes its other work.
+stops calling the provider once it is clearly down (2 hard failures, or 4
+empty answers, in a row), probes it at most once a minute, and closes again
+when a probe succeeds; its answers tell the model to carry on without web
+research, so a model that does carry on finishes its other work.
 """
 
 from __future__ import annotations
@@ -32,7 +33,11 @@ from nanobot.providers.base import LLMProvider, LLMResponse, LLMUsage, ToolCallR
 _FAILING_TOOL_STOP_PREFIX = "This run stopped because a tool kept failing"
 _FAILING_SITE_STOP_THRESHOLD = 15
 _RETRY_HINT = "[Analyze the error above and try a different approach.]"
-_RUN_ANSWER_START = "Error: web search is unavailable for the rest of this run"
+_OPEN_ANSWER_START = "Error: web search is unavailable in this run"
+_FAILING_TOOL_STOP_THRESHOLD = 20
+# Seconds of wall clock each model step takes in these runs; the breaker
+# probes the provider once 60 s have passed since its last real call.
+_STEP_S = 15.0
 
 
 def _usage() -> LLMUsage:
@@ -40,14 +45,22 @@ def _usage() -> LLMUsage:
 
 
 def _provider(
-    responses: list[LLMResponse], *, report: str | None = None,
+    responses: list[LLMResponse],
+    *,
+    report: str | None = None,
+    clock: dict[str, float] | None = None,
 ) -> tuple[MagicMock, list[dict]]:
-    """Replay *responses*; a request without tools gets *report*, if given."""
+    """Replay *responses*; a request without tools gets *report*, if given.
+
+    With *clock*, every model request moves it on by one step's time.
+    """
     provider = MagicMock(spec=LLMProvider)
     requests: list[dict] = []
 
     async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
         requests.append({"messages": [dict(m) for m in messages], "tools": tools})
+        if clock is not None:
+            clock["t"] += _STEP_S
         if tools is None and report is not None:
             return _final(report)
         if not responses:
@@ -100,23 +113,67 @@ class _SaveNote(Tool):
         return "saved"
 
 
-@pytest.fixture
-def search_down(monkeypatch) -> list[str]:
-    """ddgs fails every query the way it does today; returns the queries it got."""
-    from ddgs.exceptions import DDGSException
+class _DDGS:
+    """Stands in for ``ddgs.DDGS``: every query gets ``outcome(n)``; records queries."""
 
     calls: list[str] = []
+    outcome: Any = None
 
-    class BrokenDDGS:
-        def __init__(self, *args, **kwargs):
-            pass
+    def __init__(self, *args, **kwargs):
+        pass
 
-        def text(self, query, **kwargs):
-            calls.append(query)
-            raise DDGSException("No results found.")
+    def text(self, query, **kwargs):
+        type(self).calls.append(query)
+        result = type(self).outcome(len(type(self).calls))
+        if isinstance(result, BaseException):
+            raise result
+        return result
 
-    monkeypatch.setattr("ddgs.DDGS", BrokenDDGS)
-    return calls
+
+def _no_results(_n: int = 0) -> BaseException:
+    """What ddgs does today for every query: it raises "No results found."."""
+    from ddgs.exceptions import DDGSException
+
+    return DDGSException("No results found.")
+
+
+def _refused(_n: int = 0) -> BaseException:
+    from ddgs.exceptions import DDGSException
+
+    return DDGSException("https://html.duckduckgo.com/html/ 403 Forbidden")
+
+
+def _hit(_n: int = 0) -> list[dict[str, str]]:
+    return [{"title": "Asyncio docs", "href": "https://docs.python.org/3/library/asyncio.html", "body": "asyncio"}]
+
+
+@pytest.fixture
+def ddgs(monkeypatch) -> type[_DDGS]:
+    _DDGS.calls = []
+    _DDGS.outcome = _no_results
+    monkeypatch.setattr("ddgs.DDGS", _DDGS)
+    return _DDGS
+
+
+@pytest.fixture
+def search_down(ddgs) -> list[str]:
+    """ddgs finds nothing for any query, as it does today; returns the queries."""
+    ddgs.outcome = _no_results
+    return ddgs.calls
+
+
+@pytest.fixture
+def clock(monkeypatch) -> dict[str, float]:
+    """The search breaker's clock; moved on by the scripted provider."""
+    now = {"t": 1_000.0}
+    try:
+        from nanobot.agent.tools import search_unavailable
+    except ImportError:
+        # Without the breaker there is no clock to replace; the tests then
+        # fail on what they assert, which is how they show the change matters.
+        return now
+    monkeypatch.setattr(search_unavailable, "_monotonic", lambda: now["t"], raising=False)
+    return now
 
 
 @pytest.fixture
@@ -215,7 +272,7 @@ def _tool_messages(messages: list[dict]) -> list[dict]:
 
 @pytest.mark.asyncio
 async def test_failed_searches_then_results_page_fetches_end_far_below_the_limit(
-    search_down, bing_answers,
+    search_down, bing_answers, clock,
 ):
     """The scheduled run's shape: 7 failed searches, then results-page fetches.
 
@@ -238,17 +295,17 @@ async def test_failed_searches_then_results_page_fetches_end_far_below_the_limit
         for n in range(193)
     ]
     report = "Web research was skipped: search was unavailable."
-    # The model would go on fetching to the limit; only the stop's report request
-    # (sent without tools) gets an answer instead of the next fetch.
-    provider, requests = _provider(searches + fetches, report=report)
+    # The model would go on fetching to the limit; only the stop's report
+    # request (sent without tools) gets an answer instead of the next fetch.
+    provider, requests = _provider(searches + fetches, report=report, clock=clock)
     tools, _note = _registry()
 
     result = await AgentRunner().run(_spec(provider, tools))
 
     # Not one HTTP request or DNS lookup for a results page.
     assert bing_answers == [], f"{len(bing_answers)} DNS lookups and requests: {set(bing_answers)}"
-    # Two provider calls, then web_search answers by itself.
-    assert len(search_down) == 2
+    # Four empty answers, then web_search answers by itself.
+    assert len(search_down) == 4
     # 7 searches, 15 refused fetches, then the one no-tools report: not 200 steps.
     assert len(requests) == 7 + _FAILING_SITE_STOP_THRESHOLD + 1
     assert requests[-1]["tools"] is None
@@ -256,8 +313,8 @@ async def test_failed_searches_then_results_page_fetches_end_far_below_the_limit
     tool_messages = _tool_messages(result.messages)
     search_results = [str(m["content"]) for m in tool_messages if m["name"] == "web_search"]
     fetch_results = [str(m["content"]) for m in tool_messages if m["name"] == "web_fetch"]
-    assert all(r.startswith("Error: web search is unavailable") for r in search_results)
-    assert all(r.startswith(_RUN_ANSWER_START) for r in search_results[2:])
+    assert all(r.endswith("web search may be down.") for r in search_results[:4])
+    assert all(r.startswith(_OPEN_ANSWER_START) for r in search_results[4:])
     assert len(fetch_results) == _FAILING_SITE_STOP_THRESHOLD
     assert all("Not fetched: this URL is a Bing search results page" in r for r in fetch_results)
     # Nothing tells the model to "try a different approach" after these.
@@ -272,45 +329,137 @@ async def test_failed_searches_then_results_page_fetches_end_far_below_the_limit
     assert result.final_content.endswith(report)
 
 
-@pytest.mark.asyncio
-async def test_a_job_with_optional_research_finishes_its_other_steps(search_down, no_http):
-    """Search is down for the whole run; the job's other steps still get done.
-
-    The model keeps calling web_search at each step, as a job's instructions
-    might tell it to, but also does the work. Search failures alone do not end
-    the run, and after two of them the provider is not called again.
-    """
-    steps = 8
+def _job(items: int) -> list[LLMResponse]:
+    """Per item: an optional web_search, then the item's real work."""
     script: list[LLMResponse] = []
-    for step in range(steps):
-        script.append(_call(2 * step, "web_search", {"query": f"python asyncio step {step}"}))
-        script.append(_call(2 * step + 1, "save_note", {"text": f"step {step} done"}))
-    answer = "All steps done. Web research was skipped: web search was unavailable."
-    provider, requests = _provider(script + [_final(answer)])
+    for item in range(items):
+        script.append(_call(2 * item, "web_search", {"query": f"python asyncio item {item}"}))
+        script.append(_call(2 * item + 1, "save_note", {"text": f"item {item} done"}))
+    return script
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_search_recovers_after_two_failures_finishes_all_25_items(
+    ddgs, no_http, clock,
+):
+    """The provider fails twice, then works again.
+
+    The breaker opens after the two failures and answers the next search
+    itself; a minute after the last real call it lets a probe through, the
+    probe succeeds, and every later search reaches the provider again. Before
+    the probe existed, every later search was a synthetic failure and the
+    failing-call guard stopped this job at its 20th search.
+    """
+    ddgs.outcome = lambda n: _refused() if n <= 2 else _hit()
+    answer = "All 25 items done."
+    provider, requests = _provider(_job(25) + [_final(answer)], clock=clock)
     tools, note = _registry()
 
     result = await AgentRunner().run(_spec(provider, tools))
 
     assert result.stop_reason == "completed"
     assert result.final_content == answer
-    assert note.saved == [f"step {step} done" for step in range(steps)]
-    assert len(search_down) == 2
-    assert len(requests) == 2 * steps + 1
+    assert note.saved == [f"item {item} done" for item in range(25)]
     search_results = [
         str(m["content"]) for m in _tool_messages(result.messages) if m["name"] == "web_search"
     ]
-    assert len(search_results) == steps
-    assert all(r.startswith(_RUN_ANSWER_START) for r in search_results[2:])
+    # Items 1-2 failed, item 3 was answered by the breaker (30 s after the
+    # last real call), item 4 was the probe; from then on, real results.
+    assert [r.split(" ", 4)[:4] for r in search_results[:3]] == [
+        ["Error:", "web", "search", "is"]
+    ] * 3
+    assert search_results[2].startswith(_OPEN_ANSWER_START)
+    assert all(r.startswith("Results for:") for r in search_results[3:])
+    assert len(ddgs.calls) == 24
 
 
 @pytest.mark.asyncio
-async def test_a_later_run_calls_the_provider_again(search_down, no_http):
+async def test_a_short_job_with_optional_research_finishes_while_search_is_down(
+    search_down, no_http, clock,
+):
+    """Eight items, search down all along: every item's work is done."""
+    answer = "All steps done. Web research was skipped: web search was unavailable."
+    provider, requests = _provider(_job(8) + [_final(answer)], clock=clock)
+    tools, note = _registry()
+
+    result = await AgentRunner().run(_spec(provider, tools))
+
+    assert result.stop_reason == "completed"
+    assert result.final_content == answer
+    assert note.saved == [f"item {item} done" for item in range(8)]
+    assert len(requests) == 2 * 8 + 1
+
+
+@pytest.mark.asyncio
+async def test_a_long_job_that_keeps_searching_while_search_is_down_is_stopped(
+    search_down, no_http, clock,
+):
+    """25 items, search down all along, a search before every item's work.
+
+    The first four searches find nothing (ordinary results, which reset the
+    failing-call streak); from the fifth on, web_search answers that search is
+    unavailable, and probes that find nothing again are answered the same way.
+    Successes of other tools do not reset the failing-call streak of
+    web_search, so its 20th failure in a row (the 24th search) ends the run,
+    as 20 failing searches in a row did before this change. Items 1-23 are
+    done; the stop's report says what was not.
+    """
+    report = "Done: items 1-23. Not done: items 24-25. Web research was skipped."
+    provider, requests = _provider(_job(25), report=report, clock=clock)
+    tools, note = _registry()
+
+    result = await AgentRunner().run(_spec(provider, tools))
+
+    assert note.saved == [f"item {item} done" for item in range(23)]
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(
+        f"{_FAILING_TOOL_STOP_PREFIX}: `web_search` failed 20 times in a row"
+    )
+    assert result.final_content.endswith(report)
+    # Four empty answers, then one probe a minute: 23 steps of 30 s after the
+    # breaker opened is about 11 minutes, so 11 probes at most.
+    assert 4 < len(search_down) <= 4 + 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "ok_before_open"),
+    [(_refused, 0), (_no_results, 4)],
+    ids=["provider-failing", "provider-finding-nothing"],
+)
+async def test_a_model_that_only_searches_is_stopped_far_below_the_limit(
+    ddgs, no_http, clock, outcome, ok_before_open,
+):
+    ddgs.outcome = outcome
+    searches = [
+        _call(n, "web_search", {"query": f"python asyncio tutorial {n}"}) for n in range(199)
+    ]
+    report = "Web research was skipped: search was unavailable."
+    provider, requests = _provider(searches, report=report, clock=clock)
+    tools, _note = _registry()
+
+    result = await AgentRunner().run(_spec(provider, tools))
+
+    assert result.stop_reason == "incomplete_response"
+    assert result.final_content is not None
+    assert result.final_content.startswith(
+        f"{_FAILING_TOOL_STOP_PREFIX}: `web_search` failed 20 times in a row"
+    )
+    assert len(requests) == ok_before_open + _FAILING_TOOL_STOP_THRESHOLD + 1
+    # At most one provider call a minute once the breaker is open.
+    elapsed = len(requests) * _STEP_S
+    assert len(ddgs.calls) <= max(ok_before_open, 2) + elapsed / 60 + 1
+
+
+@pytest.mark.asyncio
+async def test_a_later_run_calls_the_provider_again(search_down, no_http, clock):
     tools, _note = _registry()
     first, _ = _provider([
-        _call(n, "web_search", {"query": f"python asyncio tutorial {n}"}) for n in range(4)
+        _call(n, "web_search", {"query": f"python asyncio tutorial {n}"}) for n in range(6)
     ] + [_final("Web research was skipped.")])
     await AgentRunner().run(_spec(first, tools))
-    assert len(search_down) == 2
+    assert len(search_down) == 4
 
     second, _ = _provider([
         _call(0, "web_search", {"query": "python asyncio tutorial"}),
@@ -318,6 +467,6 @@ async def test_a_later_run_calls_the_provider_again(search_down, no_http):
     ])
     result = await AgentRunner().run(_spec(second, tools))
 
-    assert len(search_down) == 3
+    assert len(search_down) == 5
     first_result = str(_tool_messages(result.messages)[0]["content"])
-    assert first_result.startswith("Error: web search is unavailable (DuckDuckGo")
+    assert first_result.startswith("No results for: python asyncio tutorial")

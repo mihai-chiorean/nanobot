@@ -1013,16 +1013,18 @@ def test_pinned_backend_resolves_to_duckduckgo_only_inside_ddgs():
 
 
 @pytest.mark.asyncio
-async def test_pinned_backend_refusal_surfaces_as_a_tool_error(monkeypatch):
-    """A pinned engine that refuses us must be loud, not silently empty.
+async def test_pinned_backend_empty_answer_is_no_results_that_may_mean_down(monkeypatch):
+    """ddgs's "No results found." is ambiguous, so it is reported as such.
 
     ddgs never returns an empty list — `_search_sync` raises DDGSException
-    when no engine produced results — so the "No results for:" branch is
-    unreachable and the real path is the `except`. This matters in
-    production: html.duckduckgo.com answers HTTP 202 (an anti-scraping
-    challenge) from some egress, and the honest outcome is a tool error the
-    model can report, not a quiet "nothing found" that reads like a fact
-    about the world.
+    when no engine produced results — so the real path is the `except`. With
+    one pinned engine that message covers both a page with zero matches and a
+    request html.duckduckgo.com did not answer with HTTP 200 (it answers 202,
+    an anti-scraping challenge, from some egress). Calling every such answer
+    an outage switched search off after two over-specific queries; calling it
+    a plain "nothing found" reads like a fact about the world. It is a
+    non-error "No results for:" that says search may be down, and the run's
+    search breaker counts these separately (see test_web_search_unavailable).
     """
     from ddgs.exceptions import DDGSException
 
@@ -1038,8 +1040,9 @@ async def test_pinned_backend_refusal_surfaces_as_a_tool_error(monkeypatch):
 
     result = await _tool(provider="duckduckgo").execute("anything", count=3)
 
-    assert is_tool_error_result(result)
-    assert "DuckDuckGo search failed" in result
+    assert not is_tool_error_result(result)
+    assert result.startswith("No results for: anything")
+    assert "web search may be down" in result
 
 
 # ---------------------------------------------------------------------------

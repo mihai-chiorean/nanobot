@@ -58,13 +58,31 @@ REFUSED = [
     f"https://www.startpage.com/sp/search?query={_QUERY}",
     f"https://www.mojeek.com/search?q={_QUERY}",
     f"https://www.baidu.com/s?wd={_QUERY}",
-    # Spelling variants of the same page.
+    f"https://www.baidu.com/s?word={_QUERY}",
+    # Spellings the HTTP client or the server turn into the same request.
     f"https://WWW.BING.COM//Search/?q={_QUERY}",
     f"https://www.bing.com./search?q={_QUERY}",
     f"https://www.bing.com/%73earch?q={_QUERY}",
+    f"https://www.bing.com/%53eArCh?q={_QUERY}",
+    "https://www.bing.com/./search?q=python&format=rss&first=1151",
+    "https://www.bing.com/%2E/search?q=python",
+    "https://www.bing.com/%2e%2e/search?q=python",
+    "https://www.bing.com/ignored/../search?q=python",
+    "https://www.bing.com//search?q=python",
+    "https://www\u3002bing.com/search?q=python",
+    f"https://www.bing.com/search?%71={_QUERY}",
+    # Reader proxies that would fetch a results page for us.
+    f"https://r.jina.ai/https://www.bing.com/search?q={_QUERY}",
+    f"https://r.jina.ai/www.google.com/search?q={_QUERY}",
+    f"https://r.jina.ai/https%3A%2F%2Fduckduckgo.com%2F%3Fq%3D{_QUERY}",
 ]
 
 ALLOWED = [
+    "https://www.google.com/search/howsearchworks/",
+    "https://www.bing.com/search",
+    "https://www.bing.com/search?q=",
+    "https://www.bing.com/search?form=QBLH",
+    "https://www.google.com/search/about/",
     "https://www.bing.com/webmasters/help/webmaster-guidelines-30fba23a",
     "https://duckduckgo.com/about",
     "https://duckduckgo.com/",
@@ -80,6 +98,7 @@ ALLOWED = [
     "https://google.blogspot.com/search?q=release",
     "https://example.com/search?q=python",
     "https://docs.python.org/3/search.html?q=asyncio",
+    "https://r.jina.ai/https://docs.python.org/3/library/asyncio.html",
 ]
 
 
@@ -115,9 +134,10 @@ def _assert_results_page_refusal(result, url: str, *, redirected: bool = False) 
     assert set(payload) == {"error", "url"}
     assert payload["url"] == url
     message = payload["error"]
-    lead = "this URL redirects to a" if redirected else "this URL is a"
+    lead = "this URL leads to a" if redirected else "this URL is a"
     assert message.startswith(f"Not fetched: {lead} ")
-    assert "web_fetch does not open search engine results pages" in message
+    assert "web_fetch does not open search engine results pages." in message
+    assert "nobody configured" not in message
     assert "Use web_search to search the web." in message
     assert (
         "If web_search is failing, web search is unavailable in this run: continue "
@@ -220,7 +240,7 @@ async def test_the_readability_path_refuses_the_redirect_too(monkeypatch):
 
     assert response is None
     assert error is not None
-    assert error.startswith("Not fetched: this URL redirects to a Bing search results page.")
+    assert error.startswith("Not fetched: this URL leads to a Bing search results page.")
     assert [request.url.host for request in seen] == ["short.example.org"]
 
 
@@ -243,3 +263,36 @@ async def test_a_redirect_to_an_ordinary_page_on_a_search_host_is_followed(monke
     assert not is_tool_error_result(result)
     assert json.loads(result)["finalUrl"] == target
     assert "www.bing.com" in [request.url.host for request in seen]
+
+
+@pytest.mark.asyncio
+async def test_a_results_page_reached_through_jina_is_refused_and_not_returned(monkeypatch):
+    """Jina may follow a redirect the local preflight never saw.
+
+    The page answers the local preflight with HTTP 200, but Jina reports that
+    it ended on a Bing results page. That request has already happened; the
+    run must get a refused failure, not the results to loop on.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "r.jina.ai":
+            return httpx.Response(
+                200,
+                json={"data": {
+                    "url": _RESULTS_PAGE,
+                    "title": "python asyncio tutorial - Search",
+                    "content": "1. A result\n2. Another result",
+                }},
+                request=request,
+            )
+        return httpx.Response(200, text="<html><body>hello</body></html>", request=request)
+
+    seen = _mock_web(monkeypatch, handler)
+    url = "https://short.example.org/r/abc"
+
+    with patch("nanobot.security.network.socket.getaddrinfo", _resolve_public):
+        result = await WebFetchTool(config=WebFetchConfig(use_jina_reader=True)).execute(url=url)
+
+    _assert_results_page_refusal(result, url, redirected=True)
+    assert "Another result" not in result
+    assert "r.jina.ai" in [request.url.host for request in seen]

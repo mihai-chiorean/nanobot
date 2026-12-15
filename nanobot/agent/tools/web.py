@@ -11,7 +11,7 @@ import os
 import re
 from collections.abc import Callable
 from typing import Any, cast
-from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
 
 import httpx
 from loguru import logger
@@ -25,7 +25,10 @@ from nanobot.agent.tools.schema import (
     StringSchema,
     tool_parameters_schema,
 )
-from nanobot.agent.tools.search_unavailable import search_unavailable_error
+from nanobot.agent.tools.search_unavailable import (
+    no_results_maybe_down,
+    search_unavailable_error,
+)
 from nanobot.config_base import Base
 from nanobot.utils.helpers import build_image_content_blocks
 
@@ -216,46 +219,54 @@ def _redact_url_for_log(url: str) -> str:
 
 
 # web_fetch does not open the results pages of general web search engines.
-# web_search is the one configured way to search, and it is pinned to a single
-# engine on purpose (see _DDGS_TEXT_BACKEND): our queries are synthesised from
-# private conversations. A results-page URL carries the query, so fetching
-# bing.com/search?q=... discloses it to an engine nobody configured, the same
-# disclosure the pin exists to prevent. It is also how a run loops when search
-# is down: a scheduled run whose web_search kept failing fetched 165 results
-# pages with a new query each time, all HTTP 200, until the step limit.
+# web_search is the one way to search, and it is pinned to a single engine on
+# purpose (see _DDGS_TEXT_BACKEND): our queries are synthesised from private
+# conversations. A results-page URL carries the query, so fetching
+# bing.com/search?q=... hands it to whichever engine the model picked. It is
+# also how a run loops when search is down: a scheduled run whose web_search
+# kept failing fetched 165 results pages with a new query each time, all HTTP
+# 200, until the step limit.
 #
-# Each engine names its hosts and the paths on them that serve results, so
-# ordinary pages on the same hosts (help, policies, webmaster tools) still
-# work. A path matches itself and anything below it. "query_paths" are paths
-# that are a results page only when the URL carries a query parameter (the
-# home page with ?q=...). An empty "paths" with no "query_paths" means every
-# page on those hosts is a results page. "brand_hosts" match the brand on any
-# country domain (google.co.uk, yandex.com.tr).
+# A results page is one of an engine's results paths (exact, after the
+# normalization below) with a non-empty query parameter of that engine. So
+# google.com/search/howsearchworks/ and a bare bing.com/search are ordinary
+# pages, and google.com/search?q=... is not. "brand_hosts" match the brand on
+# any country domain (google.co.uk, yandex.com.tr); "subdomains" also matches
+# hosts below the listed ones (uk.search.yahoo.com).
+#
+# Entries with "wrapper" are reader proxies that fetch the URL written in
+# their path (r.jina.ai/https://...). Their inner URL is classified instead;
+# r.jina.ai is the reader web_fetch itself uses.
 _SEARCH_RESULTS_PAGES: tuple[dict[str, Any], ...] = (
     {"engine": "Google", "brand_hosts": ("google",),
-     "paths": ("/search",), "query_paths": ("/", "/webhp")},
+     "paths": ("/search", "/", "/webhp"), "params": ("q",)},
     {"engine": "Google News", "hosts": ("news.google.com",),
-     "paths": ("/search", "/rss/search")},
+     "paths": ("/search", "/rss/search"), "params": ("q",)},
     {"engine": "Bing", "hosts": ("bing.com", "cn.bing.com"),
-     "paths": ("/search", "/news/search", "/images/search", "/videos/search")},
+     "paths": ("/search", "/news/search", "/images/search", "/videos/search"),
+     "params": ("q",)},
     {"engine": "DuckDuckGo", "hosts": ("duckduckgo.com",),
-     "paths": ("/html", "/lite"), "query_paths": ("/",)},
+     "paths": ("/", "/html", "/lite"), "params": ("q",)},
     {"engine": "DuckDuckGo", "hosts": ("html.duckduckgo.com", "lite.duckduckgo.com"),
-     "paths": ()},
+     "paths": ("/", "/html", "/lite"), "params": ("q",)},
     {"engine": "Brave Search", "hosts": ("search.brave.com",),
-     "paths": ("/search", "/news", "/images", "/videos"), "query_paths": ("/",)},
+     "paths": ("/", "/search", "/news", "/images", "/videos"), "params": ("q",)},
     {"engine": "Ecosia", "hosts": ("ecosia.org",),
-     "paths": ("/search", "/news", "/images", "/videos")},
+     "paths": ("/search", "/news", "/images", "/videos"), "params": ("q",)},
     {"engine": "Yahoo", "hosts": ("search.yahoo.com",), "subdomains": True,
-     "paths": ("/search",)},
+     "paths": ("/search",), "params": ("p",)},
     {"engine": "Yandex", "brand_hosts": ("yandex",), "hosts": ("ya.ru",),
-     "paths": ("/search",)},
+     "paths": ("/search",), "params": ("text",)},
     {"engine": "Startpage", "hosts": ("startpage.com",),
-     "paths": ("/search", "/do/search", "/do/dsearch", "/sp/search")},
-    {"engine": "Mojeek", "hosts": ("mojeek.com",), "paths": ("/search",)},
-    {"engine": "Baidu", "hosts": ("baidu.com", "m.baidu.com"), "paths": ("/s", "/baidu")},
+     "paths": ("/search", "/do/search", "/do/dsearch", "/sp/search"),
+     "params": ("q", "query")},
+    {"engine": "Mojeek", "hosts": ("mojeek.com",), "paths": ("/search",), "params": ("q",)},
+    {"engine": "Baidu", "hosts": ("baidu.com", "m.baidu.com"),
+     "paths": ("/s", "/baidu"), "params": ("wd", "word")},
+    {"wrapper": True, "hosts": ("r.jina.ai",)},
 )
-_SEARCH_QUERY_PARAMS = frozenset({"q", "p", "text", "query", "wd"})
+# A reader proxy can wrap another reader proxy; deeper nesting is not unwrapped.
+_MAX_WRAPPER_DEPTH = 3
 _RESULTS_PAGE_REFUSAL = "Not fetched:"
 
 
@@ -266,62 +277,86 @@ def _is_country_domain(labels: list[str]) -> bool:
     )
 
 
-def _search_engine_host(host: str, engine: dict[str, Any]) -> bool:
-    if host in engine.get("hosts", ()):
+def _matches_host(host: str, entry: dict[str, Any]) -> bool:
+    if host in entry.get("hosts", ()):
         return True
-    if engine.get("subdomains") and any(
-        host.endswith(f".{parent}") for parent in engine.get("hosts", ())
+    if entry.get("subdomains") and any(
+        host.endswith(f".{parent}") for parent in entry.get("hosts", ())
     ):
         return True
     labels = host.split(".")
-    return labels[0] in engine.get("brand_hosts", ()) and _is_country_domain(labels[1:])
+    return labels[0] in entry.get("brand_hosts", ()) and _is_country_domain(labels[1:])
 
 
-def _search_results_engine(url: str) -> str | None:
-    """The engine whose results page *url* is, or None for any other page."""
+def _remove_dot_segments(segments: list[str]) -> list[str]:
+    """RFC 3986 dot-segment removal; empty segments are dropped as well."""
+    out: list[str] = []
+    for segment in segments:
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(segment)
+    return out
+
+
+def _search_results_engine(url: str, _depth: int = 0) -> str | None:
+    """The engine whose results page *url* requests, or None for any other page.
+
+    The URL is classified as the HTTP client will send it, not as written:
+    ``httpx.URL`` applies IDNA to the host (``www。bing.com`` is
+    ``www.bing.com``) and removes literal dot segments (``/./search``). Servers
+    also decode percent-encoding, so the path is decoded and dot segments are
+    removed again (``/%2E/search``), empty segments are dropped
+    (``//search``), and case is ignored (``/%53eArch``).
+    """
     try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".")
-    except ValueError:
+        parsed = httpx.URL(url.strip())
+        host = parsed.host.lower().rstrip(".")
+        scheme = parsed.scheme.lower()
+        raw = parsed.raw_path.decode("ascii", "replace")
+        params = parsed.params.multi_items()
+    except Exception:
         return None
-    if parts.scheme.lower() not in ("http", "https") or not host:
+    if scheme not in ("http", "https") or not host:
         return None
     host = host.removeprefix("www.")
-    # Yahoo puts tracking parameters after a semicolon (/search;_ylt=...);
-    # empty segments and a trailing slash do not change the page.
-    raw_path = unquote(parts.path).split(";", 1)[0].lower()
-    path = "/" + "/".join(segment for segment in raw_path.split("/") if segment)
-    has_query = any(
-        name.strip().lower() in _SEARCH_QUERY_PARAMS
-        for name, _value in parse_qsl(parts.query, keep_blank_values=True)
-    )
-    for engine in _SEARCH_RESULTS_PAGES:
-        if not _search_engine_host(host, engine):
+    raw_path = raw.split("?", 1)[0]
+    for entry in _SEARCH_RESULTS_PAGES:
+        if not entry.get("wrapper") or not _matches_host(host, entry):
             continue
-        paths: tuple[str, ...] = engine["paths"]
-        query_paths: tuple[str, ...] = engine.get("query_paths", ())
-        if not paths and not query_paths:
-            return engine["engine"]
-        if any(path == p or path.startswith(f"{p}/") for p in paths):
-            return engine["engine"]
-        if has_query and path in query_paths:
-            return engine["engine"]
+        if _depth >= _MAX_WRAPPER_DEPTH:
+            return None
+        inner = unquote(raw.removeprefix("/"))
+        if not inner.lower().startswith(("http://", "https://")):
+            inner = f"https://{inner}"
+        return _search_results_engine(inner, _depth + 1)
+    # Yahoo puts tracking parameters after a semicolon (/search;_ylt=...).
+    decoded = unquote(raw_path).split(";", 1)[0].lower()
+    path = "/" + "/".join(_remove_dot_segments(decoded.split("/")))
+    queried = {name.strip().lower() for name, value in params if value.strip()}
+    for entry in _SEARCH_RESULTS_PAGES:
+        if entry.get("wrapper") or not _matches_host(host, entry):
+            continue
+        if path in entry["paths"] and queried.intersection(entry["params"]):
+            return entry["engine"]
     return None
 
 
 def _search_results_refusal(engine: str, *, redirected: bool) -> str:
     """Why a results page is not fetched, and what to do instead."""
     what = (
-        f"this URL redirects to a {engine} search results page"
+        f"this URL leads to a {engine} search results page"
         if redirected
         else f"this URL is a {engine} search results page"
     )
     return (
-        f"{_RESULTS_PAGE_REFUSAL} {what}. web_fetch does not open search engine results pages, "
-        "because that sends the query to a search engine nobody configured. Use "
-        "web_search to search the web. If web_search is failing, web search is "
-        "unavailable in this run: continue the task without it and say in your "
-        "answer that web research was skipped."
+        f"{_RESULTS_PAGE_REFUSAL} {what}. web_fetch does not open search engine "
+        "results pages. Use web_search to search the web. If web_search is "
+        "failing, web search is unavailable in this run: continue the task "
+        "without it and say in your answer that web research was skipped."
     )
 
 
@@ -329,6 +364,7 @@ def _redirect_refusal(next_url: str) -> str | None:
     """The refusal for a redirect hop that lands on a search results page."""
     engine = _search_results_engine(next_url)
     return None if engine is None else _search_results_refusal(engine, redirected=True)
+
 
 
 async def _get_with_safe_redirects(
@@ -593,18 +629,23 @@ def _format_results(query: str, items: list[dict[str, Any]], n: int) -> str:
     return "\n".join(lines)
 
 
-def _describe_ddgs_failure(exc: BaseException) -> str:
-    """Say why the pinned DuckDuckGo engine gave nothing.
+# ddgs's messages for outcomes that are not provider failures. ``DDGS.text``
+# raises "query is mandatory." for an empty query before any request (the
+# only argument check on that path), and "No results found." whenever no
+# engine produced a result and none raised. With one pinned engine the second
+# covers both a results page with zero matches and a request DuckDuckGo did
+# not answer with HTTP 200 (``BaseSearchEngine.request`` returns None for a
+# 202 challenge or a 403): ddgs cannot tell them apart, so neither can we.
+_DDGS_QUERY_REQUIRED = "query is mandatory"
+_DDGS_NO_RESULTS = "no results found"
 
-    ddgs never returns an empty list. ``DDGS._search_sync`` raises
-    ``DDGSException("No results found.")`` whenever no engine produced a result
-    and none raised, and an engine produces nothing both when its page parses
-    to zero results and when the request was not answered with HTTP 200
-    (``BaseSearchEngine.request`` returns None for a 202 challenge or a 403).
-    With one pinned engine and no fan-out, that message is how a refused or
-    changed DuckDuckGo page looks, so it is reported as a failure and not as
-    "no results" for the query.
-    """
+
+def _ddgs_message(exc: BaseException) -> str:
+    return " ".join(str(exc).split()).rstrip(".").lower()
+
+
+def _describe_ddgs_failure(exc: BaseException) -> str:
+    """Say why the pinned DuckDuckGo engine failed."""
     from ddgs.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
         TimeoutException as DDGSTimeoutException,
     )
@@ -612,12 +653,6 @@ def _describe_ddgs_failure(exc: BaseException) -> str:
     if isinstance(exc, (TimeoutError, DDGSTimeoutException)):
         return "timed out"
     detail = " ".join(str(exc).split())
-    if detail.rstrip(".").lower() == "no results found":
-        return (
-            "no readable results; with the single pinned engine this usually means "
-            "DuckDuckGo refused the request or changed its results page, and it does "
-            "not show that nothing matches the query"
-        )
     return detail or type(exc).__name__
 
 
@@ -796,6 +831,12 @@ class WebSearchTool(Tool):
         query_rewrite: bool | None = None,
         **kwargs: Any,
     ) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if not query.strip():
+            # Checked here for every provider: an empty query is the model's
+            # to fix and says nothing about whether search works.
+            return _SearchArgumentError.error(
+                "Error: the search query is empty. Pass the words to search for in `query`."
+            )
         result = await self._search(
             query, count, time_range, auth_level, query_rewrite, **kwargs,
         )
@@ -1385,6 +1426,14 @@ class WebSearchTool(Tool):
             ]
             return _format_results(query, items, n)
         except Exception as e:
+            message = _ddgs_message(e)
+            if message == _DDGS_NO_RESULTS:
+                # Not an outage on its own: the breaker counts these
+                # separately and needs more of them in a row.
+                logger.info("DuckDuckGo search found no results")
+                return no_results_maybe_down(query)
+            if message == _DDGS_QUERY_REQUIRED:
+                return _SearchArgumentError.error("Error: the search query is empty.")
             logger.warning("DuckDuckGo search failed: {}", e)
             return ToolResult.error(f"Error: DuckDuckGo search failed: {_describe_ddgs_failure(e)}")
 
@@ -1570,7 +1619,11 @@ class WebFetchTool(Tool):
         return result
 
     async def _fetch_jina(self, url: str, max_chars: int) -> str | None:
-        """Try fetching via Jina Reader API. Returns None on failure."""
+        """Try fetching via Jina Reader API. Returns None on failure.
+
+        Returns a refusal (a tool error) when Jina reports that it ended on a
+        search results page.
+        """
         if _url_carries_credentials(url):
             logger.debug(
                 "Skipping Jina Reader for {}: URL carries credential material",
@@ -1594,6 +1647,18 @@ class WebFetchTool(Tool):
                 r.raise_for_status()
 
             data = r.json().get("data", {})
+            final_url = data.get("url")
+            engine = (
+                _search_results_engine(final_url) if isinstance(final_url, str) else None
+            )
+            if engine is not None:
+                # Jina followed a redirect of its own to a results page. That
+                # request has already happened and cannot be taken back; what
+                # matters now is that the run sees a refused, counted failure
+                # and no results-page content to loop on.
+                return _fetch_error(
+                    url, _search_results_refusal(engine, redirected=True), retry_hint=False,
+                )
             title = data.get("title", "")
             text = data.get("content", "")
             if not text:

@@ -283,14 +283,15 @@ async def _execute_tool_call(
     executed_arguments: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], BaseException | None]:
     # Once web_search has failed repeatedly in this run, answer it without
-    # calling the provider: search is down, and every further attempt only
-    # spends a step (and a provider timeout) on the same failure.
+    # calling the provider (apart from an occasional probe): search is down,
+    # and every further attempt only spends a step and a provider timeout on
+    # the same failure.
     unavailable = search_breaker_answer(tool_call.name, external_lookup_counts)
     if unavailable is not None:
         event = {
             "name": tool_call.name,
             "status": "error",
-            "detail": "web search unavailable for the rest of this run",
+            "detail": "web search unavailable in this run",
         }
         return unavailable, event, None
     outcome = await _execute_one_tool_call(
@@ -303,9 +304,18 @@ async def _execute_tool_call(
         read_results,
         executed_arguments,
     )
-    record_search_outcome(
+    replacement = record_search_outcome(
         tool_call.name, outcome[0], outcome[1].get("status"), external_lookup_counts,
     )
+    if replacement is not None:
+        # A probe that failed or found nothing again: answered like the
+        # breaker's own answers, as a failure.
+        event = {
+            **outcome[1],
+            "status": "error",
+            "detail": "web search unavailable in this run",
+        }
+        return replacement, event, outcome[2]
     return outcome
 
 

@@ -1,14 +1,20 @@
-"""A failed web_search says search is unavailable, and stops being retried.
+"""A failed web_search says search is unavailable, and stops hammering the provider.
 
 A scheduled run's web_search failed seven times in a row, each answered with
 the provider's error and the runtime's generic "try a different approach"
 hint. The model took the hint and fetched search-engine results pages
 instead, until the step limit.
 
-Now every provider failure says that web search is unavailable, not to
-rephrase or go through web_fetch, and to carry on without web research. After
-two provider failures in a row in one run, further web_search calls in that
-run are answered at once without calling the provider. A new run tries again.
+Now a provider failure says that web search is unavailable, not to rephrase
+or go through web_fetch, and to carry on without web research. ddgs's
+"No results found." is ambiguous (a page with zero matches, or a request
+DuckDuckGo did not answer), so on its own it stays a normal "no results".
+
+Within one run a breaker opens after 2 hard failures in a row, or after 4
+ambiguous empty answers in a row, with no success in between. While open,
+web_search answers without calling the provider, except for one probe once
+60 seconds have passed since the last real call; a probe that succeeds
+closes it. A new run starts closed.
 """
 
 from __future__ import annotations
@@ -28,17 +34,37 @@ _GUIDANCE = (
     "results pages with web_fetch. Continue the task without web research and say "
     "in your answer that web research was skipped."
 )
-_RUN_ANSWER = (
-    "Error: web search is unavailable for the rest of this run: it failed 2 times "
-    "in a row, so web_search no longer contacts the search provider in this run. "
-    "Do not call web_search again in this run, and do not open search-engine "
-    "results pages with web_fetch. Continue the task without web research and say "
-    "in your answer that web research was skipped."
+_OPEN_TAIL = (
+    "web_search now answers without contacting the provider, apart from a check at "
+    "most once a minute. Do not call web_search again in this run, and do not open "
+    "search-engine results pages with web_fetch. Continue the task without web "
+    "research and say in your answer that web research was skipped."
 )
+_OPEN_AFTER_FAILURES = (
+    "Error: web search is unavailable in this run: the search provider failed 2 "
+    "times in a row. " + _OPEN_TAIL
+)
+_NO_RESULTS_NOTE = "If every search in this run returns nothing, web search may be down."
 _RETRY_HINT = "[Analyze the error above and try a different approach.]"
-# Pinned here, not imported: the number of provider calls is the behaviour
-# under test.
-_SEARCH_FAILURE_LIMIT = 2
+# Pinned here, not imported: the thresholds are the behaviour under test.
+_HARD_FAILURE_LIMIT = 2
+_NO_RESULTS_LIMIT = 4
+_PROBE_INTERVAL_S = 60.0
+_HIT = [{"title": "Asyncio docs", "href": "https://docs.python.org/3/library/asyncio.html", "body": "asyncio"}]
+
+
+def _no_results():
+    """What ddgs really does when no engine produced a result: it raises."""
+    from ddgs.exceptions import DDGSException
+
+    return DDGSException("No results found.")
+
+
+def _refused():
+    """A hard failure: the request itself failed."""
+    from ddgs.exceptions import DDGSException
+
+    return DDGSException("https://html.duckduckgo.com/html/ 403 Forbidden")
 
 
 class _ScriptedDDGS:
@@ -46,30 +72,46 @@ class _ScriptedDDGS:
 
     calls: list[str] = []
     script: list[object] = []
+    default: object = None
 
     def __init__(self, *args, **kwargs):
         pass
 
     def text(self, query, **kwargs):
         assert kwargs.get("backend") == "duckduckgo"
+        if not query:
+            # ddgs's own check, before any request.
+            from ddgs.exceptions import DDGSException
+
+            raise DDGSException("query is mandatory.")
         type(self).calls.append(query)
         outcome = type(self).script.pop(0) if type(self).script else type(self).default
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
-    default: object = None
-
 
 @pytest.fixture
 def ddgs(monkeypatch):
-    from ddgs.exceptions import DDGSException
-
     _ScriptedDDGS.calls = []
     _ScriptedDDGS.script = []
-    _ScriptedDDGS.default = DDGSException("No results found.")
+    _ScriptedDDGS.default = _refused()
     monkeypatch.setattr("ddgs.DDGS", _ScriptedDDGS)
     return _ScriptedDDGS
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The breaker's clock, frozen until a test moves it."""
+    now = {"t": 1_000.0}
+    try:
+        from nanobot.agent.tools import search_unavailable
+    except ImportError:
+        # Without the breaker there is no clock to replace; the tests then
+        # fail on what they assert, which is how they show the change matters.
+        return now
+    monkeypatch.setattr(search_unavailable, "_monotonic", lambda: now["t"], raising=False)
+    return now
 
 
 def _ddg_tool() -> WebSearchTool:
@@ -77,17 +119,25 @@ def _ddg_tool() -> WebSearchTool:
 
 
 @pytest.mark.asyncio
-async def test_ddgs_no_results_found_says_search_is_unavailable(ddgs):
-    """ddgs's "No results found." from the one pinned engine is a failure."""
+async def test_ddgs_no_results_found_is_a_plain_no_results_with_a_hint(ddgs):
+    """Ambiguous on its own: zero matches and a refused request look the same."""
+    ddgs.script = [_no_results()]
+
+    result = await _ddg_tool().execute("python asyncio tutorial", count=3)
+
+    assert not is_tool_error_result(result)
+    assert result == f"No results for: python asyncio tutorial\n\n{_NO_RESULTS_NOTE}"
+
+
+@pytest.mark.asyncio
+async def test_a_ddgs_failure_says_search_is_unavailable(ddgs):
     result = await _ddg_tool().execute("python asyncio tutorial", count=3)
 
     assert is_tool_error_result(result)
     assert result.retry_hint is False
     assert result == (
-        "Error: web search is unavailable (DuckDuckGo search failed: no readable "
-        "results; with the single pinned engine this usually means DuckDuckGo refused "
-        "the request or changed its results page, and it does not show that nothing "
-        "matches the query). " + _GUIDANCE
+        "Error: web search is unavailable (DuckDuckGo search failed: "
+        "https://html.duckduckgo.com/html/ 403 Forbidden). " + _GUIDANCE
     )
 
 
@@ -123,7 +173,7 @@ async def test_an_http_provider_failure_gets_the_same_guidance(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_genuine_empty_result_is_not_an_error(monkeypatch, ddgs):
+async def test_a_structured_empty_result_is_a_plain_no_results(monkeypatch):
     async def empty(self, url, **kw):
         response = httpx.Response(200, json={"web": {"results": []}})
         response._request = httpx.Request("GET", url)
@@ -131,15 +181,35 @@ async def test_a_genuine_empty_result_is_not_an_error(monkeypatch, ddgs):
 
     monkeypatch.setattr(httpx.AsyncClient, "get", empty)
     brave = WebSearchTool(config=WebSearchConfig(provider="brave", api_key="key"))
+
     result = await brave.execute(query="python asyncio tutorial")
+
     assert result == "No results for: python asyncio tutorial"
     assert not is_tool_error_result(result)
 
-    # An empty list from ddgs (it raises instead today) is not a failure either.
-    ddgs.script = [[]]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["", "   "])
+async def test_an_empty_query_is_an_argument_error_and_reaches_no_provider(ddgs, query):
+    result = await _ddg_tool().execute(query)
+
+    assert is_tool_error_result(result)
+    assert result.startswith("Error: the search query is empty.")
+    assert "unavailable" not in result
+    assert ddgs.calls == []
+
+
+@pytest.mark.asyncio
+async def test_ddgs_query_is_mandatory_is_an_argument_error(ddgs):
+    """ddgs's local check, if it ever sees a query this tool let through."""
+    from ddgs.exceptions import DDGSException
+
+    ddgs.script = [DDGSException("query is mandatory.")]
+
     result = await _ddg_tool().execute("python asyncio tutorial")
-    assert result == "No results for: python asyncio tutorial"
-    assert not is_tool_error_result(result)
+
+    assert result == "Error: the search query is empty."
+    assert "unavailable" not in result
 
 
 @pytest.mark.asyncio
@@ -153,19 +223,23 @@ async def test_an_argument_error_is_not_reported_as_search_down():
     assert "unavailable" not in result
 
 
-def _search_registry() -> ToolRegistry:
+def _registry(tool: WebSearchTool | None = None) -> ToolRegistry:
     tools = ToolRegistry()
-    tools.register(_ddg_tool())
+    tools.register(tool or _ddg_tool())
     return tools
 
 
-async def _run_searches(tools, queries, counts):
+async def _run_searches(tools, queries, counts, arguments=None):
     """One model reply per query, through the runner's execution path."""
     results, events = [], []
     for index, query in enumerate(queries):
         batch_results, batch_events, fatal = await execute_tool_calls(
             tools,
-            [ToolCallRequest(id=f"s{index}", name="web_search", arguments={"query": query})],
+            [ToolCallRequest(
+                id=f"s{index}",
+                name="web_search",
+                arguments={"query": query, **(arguments or {})},
+            )],
             concurrent=False,
             external_lookup_counts=counts,
             workspace_violation_counts={},
@@ -178,33 +252,126 @@ async def _run_searches(tools, queries, counts):
     return results, events
 
 
-_QUERIES = [f"python asyncio tutorial part {n}" for n in range(1, 7)]
+_QUERIES = [f"python asyncio tutorial part {n}" for n in range(1, 9)]
 
 
 @pytest.mark.asyncio
-async def test_after_two_failures_the_provider_is_not_called_again_in_the_run(ddgs):
-    counts: dict[str, int] = {}
+async def test_after_two_hard_failures_the_provider_is_not_called_again(ddgs, clock):
+    results, events = await _run_searches(_registry(), _QUERIES[:6], {})
 
-    results, events = await _run_searches(_search_registry(), _QUERIES, counts)
-
-    assert len(ddgs.calls) == _SEARCH_FAILURE_LIMIT
-    assert ddgs.calls == _QUERIES[:2]
+    assert ddgs.calls == _QUERIES[:_HARD_FAILURE_LIMIT]
     for result in results[:2]:
         assert result.startswith("Error: web search is unavailable (DuckDuckGo")
         assert _RETRY_HINT not in result
-    for result in results[2:]:
-        assert result == _RUN_ANSWER
-    assert [event["status"] for event in events] == ["error"] * len(_QUERIES)
-    assert events[-1]["detail"] == "web search unavailable for the rest of this run"
+    assert results[2:] == [_OPEN_AFTER_FAILURES] * 4
+    assert [event["status"] for event in events] == ["error"] * 6
+    assert events[-1]["detail"] == "web search unavailable in this run"
 
 
 @pytest.mark.asyncio
-async def test_a_later_run_tries_the_provider_again(ddgs):
-    tools = _search_registry()
-    await _run_searches(tools, _QUERIES, {})
+async def test_two_queries_with_no_results_do_not_switch_search_off(ddgs, clock):
+    """Two over-specific queries find nothing; a broader third one still runs."""
+    ddgs.script = [_no_results(), _no_results(), _HIT]
+
+    results, events = await _run_searches(_registry(), _QUERIES[:3], {})
+
+    assert ddgs.calls == _QUERIES[:3]
+    assert [event["status"] for event in events] == ["ok", "ok", "ok"]
+    assert results[2].startswith("Results for: python asyncio tutorial part 3")
+
+
+@pytest.mark.asyncio
+async def test_four_empty_answers_in_a_row_open_the_breaker(ddgs, clock):
+    ddgs.default = _no_results()
+
+    results, events = await _run_searches(_registry(), _QUERIES[:7], {})
+
+    assert ddgs.calls == _QUERIES[:_NO_RESULTS_LIMIT]
+    assert all(r.endswith(_NO_RESULTS_NOTE) for r in results[:4])
+    assert [event["status"] for event in events] == ["ok"] * 4 + ["error"] * 3
+    assert results[4] == (
+        "Error: web search is unavailable in this run: the search provider returned "
+        "nothing for 4 different searches in a row. " + _OPEN_TAIL
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_success_resets_both_counts(ddgs, clock):
+    ddgs.script = [
+        _refused(), _no_results(), _no_results(), _no_results(), _HIT,
+        _refused(), _no_results(), _no_results(), _no_results(), _HIT,
+    ]
+
+    _results, events = await _run_searches(_registry(), [f"q {n}" for n in range(10)], {})
+
+    assert len(ddgs.calls) == 10
+    assert events[4]["status"] == "ok" and events[9]["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_probe_goes_through_after_a_minute_and_a_success_closes(ddgs, clock):
+    counts: dict[str, int] = {}
+    tools = _registry()
+    await _run_searches(tools, _QUERIES[:2], counts)  # two failures: open
     assert len(ddgs.calls) == 2
 
-    ddgs.script = [[{"title": "Asyncio docs", "href": "https://docs.python.org/3/library/asyncio.html", "body": "asyncio"}]]
+    clock["t"] += _PROBE_INTERVAL_S - 1
+    results, _ = await _run_searches(tools, ["too early"], counts)
+    assert len(ddgs.calls) == 2
+    assert results[0] == _OPEN_AFTER_FAILURES
+
+    clock["t"] += 1
+    ddgs.script = [_HIT, _HIT]
+    results, events = await _run_searches(tools, ["probe", "after the probe"], counts)
+    assert ddgs.calls[2:] == ["probe", "after the probe"]
+    assert [event["status"] for event in events] == ["ok", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_is_answered_as_unavailable_and_waits_another_minute(
+    ddgs, clock,
+):
+    counts: dict[str, int] = {}
+    tools = _registry()
+    await _run_searches(tools, _QUERIES[:2], counts)
+
+    clock["t"] += _PROBE_INTERVAL_S
+    results, events = await _run_searches(tools, ["probe", "right after"], counts)
+
+    assert ddgs.calls[2:] == ["probe"]
+    assert events[0]["status"] == "error"
+    assert results[0] == (
+        "Error: web search is unavailable in this run: the search provider failed 3 "
+        "times in a row. " + _OPEN_TAIL
+    )
+    assert results[1].startswith("Error: web search is unavailable in this run")
+
+
+@pytest.mark.asyncio
+async def test_an_empty_probe_while_open_is_answered_as_unavailable(ddgs, clock):
+    ddgs.default = _no_results()
+    counts: dict[str, int] = {}
+    tools = _registry()
+    await _run_searches(tools, _QUERIES[:4], counts)
+
+    clock["t"] += _PROBE_INTERVAL_S
+    results, events = await _run_searches(tools, ["probe"], counts)
+
+    assert ddgs.calls[-1] == "probe"
+    assert events[0]["status"] == "error"
+    assert results[0].startswith(
+        "Error: web search is unavailable in this run: the search provider returned "
+        "nothing for 5 different searches in a row."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_later_run_tries_the_provider_again(ddgs, clock):
+    tools = _registry()
+    await _run_searches(tools, _QUERIES[:4], {})
+    assert len(ddgs.calls) == 2
+
+    ddgs.script = [_HIT]
     results, events = await _run_searches(tools, ["python asyncio tutorial"], {})
 
     assert len(ddgs.calls) == 3
@@ -213,37 +380,24 @@ async def test_a_later_run_tries_the_provider_again(ddgs):
 
 
 @pytest.mark.asyncio
-async def test_a_success_between_failures_starts_the_count_again(ddgs):
-    from ddgs.exceptions import DDGSException
-
-    hit = [{"title": "Asyncio docs", "href": "https://docs.python.org/3/library/asyncio.html", "body": "asyncio"}]
-    ddgs.script = [DDGSException("No results found."), hit, DDGSException("No results found."), hit]
-
-    results, _events = await _run_searches(_search_registry(), _QUERIES[:4], {})
-
-    assert len(ddgs.calls) == 4
-    assert [result.startswith("Results for:") for result in results] == [False, True, False, True]
-
-
-@pytest.mark.asyncio
-async def test_repeated_argument_errors_do_not_open_the_breaker():
-    tools = ToolRegistry()
-    tools.register(WebSearchTool(config=WebSearchConfig(provider="volcengine", api_key="key")))
+async def test_argument_errors_do_not_open_the_breaker(ddgs, clock):
     counts: dict[str, int] = {}
+    tools = _registry()
+    await _run_searches(tools, ["", "  ", ""], counts)
+    ddgs.script = [_HIT]
 
-    for index in range(3):
-        results, _events, _fatal = await execute_tool_calls(
-            tools,
-            [ToolCallRequest(
-                id=f"v{index}",
-                name="web_search",
-                arguments={"query": f"python asyncio tutorial {index}", "timeRange": "Yesterday"},
-            )],
-            concurrent=False,
-            external_lookup_counts=counts,
-            workspace_violation_counts={},
-            hook=AgentHook(),
-            context=AgentHookContext(iteration=index, messages=[]),
+    results, _ = await _run_searches(tools, ["python asyncio tutorial"], counts)
+
+    assert ddgs.calls == ["python asyncio tutorial"]
+    assert results[0].startswith("Results for:")
+
+    volcengine = _registry(
+        WebSearchTool(config=WebSearchConfig(provider="volcengine", api_key="key"))
+    )
+    volc_counts: dict[str, int] = {}
+    for n in range(3):
+        results, _ = await _run_searches(
+            volcengine, [f"python asyncio tutorial {n}"], volc_counts, {"timeRange": "Yesterday"},
         )
         assert "timeRange must be" in results[0]
-        assert "for the rest of this run" not in results[0]
+        assert "in this run" not in results[0]
