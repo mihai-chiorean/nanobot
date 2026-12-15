@@ -111,8 +111,8 @@ async def test_brave_search_returns_clear_rate_limit_after_retries(monkeypatch):
     result = await tool.execute(query="nanobot", count=1)
 
     assert calls["n"] == 2
-    assert "Brave search rate limited" in result
-    assert "consecutive web_search" in result
+    assert result.startswith("Error: web search is unavailable (Brave search rate limited")
+    assert "Do not rephrase the query and search again" in result
 
 
 @pytest.mark.asyncio
@@ -199,7 +199,7 @@ async def test_keenable_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="keenable", api_key="bad-keen-key")
     result = await tool.execute(query="keenable")
-    assert "Error: Keenable search failed (401)" in result
+    assert result.startswith("Error: web search is unavailable (Keenable search failed (401)")
 
 
 def test_serper_without_api_key_is_treated_as_duckduckgo(monkeypatch):
@@ -271,7 +271,7 @@ async def test_serper_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="serper", api_key="bad-serper-key")
     result = await tool.execute(query="serper")
-    assert "Error: Serper search failed (403)" in result
+    assert result.startswith("Error: web search is unavailable (Serper search failed (403)")
     assert is_tool_error_result(result)
 
 
@@ -369,7 +369,7 @@ async def test_anysearch_search_http_error(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     tool = _tool(provider="anysearch", api_key="bad-anysearch-key")
     result = await tool.execute(query="anysearch")
-    assert "Error: AnySearch search failed (403)" in result
+    assert result.startswith("Error: web search is unavailable (AnySearch search failed (403)")
     assert is_tool_error_result(result)
 
 
@@ -696,7 +696,7 @@ async def test_exa_search_http_error(monkeypatch):
     tool = _tool(provider="exa", api_key="bad-exa-key")
     result = await tool.execute(query="test")
 
-    assert "Error: Exa search failed (401)" in result
+    assert result.startswith("Error: web search is unavailable (Exa search failed (401)")
 
 
 @pytest.mark.asyncio
@@ -918,8 +918,10 @@ async def test_olostep_package_missing_returns_install_hint(monkeypatch):
     tool = _tool(provider="olostep", api_key="olostep-key")
     result = await tool.execute(query="test query")
 
-    assert result == (
-        "Error: Olostep support is not installed. Run `nanobot plugins enable olostep`."
+    assert is_tool_error_result(result)
+    assert result.startswith(
+        "Error: web search is unavailable (Olostep support is not installed. "
+        "Run `nanobot plugins enable olostep`)"
     )
 
 
@@ -1011,16 +1013,18 @@ def test_pinned_backend_resolves_to_duckduckgo_only_inside_ddgs():
 
 
 @pytest.mark.asyncio
-async def test_pinned_backend_refusal_surfaces_as_a_tool_error(monkeypatch):
-    """A pinned engine that refuses us must be loud, not silently empty.
+async def test_pinned_backend_empty_answer_is_no_results_that_may_mean_down(monkeypatch):
+    """ddgs's "No results found." is ambiguous, so it is reported as such.
 
     ddgs never returns an empty list — `_search_sync` raises DDGSException
-    when no engine produced results — so the "No results for:" branch is
-    unreachable and the real path is the `except`. This matters in
-    production: html.duckduckgo.com answers HTTP 202 (an anti-scraping
-    challenge) from some egress, and the honest outcome is a tool error the
-    model can report, not a quiet "nothing found" that reads like a fact
-    about the world.
+    when no engine produced results — so the real path is the `except`. With
+    one pinned engine that message covers both a page with zero matches and a
+    request html.duckduckgo.com did not answer with HTTP 200 (it answers 202,
+    an anti-scraping challenge, from some egress). Calling every such answer
+    an outage switched search off after two over-specific queries; calling it
+    a plain "nothing found" reads like a fact about the world. It is a
+    non-error "No results for:" that says search may be down, and the run's
+    search breaker counts these separately (see test_web_search_unavailable).
     """
     from ddgs.exceptions import DDGSException
 
@@ -1036,8 +1040,9 @@ async def test_pinned_backend_refusal_surfaces_as_a_tool_error(monkeypatch):
 
     result = await _tool(provider="duckduckgo").execute("anything", count=3)
 
-    assert is_tool_error_result(result)
-    assert "DuckDuckGo search failed" in result
+    assert not is_tool_error_result(result)
+    assert result.startswith("No results for: anything")
+    assert "web search may be down" in result
 
 
 # ---------------------------------------------------------------------------

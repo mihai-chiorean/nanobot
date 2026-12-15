@@ -11,7 +11,7 @@ import os
 import re
 from collections.abc import Callable
 from typing import Any, cast
-from urllib.parse import parse_qsl, quote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
 
 import httpx
 from loguru import logger
@@ -24,6 +24,10 @@ from nanobot.agent.tools.schema import (
     IntegerSchema,
     StringSchema,
     tool_parameters_schema,
+)
+from nanobot.agent.tools.search_unavailable import (
+    no_results_maybe_down,
+    search_unavailable_error,
 )
 from nanobot.config_base import Base
 from nanobot.utils.helpers import build_image_content_blocks
@@ -214,6 +218,155 @@ def _redact_url_for_log(url: str) -> str:
         return "<redacted URL>"
 
 
+# web_fetch does not open the results pages of general web search engines.
+# web_search is the one way to search, and it is pinned to a single engine on
+# purpose (see _DDGS_TEXT_BACKEND): our queries are synthesised from private
+# conversations. A results-page URL carries the query, so fetching
+# bing.com/search?q=... hands it to whichever engine the model picked. It is
+# also how a run loops when search is down: a scheduled run whose web_search
+# kept failing fetched 165 results pages with a new query each time, all HTTP
+# 200, until the step limit.
+#
+# A results page is one of an engine's results paths (exact, after the
+# normalization below) with a non-empty query parameter of that engine. So
+# google.com/search/howsearchworks/ and a bare bing.com/search are ordinary
+# pages, and google.com/search?q=... is not. "brand_hosts" match the brand on
+# any country domain (google.co.uk, yandex.com.tr); "subdomains" also matches
+# hosts below the listed ones (uk.search.yahoo.com).
+#
+# Entries with "wrapper" are reader proxies that fetch the URL written in
+# their path (r.jina.ai/https://...). Their inner URL is classified instead;
+# r.jina.ai is the reader web_fetch itself uses.
+_SEARCH_RESULTS_PAGES: tuple[dict[str, Any], ...] = (
+    {"engine": "Google", "brand_hosts": ("google",),
+     "paths": ("/search", "/", "/webhp"), "params": ("q",)},
+    {"engine": "Google News", "hosts": ("news.google.com",),
+     "paths": ("/search", "/rss/search"), "params": ("q",)},
+    {"engine": "Bing", "hosts": ("bing.com", "cn.bing.com"),
+     "paths": ("/search", "/news/search", "/images/search", "/videos/search"),
+     "params": ("q",)},
+    {"engine": "DuckDuckGo", "hosts": ("duckduckgo.com",),
+     "paths": ("/", "/html", "/lite"), "params": ("q",)},
+    {"engine": "DuckDuckGo", "hosts": ("html.duckduckgo.com", "lite.duckduckgo.com"),
+     "paths": ("/", "/html", "/lite"), "params": ("q",)},
+    {"engine": "Brave Search", "hosts": ("search.brave.com",),
+     "paths": ("/", "/search", "/news", "/images", "/videos"), "params": ("q",)},
+    {"engine": "Ecosia", "hosts": ("ecosia.org",),
+     "paths": ("/search", "/news", "/images", "/videos"), "params": ("q",)},
+    {"engine": "Yahoo", "hosts": ("search.yahoo.com",), "subdomains": True,
+     "paths": ("/search",), "params": ("p",)},
+    {"engine": "Yandex", "brand_hosts": ("yandex",), "hosts": ("ya.ru",),
+     "paths": ("/search",), "params": ("text",)},
+    {"engine": "Startpage", "hosts": ("startpage.com",),
+     "paths": ("/search", "/do/search", "/do/dsearch", "/sp/search"),
+     "params": ("q", "query")},
+    {"engine": "Mojeek", "hosts": ("mojeek.com",), "paths": ("/search",), "params": ("q",)},
+    {"engine": "Baidu", "hosts": ("baidu.com", "m.baidu.com"),
+     "paths": ("/s", "/baidu"), "params": ("wd", "word")},
+    {"wrapper": True, "hosts": ("r.jina.ai",)},
+)
+# A reader proxy can wrap another reader proxy; deeper nesting is not unwrapped.
+_MAX_WRAPPER_DEPTH = 3
+_RESULTS_PAGE_REFUSAL = "Not fetched:"
+
+
+def _is_country_domain(labels: list[str]) -> bool:
+    """``com``, ``de``, ``co.uk``, ``com.tr``: one or two short alphabetic labels."""
+    return 1 <= len(labels) <= 2 and all(
+        label.isascii() and label.isalpha() and len(label) <= 3 for label in labels
+    )
+
+
+def _matches_host(host: str, entry: dict[str, Any]) -> bool:
+    if host in entry.get("hosts", ()):
+        return True
+    if entry.get("subdomains") and any(
+        host.endswith(f".{parent}") for parent in entry.get("hosts", ())
+    ):
+        return True
+    labels = host.split(".")
+    return labels[0] in entry.get("brand_hosts", ()) and _is_country_domain(labels[1:])
+
+
+def _remove_dot_segments(segments: list[str]) -> list[str]:
+    """RFC 3986 dot-segment removal; empty segments are dropped as well."""
+    out: list[str] = []
+    for segment in segments:
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(segment)
+    return out
+
+
+def _search_results_engine(url: str, _depth: int = 0) -> str | None:
+    """The engine whose results page *url* requests, or None for any other page.
+
+    The URL is classified as the HTTP client will send it, not as written:
+    ``httpx.URL`` applies IDNA to the host (``www。bing.com`` is
+    ``www.bing.com``) and removes literal dot segments (``/./search``). Servers
+    also decode percent-encoding, so the path is decoded and dot segments are
+    removed again (``/%2E/search``), empty segments are dropped
+    (``//search``), and case is ignored (``/%53eArch``).
+    """
+    try:
+        parsed = httpx.URL(url.strip())
+        host = parsed.host.lower().rstrip(".")
+        scheme = parsed.scheme.lower()
+        raw = parsed.raw_path.decode("ascii", "replace")
+        params = parsed.params.multi_items()
+    except Exception:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None
+    host = host.removeprefix("www.")
+    raw_path = raw.split("?", 1)[0]
+    for entry in _SEARCH_RESULTS_PAGES:
+        if not entry.get("wrapper") or not _matches_host(host, entry):
+            continue
+        if _depth >= _MAX_WRAPPER_DEPTH:
+            return None
+        inner = unquote(raw.removeprefix("/"))
+        if not inner.lower().startswith(("http://", "https://")):
+            inner = f"https://{inner}"
+        return _search_results_engine(inner, _depth + 1)
+    # Yahoo puts tracking parameters after a semicolon (/search;_ylt=...).
+    decoded = unquote(raw_path).split(";", 1)[0].lower()
+    path = "/" + "/".join(_remove_dot_segments(decoded.split("/")))
+    queried = {name.strip().lower() for name, value in params if value.strip()}
+    for entry in _SEARCH_RESULTS_PAGES:
+        if entry.get("wrapper") or not _matches_host(host, entry):
+            continue
+        if path in entry["paths"] and queried.intersection(entry["params"]):
+            return entry["engine"]
+    return None
+
+
+def _search_results_refusal(engine: str, *, redirected: bool) -> str:
+    """Why a results page is not fetched, and what to do instead."""
+    what = (
+        f"this URL leads to a {engine} search results page"
+        if redirected
+        else f"this URL is a {engine} search results page"
+    )
+    return (
+        f"{_RESULTS_PAGE_REFUSAL} {what}. web_fetch does not open search engine "
+        "results pages. Use web_search to search the web. If web_search is "
+        "failing, web search is unavailable in this run: continue the task "
+        "without it and say in your answer that web research was skipped."
+    )
+
+
+def _redirect_refusal(next_url: str) -> str | None:
+    """The refusal for a redirect hop that lands on a search results page."""
+    engine = _search_results_engine(next_url)
+    return None if engine is None else _search_results_refusal(engine, redirected=True)
+
+
+
 async def _get_with_safe_redirects(
     client: httpx.AsyncClient,
     url: str,
@@ -242,6 +395,10 @@ async def _get_with_safe_redirects(
             return response, None
 
         next_url = urljoin(str(response.url), location)
+        refusal = _redirect_refusal(next_url)
+        if refusal is not None:
+            await response.aclose()
+            return None, refusal
         is_valid, error_msg = _validate_url_safe(next_url)
         if not is_valid:
             await response.aclose()
@@ -296,6 +453,10 @@ async def _stream_with_safe_redirects(
         chain_carries_credentials = (
             chain_carries_credentials or _url_carries_credentials(next_url)
         )
+        refusal = _redirect_refusal(next_url)
+        if refusal is not None:
+            await stream.__aexit__(None, None, None)
+            return None, None, refusal, chain_carries_credentials
         is_valid, error_msg = _validate_url_safe(next_url)
         if not is_valid:
             await stream.__aexit__(None, None, None)
@@ -319,7 +480,9 @@ _GONE_STATUSES = frozenset({404, 410})
 _REFUSED_STATUSES = frozenset({401, 403, 407, 451})
 
 
-def _fetch_error(url: str, message: str, *, status: int | None = None) -> ToolResult:
+def _fetch_error(
+    url: str, message: str, *, status: int | None = None, retry_hint: bool = True,
+) -> ToolResult:
     """A failed fetch as a tool error.
 
     The JSON shape (``error``, ``url``) is the one callers already parse. The
@@ -329,7 +492,7 @@ def _fetch_error(url: str, message: str, *, status: int | None = None) -> ToolRe
     payload: dict[str, Any] = {"error": message, "url": url}
     if status is not None:
         payload["status"] = status
-    return ToolResult.error(json.dumps(payload, ensure_ascii=False))
+    return ToolResult.error(json.dumps(payload, ensure_ascii=False), retry_hint=retry_hint)
 
 
 def _describe_fetch_failure(exc: BaseException) -> tuple[str, int | None]:
@@ -466,6 +629,41 @@ def _format_results(query: str, items: list[dict[str, Any]], n: int) -> str:
     return "\n".join(lines)
 
 
+# ddgs's messages for outcomes that are not provider failures. ``DDGS.text``
+# raises "query is mandatory." for an empty query before any request (the
+# only argument check on that path), and "No results found." whenever no
+# engine produced a result and none raised. With one pinned engine the second
+# covers both a results page with zero matches and a request DuckDuckGo did
+# not answer with HTTP 200 (``BaseSearchEngine.request`` returns None for a
+# 202 challenge or a 403): ddgs cannot tell them apart, so neither can we.
+_DDGS_QUERY_REQUIRED = "query is mandatory"
+_DDGS_NO_RESULTS = "no results found"
+
+
+def _ddgs_message(exc: BaseException) -> str:
+    return " ".join(str(exc).split()).rstrip(".").lower()
+
+
+def _describe_ddgs_failure(exc: BaseException) -> str:
+    """Say why the pinned DuckDuckGo engine failed."""
+    from ddgs.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
+        TimeoutException as DDGSTimeoutException,
+    )
+
+    if isinstance(exc, (TimeoutError, DDGSTimeoutException)):
+        return "timed out"
+    detail = " ".join(str(exc).split())
+    return detail or type(exc).__name__
+
+
+class _SearchArgumentError(ToolResult):
+    """A web_search error caused by the call's arguments, not by the provider.
+
+    It says nothing about whether search works, so it neither gets the
+    "search is unavailable" text nor counts toward the run's search breaker.
+    """
+
+
 def _normalize_volcengine_time_range(value: Any) -> str | None:
     if value is None:
         return None
@@ -521,7 +719,7 @@ class WebSearchTool(Tool):
         "releases. Start here for anything that isn't in the user's own accounts. "
         "Returns titles, URLs and snippets (count defaults to 5, max 10); snippets aren't "
         "live quotes, so use web_fetch on a result to confirm. Some providers support "
-        "timeRange, authLevel and queryRewrite."
+        "timeRange, authLevel and queryRewrite. If it fails, carry on without web research."
     )
 
     config_key = "web"
@@ -633,6 +831,35 @@ class WebSearchTool(Tool):
         query_rewrite: bool | None = None,
         **kwargs: Any,
     ) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if not query.strip():
+            # Checked here for every provider: an empty query is the model's
+            # to fix and says nothing about whether search works.
+            return _SearchArgumentError.error(
+                "Error: the search query is empty. Pass the words to search for in `query`."
+            )
+        result = await self._search(
+            query, count, time_range, auth_level, query_rewrite, **kwargs,
+        )
+        if (
+            isinstance(result, ToolResult)
+            and result.is_error
+            and not isinstance(result, _SearchArgumentError)
+        ):
+            # Every provider failure says the same thing about what to do next:
+            # search is down for this run, so do not rephrase, do not go
+            # through web_fetch, and finish the task without it.
+            return search_unavailable_error(result.removeprefix("Error:").strip())
+        return result
+
+    async def _search(
+        self,
+        query: str,
+        count: int | None,
+        time_range: str | None,
+        auth_level: int | None,
+        query_rewrite: bool | None,
+        **kwargs: Any,
+    ) -> str:
         self._refresh_config()
         provider = self.config.provider.strip().lower() or "brave"
         n = min(max(count or self.config.max_results, 1), 10)
@@ -773,8 +1000,7 @@ class WebSearchTool(Tool):
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
                 return ToolResult.error(
-                    "Error: Brave search rate limited after retry. "
-                    "Retry later or reduce consecutive web_search calls."
+                    "Error: Brave search rate limited after retry."
                 )
             return ToolResult.error(f"Error: {e}")
         except Exception as e:
@@ -831,7 +1057,7 @@ class WebSearchTool(Tool):
             return _format_results(query, items, n)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                return ToolResult.error("Error: Keenable search rate limited. Try again later or reduce search frequency.")
+                return ToolResult.error("Error: Keenable search rate limited.")
             return ToolResult.error(f"Error: Keenable search failed ({e.response.status_code}): {e}")
         except Exception as e:
             return ToolResult.error(f"Error: Keenable search failed: {e}")
@@ -960,7 +1186,7 @@ class WebSearchTool(Tool):
             return _format_results(query, items, n)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                return ToolResult.error("Error: Exa search rate limited. Try again later or reduce search frequency.")
+                return ToolResult.error("Error: Exa search rate limited.")
             return ToolResult.error(f"Error: Exa search failed ({e.response.status_code}): {e}")
         except Exception as e:
             return ToolResult.error(f"Error: Exa search failed: {e}")
@@ -1000,7 +1226,7 @@ class WebSearchTool(Tool):
             return _format_results(query, items, n)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                return ToolResult.error("Error: Serper search rate limited. Try again later or reduce search frequency.")
+                return ToolResult.error("Error: Serper search rate limited.")
             return ToolResult.error(f"Error: Serper search failed ({e.response.status_code}): {e}")
         except Exception as e:
             return ToolResult.error(f"Error: Serper search failed: {e}")
@@ -1044,7 +1270,7 @@ class WebSearchTool(Tool):
             return _format_results(query, items, n)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                return ToolResult.error("Error: AnySearch search rate limited. Try again later or reduce search frequency.")
+                return ToolResult.error("Error: AnySearch search rate limited.")
             return ToolResult.error(f"Error: AnySearch search failed ({e.response.status_code}): {e}")
         except Exception as e:
             return ToolResult.error(f"Error: AnySearch search failed: {e}")
@@ -1071,7 +1297,7 @@ class WebSearchTool(Tool):
             normalized_time_range = _normalize_volcengine_time_range(time_range) if time_range else None
             normalized_auth_level = _normalize_volcengine_auth_level(auth_level) if auth_level is not None else None
         except ValueError as e:
-            return ToolResult.error(f"Error: {e}")
+            return _SearchArgumentError.error(f"Error: {e}")
 
         body: dict[str, Any] = {
             "Query": query,
@@ -1104,7 +1330,7 @@ class WebSearchTool(Tool):
             data = cast(dict[str, Any], r.json())
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                return ToolResult.error("Error: Volcengine search rate limited. Try again later or reduce search frequency.")
+                return ToolResult.error("Error: Volcengine search rate limited.")
             return ToolResult.error(f"Error: Volcengine search failed ({e.response.status_code}): {e}")
         except Exception as e:
             return ToolResult.error(f"Error: Volcengine search failed: {e}")
@@ -1173,7 +1399,7 @@ class WebSearchTool(Tool):
             backend = _resolve_ddgs_text_backend()
         except SearchBackendUnavailableError as e:
             logger.error("DuckDuckGo search refused: {}", e)
-            return ToolResult.error(f"Error: DuckDuckGo search refused ({e})")
+            return ToolResult.error(f"Error: DuckDuckGo search refused: {e}")
 
         try:
             # Note: duckduckgo_search is synchronous and does its own requests
@@ -1200,8 +1426,16 @@ class WebSearchTool(Tool):
             ]
             return _format_results(query, items, n)
         except Exception as e:
+            message = _ddgs_message(e)
+            if message == _DDGS_NO_RESULTS:
+                # Not an outage on its own: the breaker counts these
+                # separately and needs more of them in a row.
+                logger.info("DuckDuckGo search found no results")
+                return no_results_maybe_down(query)
+            if message == _DDGS_QUERY_REQUIRED:
+                return _SearchArgumentError.error("Error: the search query is empty.")
             logger.warning("DuckDuckGo search failed: {}", e)
-            return ToolResult.error(f"Error: DuckDuckGo search failed ({e})")
+            return ToolResult.error(f"Error: DuckDuckGo search failed: {_describe_ddgs_failure(e)}")
 
     async def _search_bocha(self, query: str, n: int, freshness: str = "noLimit") -> str:
         api_key = self.config.api_key or os.environ.get("BOCHA_API_KEY", "")
@@ -1229,7 +1463,7 @@ class WebSearchTool(Tool):
                     timeout=self.config.timeout,
                 )
                 if r.status_code == 429:
-                    return ToolResult.error("Error: Bocha search rate-limited (HTTP 429). Wait and retry.")
+                    return ToolResult.error("Error: Bocha search rate-limited (HTTP 429).")
                 r.raise_for_status()
             data = cast(dict[str, Any], r.json())
             wrapped_data = data.get("data")
@@ -1279,7 +1513,8 @@ class WebFetchTool(Tool):
         "Fetch one public URL over HTTP and extract readable content "
         "(HTML → markdown/text). Output is capped at maxChars (default 50 000). "
         "Fast; try this before browser_read_page. "
-        "May fail on login-walled or JS-heavy sites."
+        "May fail on login-walled or JS-heavy sites. "
+        "Does not open search engine results pages; use web_search to search."
     )
 
     config_key = "web"
@@ -1320,6 +1555,14 @@ class WebFetchTool(Tool):
         url = url.strip(" \t\r\n`\"'")
         extract_mode = kwargs.pop("extractMode", extract_mode)
         max_chars = cast(int, kwargs.pop("maxChars", max_chars) or self.max_chars)
+        # Before anything touches the network, DNS included: the URL itself
+        # carries the query.
+        engine = _search_results_engine(url)
+        if engine is not None:
+            logger.info("web_fetch refused a {} search results page", engine)
+            return _fetch_error(
+                url, _search_results_refusal(engine, redirected=False), retry_hint=False,
+            )
         is_valid, error_msg = _validate_url_safe(url)
         if not is_valid:
             return _fetch_error(url, f"URL validation failed: {error_msg}")
@@ -1340,7 +1583,11 @@ class WebFetchTool(Tool):
                     )
                 )
                 if redirect_error:
-                    return _fetch_error(url, redirect_error)
+                    return _fetch_error(
+                        url,
+                        redirect_error,
+                        retry_hint=not redirect_error.startswith(_RESULTS_PAGE_REFUSAL),
+                    )
                 if r is None:
                     return _fetch_error(url, "Fetch failed")
                 jina_remote_safe = not chain_carries_credentials
@@ -1372,7 +1619,11 @@ class WebFetchTool(Tool):
         return result
 
     async def _fetch_jina(self, url: str, max_chars: int) -> str | None:
-        """Try fetching via Jina Reader API. Returns None on failure."""
+        """Try fetching via Jina Reader API. Returns None on failure.
+
+        Returns a refusal (a tool error) when Jina reports that it ended on a
+        search results page.
+        """
         if _url_carries_credentials(url):
             logger.debug(
                 "Skipping Jina Reader for {}: URL carries credential material",
@@ -1396,6 +1647,18 @@ class WebFetchTool(Tool):
                 r.raise_for_status()
 
             data = r.json().get("data", {})
+            final_url = data.get("url")
+            engine = (
+                _search_results_engine(final_url) if isinstance(final_url, str) else None
+            )
+            if engine is not None:
+                # Jina followed a redirect of its own to a results page. That
+                # request has already happened and cannot be taken back; what
+                # matters now is that the run sees a refused, counted failure
+                # and no results-page content to loop on.
+                return _fetch_error(
+                    url, _search_results_refusal(engine, redirected=True), retry_hint=False,
+                )
             title = data.get("title", "")
             text = data.get("content", "")
             if not text:
@@ -1433,7 +1696,11 @@ class WebFetchTool(Tool):
                     headers={"User-Agent": self.user_agent},
                 )
                 if redirect_error:
-                    return _fetch_error(url, redirect_error)
+                    return _fetch_error(
+                        url,
+                        redirect_error,
+                        retry_hint=not redirect_error.startswith(_RESULTS_PAGE_REFUSAL),
+                    )
                 if r is None:
                     return _fetch_error(url, "Fetch failed")
                 r.raise_for_status()

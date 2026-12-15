@@ -84,6 +84,41 @@ async def test_hint_kept_for_plain_error_text():
     assert payload == _PLAIN_ERROR + _RETRY_HINT
 
 
+@pytest.mark.asyncio
+async def test_hint_suppressed_for_an_error_that_says_not_to_retry():
+    """A plain-text error flagged retry_hint=False keeps its own advice."""
+    text = "Error: web search is unavailable. Continue the task without web research."
+    payload, _event = await _run_once(ToolResult.error(text, retry_hint=False))
+    assert payload == text
+
+
+@pytest.mark.asyncio
+async def test_the_registry_keeps_the_no_retry_flag():
+    """``ToolRegistry.execute`` rewraps results; the flag and the text survive it."""
+    from nanobot.agent.tools.base import Tool
+    from nanobot.agent.tools.registry import ToolRegistry
+
+    text = "Error: web search is unavailable. Continue the task without web research."
+
+    class NoRetryTool(Tool):
+        name = "no_retry"  # pyright: ignore[reportAssignmentType]
+        description = "fails, and says not to retry"  # pyright: ignore[reportAssignmentType]
+        parameters = {"type": "object", "properties": {}}  # pyright: ignore[reportAssignmentType]
+
+        async def execute(self, **kwargs):
+            return ToolResult.error(text, retry_hint=False)
+
+    tools = ToolRegistry()
+    tools.register(NoRetryTool())
+
+    result = await tools.execute("no_retry", {})
+
+    assert result == text
+    assert isinstance(result, ToolResult)
+    assert result.is_error
+    assert result.retry_hint is False
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

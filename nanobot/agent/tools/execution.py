@@ -19,6 +19,10 @@ from nanobot.agent.tools.ask import AskUserInterrupt
 from nanobot.agent.tools.browser_budget import browser_budget_error
 from nanobot.agent.tools.file_state import file_read_context
 from nanobot.agent.tools.registry import ToolRegistry, is_tool_error_result
+from nanobot.agent.tools.search_unavailable import (
+    record_search_outcome,
+    search_breaker_answer,
+)
 
 # Ziggy-local (fork, MIT-202/MIT-211): Langfuse tool span (no-op without Langfuse).
 from nanobot.observability import observe_tool
@@ -278,6 +282,53 @@ async def _execute_tool_call(
     read_results: Callable[[], dict[str, str]],
     executed_arguments: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], BaseException | None]:
+    # Once web_search has failed repeatedly in this run, answer it without
+    # calling the provider (apart from an occasional probe): search is down,
+    # and every further attempt only spends a step and a provider timeout on
+    # the same failure.
+    unavailable = search_breaker_answer(tool_call.name, external_lookup_counts)
+    if unavailable is not None:
+        event = {
+            "name": tool_call.name,
+            "status": "error",
+            "detail": "web search unavailable in this run",
+        }
+        return unavailable, event, None
+    outcome = await _execute_one_tool_call(
+        tools,
+        tool_call,
+        external_lookup_counts,
+        workspace_violation_counts,
+        hook,
+        context,
+        read_results,
+        executed_arguments,
+    )
+    replacement = record_search_outcome(
+        tool_call.name, outcome[0], outcome[1].get("status"), external_lookup_counts,
+    )
+    if replacement is not None:
+        # A probe that failed or found nothing again: answered like the
+        # breaker's own answers, as a failure.
+        event = {
+            **outcome[1],
+            "status": "error",
+            "detail": "web search unavailable in this run",
+        }
+        return replacement, event, outcome[2]
+    return outcome
+
+
+async def _execute_one_tool_call(
+    tools: ToolRegistry,
+    tool_call: ToolCallRequest,
+    external_lookup_counts: dict[str, int],
+    workspace_violation_counts: dict[str, int],
+    hook: AgentHook,
+    context: AgentHookContext,
+    read_results: Callable[[], dict[str, str]],
+    executed_arguments: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any], BaseException | None]:
     lookup_error = repeated_external_lookup_error(
         tool_call.name,
         tool_call.arguments,
@@ -455,7 +506,11 @@ async def _execute_tool_call(
 
     if is_tool_error_result(result):
         await hook.on_execute_tool_error(context, tool_call, tool, params, result)
-        payload = str(result) if _envelope_forbids_retry(result) else _with_retry_hint(result)
+        payload = (
+            str(result)
+            if _envelope_forbids_retry(result) or getattr(result, "retry_hint", True) is False
+            else _with_retry_hint(result)
+        )
         event = _annotate_repaired_event(
             {
                 "name": tool_call.name,

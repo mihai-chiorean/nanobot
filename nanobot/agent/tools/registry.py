@@ -511,6 +511,8 @@ class ToolRegistry:
             if isinstance(result, str):
                 redacted = redact_if_sensitive(str(result))
                 if status == "error":
+                    if getattr(result, "retry_hint", True) is False:
+                        return ToolResult.error(redacted, retry_hint=False)
                     return ToolResult.error(redacted + hint)
                 return ToolResult(redacted, is_error=False)
             return result
