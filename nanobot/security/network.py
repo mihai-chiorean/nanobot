@@ -19,15 +19,23 @@ import httpx
 _BLOCKED_NETWORKS = [
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),   # carrier-grade NAT
+    ipaddress.ip_network("100.64.0.0/10"),    # carrier-grade NAT
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),   # link-local / cloud metadata
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::/128"),            # unspecified; may route to local host
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),          # unique local
-    ipaddress.ip_network("fe80::/10"),         # link-local v6
+    ipaddress.ip_network("224.0.0.0/4"),      # multicast v4
+    ipaddress.ip_network("240.0.0.0/4"),      # reserved v4 (includes 255.255.255.255)
+    ipaddress.ip_network("::/96"),            # unspecified, loopback ::1, deprecated IPv4-compatible
+    ipaddress.ip_network("::ffff:0:0:0/96"),  # SIIT IPv4-translated (RFC 2765)
+    ipaddress.ip_network("64:ff9b::/96"),     # NAT64 well-known prefix (RFC 6052)
+    ipaddress.ip_network("64:ff9b:1::/48"),   # NAT64 local-use prefix (RFC 8215)
+    ipaddress.ip_network("2001::/32"),        # Teredo (RFC 4380)
+    ipaddress.ip_network("2002::/16"),        # 6to4 (RFC 3056)
+    ipaddress.ip_network("fc00::/7"),         # unique local
+    ipaddress.ip_network("fe80::/10"),        # link-local v6
+    ipaddress.ip_network("fec0::/10"),        # deprecated site-local v6
+    ipaddress.ip_network("ff00::/8"),         # multicast v6
 ]
 
 # IPv4/IPv6 loopback only. When ``allow_loopback=True`` is passed through
@@ -40,6 +48,8 @@ _LOOPBACK_NETWORKS = [
 ]
 
 _URL_RE = re.compile(r"https?://[^\s\"'`;|<>]+", re.IGNORECASE)
+_URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_NUMERIC_IP_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
 # Prefix of the rejection reason used when a hostname does not resolve.
 # Kept as a constant because the exec guard keys off it to tell an
 # unreachable-name refusal apart from a private-network refusal.
@@ -92,15 +102,39 @@ def configure_loopback_exception(allow: bool) -> None:
 def _normalize_addr(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Normalize IPv6-mapped IPv4 addresses to their IPv4 form.
+    """Normalize transition addresses to the IPv4 address they map to.
 
     ``::ffff:127.0.0.1`` is semantically identical to ``127.0.0.1`` but
     Python's ipaddress treats it as an IPv6Address that matches neither
     ``127.0.0.0/8`` nor ``::1/128``.  Converting it to IPv4 ensures
     blocklist/allowlist checks work correctly.
+
+    The same applies inside the transition ranges themselves: an address
+    such as ``64:ff9b::169.254.169.254`` (NAT64) or ``::0.2.0.2``
+    (deprecated IPv4-compatible) names an IPv4 host through a translation
+    prefix, so it is checked against the IPv4 rules too.  Prefix bits are
+    zero beyond the embedded IPv4 address for the prefixes upstream covers
+    (NAT64, SIIT, IPv4-compatible, 6to4); Teredo embeds its IPv4 hosts in
+    the last two 32-bit words but is blocked as a whole range instead.
+
+    ``::1`` sits inside ``::/96`` but is not a transition address, so it is
+    left alone — the loopback allowance depends on ``is_loopback``.
     """
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.is_loopback or addr.is_unspecified:
+            return addr
+        if addr in ipaddress.ip_network("::/96"):
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr in ipaddress.ip_network("64:ff9b::/96"):
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr in ipaddress.ip_network("64:ff9b:1::/48"):
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr in ipaddress.ip_network("2002::/16"):
+            # 6to4 (RFC 3056): the 32 bits after the 2002::/16 prefix are
+            # the encapsulated IPv4 address.
+            return ipaddress.IPv4Address((int(addr) >> 80) & 0xFFFFFFFF)
     return addr
 
 
@@ -108,7 +142,24 @@ def _is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     normalized = _normalize_addr(addr)
     if _allowed_networks and any(normalized in net for net in _allowed_networks):
         return False
+    if normalized.is_multicast or normalized.is_reserved:
+        return True
     return any(normalized in net for net in _BLOCKED_NETWORKS)
+
+
+def _is_non_canonical_ip_literal(hostname: str) -> bool:
+    """Return True for non-canonical IP literals rejected by ipaddress.ip_address()."""
+    if not hostname or ":" in hostname:
+        return True
+    try:
+        socket.inet_aton(hostname)
+        return True
+    except OSError:
+        pass
+    labels = hostname.split(".")
+    if any(not label for label in labels):
+        return True
+    return all(_NUMERIC_IP_LABEL_RE.fullmatch(label) is not None for label in labels) or labels[-1].isdigit()
 
 
 def resolve_url_target(
@@ -127,12 +178,19 @@ def resolve_url_target(
     ``trust_remote_dns`` accepts ordinary hostnames unavailable to local DNS.
     This is only safe when a user-configured trusted proxy owns final DNS
     resolution and network egress. Localhost names and private/internal IP
-    literals remain blocked.
+    literals remain blocked. A hostname that *looks like* a numeric IP
+    literal but in a non-canonical encoding (``0177.0.0.1``, ``2130706433``,
+    ``0x7f000001``) is rejected instead of delegated: libc would resolve it
+    to the encoded IPv4 address, bypassing the checks below.
 
     Returns (ok, error_message, resolved_ips).  When ok is True,
     resolved_ips contains the public IPs that were validated for this URL, or
     is empty when an unresolved hostname is delegated to a trusted proxy.
     """
+    # urlparse silently strips some control characters.
+    if _URL_CONTROL_RE.search(url):
+        return False, "Invalid URL: control characters are not allowed", ()
+
     effective_loopback = _loopback_allowed_default if allow_loopback is None else allow_loopback
     try:
         p = urlparse(url)
@@ -147,6 +205,8 @@ def resolve_url_target(
     hostname = p.hostname
     if not hostname:
         return False, "Missing hostname", ()
+    if any(char.isspace() for char in hostname):
+        return False, "Invalid hostname: whitespace is not allowed", ()
 
     try:
         infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
@@ -161,6 +221,8 @@ def resolve_url_target(
         try:
             literal_addr = ipaddress.ip_address(normalized_hostname)
         except ValueError:
+            if _is_non_canonical_ip_literal(normalized_hostname):
+                return False, f"Blocked non-canonical IP address literal: {hostname}", ()
             return True, "", ()
         if _is_private(literal_addr):
             return False, f"Blocked private/internal address: {literal_addr}", ()
@@ -170,9 +232,11 @@ def resolve_url_target(
     for info in infos:
         try:
             addr = ipaddress.ip_address(info[4][0])
-        except ValueError:
+        except (ValueError, IndexError, TypeError):
             continue
         addrs.append(addr)
+    if not addrs:
+        return False, f"{_UNRESOLVABLE_REASON_PREFIX} {hostname}", ()
     if effective_loopback and _is_allowed_loopback_target(hostname, addrs):
         return True, "", tuple(dict.fromkeys(str(_normalize_addr(addr)) for addr in addrs))
     for addr in addrs:
