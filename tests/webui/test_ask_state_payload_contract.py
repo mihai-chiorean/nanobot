@@ -9,12 +9,16 @@ running invented chats through the real serializers:
 * ``sessions_list``: ``GET /api/sessions`` (only ``key`` and ``pending_ask``
   of each row are kept; the other row fields are unchanged by MIT-2368),
 * ``webui_thread``: the ``ask_state`` of ``GET /api/sessions/<key>/webui-thread``,
+* ``history_message_with_ask_call_id``: a question's row in that history read
+  (events projection), carrying the live frame's ``ask_call_id`` (MIT-2369),
 * ``frames``: the ``ask_state`` frame, the ``turn_end`` copy (owner and room
   guest), the question's ``message`` frame, and reconnect hydration.
 
 The chats cover every state (``waiting``, ``parked``, ``answered`` with and
 without the answering turn, ``not_asked`` interrupted and error, ``expired``
-age, archived and superseded), an answer still in flight, a record written by
+age, archived and superseded), an answer accepted while its turn still runs
+(stored at once; the question parked behind it stays parked until that turn
+ends, since a reply meanwhile joins the turn), a record written by
 an older runtime (``rev`` 0), a chat that never asked anything, and a call id
 the model reused (one entry per call id: the latest ask).
 
@@ -51,8 +55,6 @@ from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_LEDGER_RECORD_FIELD,
     ASK_USER_CALL_ID_OUTBOUND_META,
-    clear_resume_active,
-    mark_resume_active,
 )
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import SessionManager
@@ -154,7 +156,9 @@ TRANSCRIPTS: dict[str, tuple[list[dict[str, Any]], int]] = {
         ],
         0,
     ),
-    # A reply was accepted as the answer and its turn is still running.
+    # A reply was accepted as the answer and its turn is still running. The
+    # answer is already stored (MIT-2369); the question parked behind it stays
+    # parked while the turn is pending (a reply now joins that turn).
     CHAT_ANSWERING: (
         [
             _user("Pick the invented colour", 2),
@@ -245,9 +249,31 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         session.last_archived = last_archived
         manager.save(session)
         append_transcript_object(key, {"event": "user", "chat_id": chat_id, "text": "invented", "turn_id": "turn-00", "created_at_ms": 1_893_456_000_000})
-    answering_key = f"websocket:{CHAT_ANSWERING}"
-    mark_resume_active(answering_key, "call_being_answered", "turn-23")
-    manager.refresh_ask_ledger(manager.get_or_create(answering_key))
+    # MIT-2369: the question row as the live path stores it (the ``message``
+    # frame's fields, ``ask_call_id`` included), for the history read below.
+    append_transcript_object(
+        f"websocket:{CHAT_WAITING}",
+        {
+            "event": "message",
+            "chat_id": CHAT_WAITING,
+            "text": "Table for how many?\n\n1. Two\n2. Four",
+            "buttons": [["Two", "Four"]],
+            "button_prompt": "Table for how many?",
+            "ask_call_id": "call_waiting",
+            "turn_id": "turn-08",
+            "turn_phase": "answer",
+            "created_at_ms": 1_893_456_060_000,
+        },
+    )
+    # The runtime stores an accepted answer with a full save before the
+    # answering turn's model call (MIT-2369): the answer row and the pending
+    # turn marker, the same save, after the others.
+    answering = manager.get_or_create(f"websocket:{CHAT_ANSWERING}")
+    answering.messages.append(
+        {**_result("call_being_answered", "Blue", 0), ASK_ANSWER_TURN_ID_KEY: "turn-23"}
+    )
+    answering.metadata["pending_user_turn"] = True
+    manager.save(answering)
     # Make the older-runtime record look like one written before the ledger.
     older_path = manager._get_session_path(f"websocket:{CHAT_OLDER_RUNTIME}")  # pyright: ignore[reportPrivateUsage]
     lines = older_path.read_text(encoding="utf-8").splitlines()
@@ -269,94 +295,97 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         runtime_capabilities_overrides=None,
     )
     channel = WebSocketChannel(_config(), bus, gateway=gateway)
-    try:
-        listing = await _get(channel, "/api/sessions")
-        sessions_list = sorted(
-            (
-                {"key": row["key"], **({"pending_ask": row["pending_ask"]} if "pending_ask" in row else {})}
-                for row in listing["sessions"]
-            ),
-            key=lambda row: row["key"],
-        )
-        webui_thread = {
-            chat_id: (await _get(channel, f"/api/sessions/websocket%3A{chat_id}/webui-thread"))["ask_state"]
-            for chat_id in TRANSCRIPTS
-        }
+    listing = await _get(channel, "/api/sessions")
+    sessions_list = sorted(
+        (
+            {"key": row["key"], **({"pending_ask": row["pending_ask"]} if "pending_ask" in row else {})}
+            for row in listing["sessions"]
+        ),
+        key=lambda row: row["key"],
+    )
+    webui_thread = {
+        chat_id: (await _get(channel, f"/api/sessions/websocket%3A{chat_id}/webui-thread"))["ask_state"]
+        for chat_id in TRANSCRIPTS
+    }
+    # The question's row in the history read (events projection), as a
+    # reload sees it: same ``ask_call_id`` as the live ``message`` frame.
+    thread_events = (
+        await _get(channel, f"/api/sessions/websocket%3A{CHAT_WAITING}/webui-thread?projection=events")
+    )["events"]
+    history_question_rows = [row for row in thread_events if row.get("event") == "message" and "ask_call_id" in row]
 
-        # Frames, as the owner's connection and a room guest's receive them.
-        await channel._dispatch_http(
-            _Connection(),
-            TransportRequest(
-                method="POST",
-                path="/auth/shared-rooms",
-                headers=_Headers({"Authorization": f"Bearer {SECRET}"}),
-                body=json.dumps(
-                    {
-                        "source_session_key": f"websocket:{CHAT_NO_ASKS}",
-                        "chat_id": ROOM_CHAT,
-                        "room_id": ROOM_ID,
-                        "title": "Invented room",
-                        "owner_display_name": "Owner",
-                    }
-                ).encode(),
-                raw_path="/auth/shared-rooms",
-            ),
-        )
-        assert channel.rooms is not None
-        token, _ = channel.rooms.mint(
-            room_id=ROOM_ID,
-            chat_id=ROOM_CHAT,
-            participant_id="participant_" + "a" * 32,
-            display_name="Guest",
-            role="contributor",
-        )
-        owner, guest = _Connection(), _Connection()
-        assert channel.gateway.endpoint.authorize_websocket_handshake(guest, {"token": [token]}, None) is None
-        sent: list[tuple[str, dict[str, Any]]] = []
+    # Frames, as the owner's connection and a room guest's receive them.
+    await channel._dispatch_http(
+        _Connection(),
+        TransportRequest(
+            method="POST",
+            path="/auth/shared-rooms",
+            headers=_Headers({"Authorization": f"Bearer {SECRET}"}),
+            body=json.dumps(
+                {
+                    "source_session_key": f"websocket:{CHAT_NO_ASKS}",
+                    "chat_id": ROOM_CHAT,
+                    "room_id": ROOM_ID,
+                    "title": "Invented room",
+                    "owner_display_name": "Owner",
+                }
+            ).encode(),
+            raw_path="/auth/shared-rooms",
+        ),
+    )
+    assert channel.rooms is not None
+    token, _ = channel.rooms.mint(
+        room_id=ROOM_ID,
+        chat_id=ROOM_CHAT,
+        participant_id="participant_" + "a" * 32,
+        display_name="Guest",
+        role="contributor",
+    )
+    owner, guest = _Connection(), _Connection()
+    assert channel.gateway.endpoint.authorize_websocket_handshake(guest, {"token": [token]}, None) is None
+    sent: list[tuple[str, dict[str, Any]]] = []
 
-        async def capture(connection: Any, raw: str, *, label: str = "") -> None:
-            sent.append(("owner" if connection is owner else "room_guest", json.loads(raw)))
+    async def capture(connection: Any, raw: str, *, label: str = "") -> None:
+        sent.append(("owner" if connection is owner else "room_guest", json.loads(raw)))
 
-        channel._safe_send_to = capture  # type: ignore[method-assign]
-        monkeypatch.setattr(channel, "_persist_turn_transcript_event", lambda *a, **k: True)
+    channel._safe_send_to = capture  # type: ignore[method-assign]
+    monkeypatch.setattr(channel, "_persist_turn_transcript_event", lambda *a, **k: True)
 
-        waiting_blob = webui_thread[CHAT_WAITING]
-        channel._subs[CHAT_WAITING] = {owner}
-        await channel.send_projected_message(
-            OutboundMessage(
-                channel="websocket",
-                chat_id=CHAT_WAITING,
-                content="Table for how many?",
-                buttons=[["Two", "Four"]],
-                metadata={ASK_USER_CALL_ID_OUTBOUND_META: "call_waiting", "webui_turn_id": "turn-08"},
-            ),
-            None,
-        )
-        await channel.send_ask_state(CHAT_WAITING, waiting_blob)
+    waiting_blob = webui_thread[CHAT_WAITING]
+    channel._subs[CHAT_WAITING] = {owner}
+    await channel.send_projected_message(
+        OutboundMessage(
+            channel="websocket",
+            chat_id=CHAT_WAITING,
+            content="Table for how many?",
+            buttons=[["Two", "Four"]],
+            metadata={ASK_USER_CALL_ID_OUTBOUND_META: "call_waiting", "webui_turn_id": "turn-08"},
+        ),
+        None,
+    )
+    await channel.send_ask_state(CHAT_WAITING, waiting_blob)
+    await channel.send_payload(
+        CHAT_WAITING,
+        encode_turn_end(CHAT_WAITING, TurnEndEvent(latency_ms=1200, ask_state=waiting_blob), {"webui_turn_id": "turn-08"}),
+        persistence="turn_complete",
+    )
+    room_blob = {"version": 1, "rev": REV_BASE, "as_of": NOW.isoformat(), "waiting": None, "asks": []}
+    channel._subs[ROOM_CHAT] = {owner, guest}
+    await channel.send_ask_state(ROOM_CHAT, room_blob)
+    for connection in (owner, guest):
+        channel._subs[ROOM_CHAT] = {connection}
         await channel.send_payload(
-            CHAT_WAITING,
-            encode_turn_end(CHAT_WAITING, TurnEndEvent(latency_ms=1200, ask_state=waiting_blob), {"webui_turn_id": "turn-08"}),
+            ROOM_CHAT,
+            # A room never has asks, so its turn_end carries no copy
+            # (the coordinator leaves it off for a chat without asks).
+            encode_turn_end(ROOM_CHAT, TurnEndEvent(latency_ms=900, ask_state=None), {"webui_turn_id": "turn-room"}),
             persistence="turn_complete",
         )
-        room_blob = {"version": 1, "rev": REV_BASE, "as_of": NOW.isoformat(), "waiting": None, "asks": []}
-        channel._subs[ROOM_CHAT] = {owner, guest}
-        await channel.send_ask_state(ROOM_CHAT, room_blob)
-        for connection in (owner, guest):
-            channel._subs[ROOM_CHAT] = {connection}
-            await channel.send_payload(
-                ROOM_CHAT,
-                # A room never has asks, so its turn_end carries no copy
-                # (the coordinator leaves it off for a chat without asks).
-                encode_turn_end(ROOM_CHAT, TurnEndEvent(latency_ms=900, ask_state=None), {"webui_turn_id": "turn-room"}),
-                persistence="turn_complete",
-            )
-        hydration = [
-            event
-            for event in WebUISessionProjection(manager).hydration_events(f"websocket:{CHAT_WAITING}", CHAT_WAITING)
-            if event["event"] == "ask_state"
-        ]
-    finally:
-        clear_resume_active(answering_key)
+    hydration = [
+        event
+        for event in WebUISessionProjection(manager).hydration_events(f"websocket:{CHAT_WAITING}", CHAT_WAITING)
+        if event["event"] == "ask_state"
+    ]
 
     def frame(event: str, who: str, chat_id: str) -> list[dict[str, Any]]:
         return [body for recipient, body in sent if body["event"] == event and recipient == who and body["chat_id"] == chat_id]
@@ -378,6 +407,7 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         },
         "sessions_list": sessions_list,
         "webui_thread": webui_thread,
+        "history_message_with_ask_call_id": history_question_rows,
         "frames": {
             "message_with_ask_call_id": frame("message", "owner", CHAT_WAITING),
             "ask_state": frame("ask_state", "owner", CHAT_WAITING),

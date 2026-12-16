@@ -15,6 +15,7 @@ from nanobot import __logo__, __version__
 from nanobot.agent.hook import AgentHook, AgentRunHookContext
 from nanobot.agent.hooks import create_file_edit_activity_hook
 from nanobot.agent.loop import AgentLoop
+from nanobot.agent.tools.ask import HEARTBEAT_TURN_META
 from nanobot.agent.tools.mcp import RELOAD_DRAIN_TIMEOUT_SECONDS, MCPProvider
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.cli import terminal as cli_terminal
@@ -889,6 +890,9 @@ def _run_gateway(
                     channel=channel,
                     chat_id=chat_id,
                     on_progress=_silent,
+                    # Nobody can answer ask_user here, and this prompt must
+                    # never answer a question an earlier run parked (MIT-2369).
+                    metadata={HEARTBEAT_TURN_META: True},
                 )
             finally:
                 if isinstance(message_tool, MessageTool) and suppress_token is not None:

@@ -284,6 +284,25 @@
       }
     ]
   },
+  "history_message_with_ask_call_id": [
+    {
+      "ask_call_id": "call_waiting",
+      "button_prompt": "Table for how many?",
+      "buttons": [
+        [
+          "Two",
+          "Four"
+        ]
+      ],
+      "chat_id": "00000000-0000-4000-8000-0000000000d1",
+      "created_at_ms": 1893456060000,
+      "event": "message",
+      "projection_id": "history-5f2bbaafec4e0ff027d1",
+      "text": "Table for how many?\n\n1. Two\n2. Four",
+      "turn_id": "turn-08",
+      "turn_phase": "answer"
+    }
+  ],
   "now": "2030-01-01T12:00:00+00:00",
   "sessions_list": [
     {

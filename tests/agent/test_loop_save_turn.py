@@ -1080,9 +1080,13 @@ async def test_process_message_persists_user_message_before_turn_completes(tmp_p
 
     loop.sessions.invalidate("feishu:c1")
     persisted = loop.sessions.get_or_create("feishu:c1")
-    assert [m["role"] for m in persisted.messages] == ["user"]
+    assert persisted.messages[0]["role"] == "user"
     assert persisted.messages[0]["content"] == "persist me"
-    assert persisted.metadata.get(AgentLoop._PENDING_USER_TURN_KEY) is True
+    # MIT-2369: the failed turn is closed where it unwound, not by the next
+    # turn: an interruption row follows and the pending marker is gone.
+    assert [m["role"] for m in persisted.messages] == ["user", "assistant"]
+    assert persisted.messages[1].get("_recovery_interrupted") is True
+    assert AgentLoop._PENDING_USER_TURN_KEY not in persisted.metadata
     assert persisted.updated_at >= persisted.created_at
 
 
@@ -1350,7 +1354,8 @@ async def test_process_message_persists_media_paths_on_user_turn(tmp_path: Path)
 
     loop.sessions.invalidate("websocket:c-media")
     persisted = loop.sessions.get_or_create("websocket:c-media")
-    assert [m["role"] for m in persisted.messages] == ["user"]
+    # MIT-2369: the failed turn's interruption row follows the user row.
+    assert [m["role"] for m in persisted.messages] == ["user", "assistant"]
     assert persisted.messages[0]["content"] == "look"
     assert persisted.messages[0]["media"] == [str(img_a), str(img_b)]
 
@@ -1381,7 +1386,8 @@ async def test_process_message_persists_media_only_turn_without_text(tmp_path: P
 
     loop.sessions.invalidate("websocket:c-images-only")
     persisted = loop.sessions.get_or_create("websocket:c-images-only")
-    assert len(persisted.messages) == 1
+    # MIT-2369: the failed turn's interruption row follows the user row.
+    assert len(persisted.messages) == 2
     assert persisted.messages[0]["role"] == "user"
     assert persisted.messages[0]["content"] == ""
     assert persisted.messages[0]["media"] == [str(img)]
@@ -1835,7 +1841,7 @@ async def test_next_turn_after_crash_closes_pending_user_turn_before_new_input(t
 
 
 @pytest.mark.asyncio
-async def test_stop_preserves_runtime_checkpoint_for_next_turn(tmp_path: Path) -> None:
+async def test_stop_keeps_checkpointed_steps_for_next_turn(tmp_path: Path) -> None:
     from nanobot.command.builtin import cmd_stop
     from nanobot.command.router import CommandContext
 
@@ -1900,8 +1906,14 @@ async def test_stop_preserves_runtime_checkpoint_for_next_turn(tmp_path: Path) -
 
     loop.sessions.invalidate("feishu:c4")
     interrupted = loop.sessions.get_or_create("feishu:c4")
-    assert interrupted.metadata.get(AgentLoop._PENDING_USER_TURN_KEY) is True
-    assert interrupted.metadata.get(AgentLoop._RUNTIME_CHECKPOINT_KEY) is not None
+    # MIT-2369: the stop closes the turn where it unwinds: the checkpoint's
+    # completed steps are kept in the transcript and the marker is gone.
+    assert AgentLoop._PENDING_USER_TURN_KEY not in interrupted.metadata
+    assert interrupted.metadata.get(AgentLoop._RUNTIME_CHECKPOINT_KEY) is None
+    assert [m.get("tool_call_id") for m in interrupted.messages if m.get("role") == "tool"] == [
+        "call_done",
+        "call_pending",
+    ]
 
     async def resumed_run_agent_loop(transcript_input, **_kwargs):
         initial_messages = _assembled_messages(loop.context, transcript_input)

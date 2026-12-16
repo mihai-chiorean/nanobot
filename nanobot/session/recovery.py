@@ -25,6 +25,7 @@ from nanobot.bus.outbound_events import (
 )
 from nanobot.bus.queue import MessageBus
 from nanobot.session import turn_continuation
+from nanobot.session.ask_ledger import ASK_ANSWER_HELD_INBOUND_META, answer_held
 from nanobot.session.keys import UNIFIED_SESSION_KEY, last_channel_from_metadata
 from nanobot.session.manager import Session, SessionManager
 from nanobot.webui.metadata import WEBUI_TURN_METADATA_KEY
@@ -586,6 +587,11 @@ class RecoveryCoordinator:
         state = recovery_state_from_metadata(session.metadata)
         if state and state["status"] in {"resuming", "awaiting_user", "failed"}:
             await self._cancel_active_recovery(message.session_key)
+            # MIT-2369: the reply arrived while the recovery decision was
+            # pending, when the ask ledger reported no question waiting; it
+            # supersedes the recovery and is never an answer.
+            if answer_held(session.metadata):
+                message.metadata[ASK_ANSWER_HELD_INBOUND_META] = True
             restore_runtime_checkpoint(session)
             if not restore_pending_interruption(session, superseded=True):
                 append_recovery_interruption(session, superseded=True)
