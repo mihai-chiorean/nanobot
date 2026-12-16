@@ -256,13 +256,11 @@ class CronTool(Tool):
             origin_chat_id=origin_chat_id,
             origin_metadata=origin_metadata,
         )
-        if job.payload.channel:
-            delivery = f"It will be posted in {job.payload.channel}."
-        else:
-            delivery = "It will be posted in this chat."
+        # The job is delivered to the chat it was created from (the origin
+        # captured above), whatever the channel: for the user that is "this chat".
         return (
             f"Created reminder '{job.name}' (id: {job.id}), "
-            f"{self._format_timing(job.schedule)}. {delivery} "
+            f"{self._format_timing(job.schedule)}. It will be posted in this chat. "
             "It is listed under Reminders in Automations."
         )
 

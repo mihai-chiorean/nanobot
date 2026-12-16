@@ -230,15 +230,18 @@ def test_scheduling_prompts_say_where_deliveries_land(tmp_path: Path) -> None:
     (MIT-2275), so nothing may tell the model to change or move a schedule.
     """
     skill = _cron_skill_text()
-    intake = render_template("agent/workflow_intake.md", cron_scheduling=True)
     contract = render_template("agent/tool_contract.md", cron_scheduling=True)
-    for name, text in (("cron/SKILL.md", skill), ("workflow_intake.md", intake),
-                       ("tool_contract.md", contract)):
+    for name, text in (("cron/SKILL.md", skill), ("tool_contract.md", contract)):
         normalized = _normalized(text)
         assert "listed under Reminders in Automations" in normalized, name
         assert "Inbox and Automations" in normalized, name
         # Negative control: no prompt may name a tool that is not registered.
         assert "work_schedule_update" not in normalized, name
+    # The system prompt carries the rule once: tool_contract.md is always
+    # rendered, so workflow_intake.md (rendered beside it) must not repeat it.
+    intake = _normalized(render_template("agent/workflow_intake.md", cron_scheduling=True))
+    assert "listed under Reminders in Automations" not in intake
+    assert "work_schedule_update" not in intake
 
 
 def test_tool_contract_scheduling_lines_are_gated(tmp_path: Path) -> None:

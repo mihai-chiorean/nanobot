@@ -35,10 +35,7 @@ Ask about material missing details before creating a recurring schedule.
 {% if cron_scheduling %}
 Use `cron` only for simple reminder delivery. Use `schedule_work` for other
 background or recurring work. Do not use `HEARTBEAT.md` or `cron(as_work=true)`
-to bypass workflow intake. When you confirm a reminder or a scheduled job, tell
-the user where it will be delivered and where to find it. Reminders are posted
-in this chat and listed under Reminders in Automations. Scheduled Work posts
-each run's result in the Inbox and Automations.
+to bypass workflow intake.
 {% endif %}
 This policy supersedes conflicting scheduling guidance in workspace bootstrap
 files.

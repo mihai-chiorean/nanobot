@@ -474,26 +474,21 @@ def test_add_job_reply_says_where_reminder_is_delivered_and_listed(tmp_path) -> 
     assert "It is listed under Reminders in Automations." in result
 
 
-def test_add_job_reply_names_channel_when_delivery_target_differs(tmp_path) -> None:
-    """A job whose payload keeps a channel target says that channel, not this chat."""
+def test_add_job_reply_says_this_chat_for_any_origin_channel(tmp_path) -> None:
+    """The job is delivered to its origin chat, so the reply says "this chat" on every channel."""
     tool = _make_tool(tmp_path)
-    service = tool._cron
-    original_add = service.add_job
-
-    def add_job(*args, **kwargs):
-        job = original_add(*args, **kwargs)
-        job.payload.channel = "telegram"
-        return job
-
-    service.add_job = add_job  # pyright: ignore[reportAttributeAccessIssue, reportAssignmentType]
     with request_context(
-        RequestContext(channel="websocket", chat_id="chat-1", session_key="websocket:chat-1")
+        RequestContext(channel="telegram", chat_id="chat-1", session_key="telegram:chat-1")
     ):
-        result = tool._add_job("Cross-post", "say hi", 60, None, None, None)
+        result = tool._add_job("Stand-up", "say hi", 60, None, None, None)
 
-    assert "It will be posted in telegram." in result
-    assert "It will be posted in this chat." not in result
-    assert "It is listed under Reminders in Automations." in result
+    job = tool._cron.list_jobs()[0]
+    assert job.payload.origin_channel == "telegram"
+    assert job.payload.origin_chat_id == "chat-1"
+    assert result == (
+        f"Created reminder 'Stand-up' (id: {job.id}), every 1m. "
+        "It will be posted in this chat. It is listed under Reminders in Automations."
+    )
 
 
 def test_add_job_captures_owner_and_origin_without_legacy_delivery_fields(tmp_path) -> None:
