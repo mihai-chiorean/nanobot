@@ -194,6 +194,84 @@
     "method": "POST",
     "url": "http://gateway.invalid/v1/chat/completions"
   },
+  "glm-local-off-nosession-stream": {
+    "body": "{\"model\":\"glm-5.3-flash\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_tokens\":512,\"stream_options\":{\"include_usage\":true},\"temperature\":0.3}",
+    "headers": [
+      [
+        "host",
+        "localhost"
+      ],
+      [
+        "accept-encoding",
+        "gzip, deflate"
+      ],
+      [
+        "connection",
+        "keep-alive"
+      ],
+      [
+        "authorization",
+        "Bearer test-key"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-affinity",
+        "00000000000040008000000000000001"
+      ],
+      [
+        "content-length",
+        "313"
+      ]
+    ],
+    "method": "POST",
+    "url": "http://localhost/v1/chat/completions"
+  },
+  "glm-remote-on-session": {
+    "body": "{\"model\":\"glm-5.3-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_tokens\":512,\"reasoning_effort\":\"high\"}",
+    "headers": [
+      [
+        "host",
+        "gateway.invalid"
+      ],
+      [
+        "accept-encoding",
+        "gzip, deflate"
+      ],
+      [
+        "connection",
+        "keep-alive"
+      ],
+      [
+        "authorization",
+        "Bearer test-key"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-affinity",
+        "00000000000040008000000000000001"
+      ],
+      [
+        "content-length",
+        "267"
+      ]
+    ],
+    "method": "POST",
+    "url": "http://gateway.invalid/v1/chat/completions"
+  },
   "openai-control-session": {
     "body": "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_completion_tokens\":512,\"temperature\":0.3}",
     "headers": [
@@ -447,5 +525,122 @@
     ],
     "method": "POST",
     "url": "http://localhost/v1/chat/completions"
+  },
+  "qwen-remote-off-nosession": {
+    "body": "{\"model\":\"qwen3.6-35b\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_tokens\":512,\"temperature\":0.3}",
+    "headers": [
+      [
+        "host",
+        "gateway.invalid"
+      ],
+      [
+        "accept-encoding",
+        "gzip, deflate"
+      ],
+      [
+        "connection",
+        "keep-alive"
+      ],
+      [
+        "authorization",
+        "Bearer test-key"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-affinity",
+        "00000000000040008000000000000001"
+      ],
+      [
+        "content-length",
+        "257"
+      ]
+    ],
+    "method": "POST",
+    "url": "http://gateway.invalid/v1/chat/completions"
+  },
+  "qwen-remote-on-session-stream": {
+    "body": "{\"model\":\"qwen3.6-35b\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_tokens\":512,\"reasoning_effort\":\"high\",\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"Look up a value\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}",
+    "headers": [
+      [
+        "host",
+        "gateway.invalid"
+      ],
+      [
+        "accept-encoding",
+        "gzip, deflate"
+      ],
+      [
+        "connection",
+        "keep-alive"
+      ],
+      [
+        "authorization",
+        "Bearer test-key"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-affinity",
+        "00000000000040008000000000000001"
+      ],
+      [
+        "content-length",
+        "478"
+      ]
+    ],
+    "method": "POST",
+    "url": "http://gateway.invalid/v1/chat/completions"
+  },
+  "qwen-remote-unset-session": {
+    "body": "{\"model\":\"qwen3.6-35b\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_content\":\"greet\"},{\"role\":\"user\",\"content\":\"what is 2+2?\"}],\"max_tokens\":512,\"temperature\":0.3}",
+    "headers": [
+      [
+        "host",
+        "gateway.invalid"
+      ],
+      [
+        "accept-encoding",
+        "gzip, deflate"
+      ],
+      [
+        "connection",
+        "keep-alive"
+      ],
+      [
+        "authorization",
+        "Bearer test-key"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-affinity",
+        "00000000000040008000000000000001"
+      ],
+      [
+        "content-length",
+        "257"
+      ]
+    ],
+    "method": "POST",
+    "url": "http://gateway.invalid/v1/chat/completions"
   }
 }

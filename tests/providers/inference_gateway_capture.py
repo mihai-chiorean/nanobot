@@ -237,6 +237,14 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("code-on-session-stream", "custom", GATEWAY_BASE, "code", "high", True, True, True),
     Scenario("code-on-nosession", "custom", GATEWAY_BASE, "code", "high", False, False),
     Scenario("openai-control-session", "openai", None, "gpt-4o", None, True, False),
+    # A Qwen id at a non-loopback URL never got the local profile; the flag
+    # must not add it.
+    Scenario("qwen-remote-unset-session", "custom", GATEWAY_BASE, "qwen3.6-35b", None, True, False),
+    Scenario("qwen-remote-off-nosession", "custom", GATEWAY_BASE, "qwen3.6-35b", "none", False, False),
+    Scenario("qwen-remote-on-session-stream", "custom", GATEWAY_BASE, "qwen3.6-35b", "high", True, True, True),
+    # A concrete backend id behind the gateway: not a virtual name.
+    Scenario("glm-remote-on-session", "custom", GATEWAY_BASE, "glm-5.3-flash", "high", True, False),
+    Scenario("glm-local-off-nosession-stream", "custom", LOCAL_BASE, "glm-5.3-flash", "none", False, True),
 )
 
 

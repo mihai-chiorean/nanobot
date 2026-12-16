@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -56,8 +56,7 @@ def _no_langfuse(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
 
 
-def _is_qwen(scenario: Scenario) -> bool:
-    return "qwen" in scenario.model
+VIRTUAL_IDS = frozenset({"auto", "fast", "code"})
 
 
 def _expected_thinking(scenario: Scenario) -> bool | None:
@@ -109,9 +108,9 @@ async def test_gate_on_adds_only_the_documented_fields(scenario: Scenario) -> No
     kept = [(n, v) for n, v in on.headers if n in off_names and n != "content-length"]
     assert kept == [(n, v) for n, v in off.headers if n != "content-length"]
 
-    # Body.
-    if _is_qwen(scenario):
-        # The deployed Qwen ids already carry the full template profile.
+    # Body: identical bytes at the same base URL for every id except the
+    # gateway's virtual names, which get the enable_thinking mapping.
+    if scenario.model not in VIRTUAL_IDS:
         assert on.body == off.body
         return
     off_body = json.loads(off.body)
@@ -155,6 +154,29 @@ def test_build_kwargs_for_gateway_ids(model: str, effort: str | None, thinking: 
         assert kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": thinking}}
     # The Qwen sampling numbers stay on Qwen ids.
     assert "top_p" not in kwargs and "presence_penalty" not in kwargs
+
+
+@pytest.mark.parametrize("base", [GATEWAY_BASE, "http://localhost/v1"])
+@pytest.mark.parametrize("effort", [None, "none", "high"])
+@pytest.mark.parametrize("model", ["qwen3.6-35b", "glm-5.3-flash", "gpt-4o"])
+def test_flag_leaves_the_body_of_concrete_ids_alone(base: str, effort: str | None, model: str) -> None:
+    """Whatever body an id gets at a base URL with the flag off, it gets with
+    the flag on: the local Qwen profile still depends on the URL, not the flag."""
+    bodies = []
+    for flag in (False, True):
+        provider = make_provider(spec_name="custom", api_base=base, model=model, gateway=flag)
+        kwargs = provider._build_kwargs(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=None,
+            model=model,
+            max_tokens=256,
+            temperature=0.3,
+            reasoning_effort=effort,
+            tool_choice=None,
+        )
+        kwargs.pop("extra_headers", None)
+        bodies.append(kwargs)
+    assert bodies[0] == bodies[1]
 
 
 def test_gateway_keeps_configured_template_kwargs() -> None:
@@ -510,3 +532,174 @@ def test_the_error_kind_alone_blocks_retry_and_fallback() -> None:
     plain = LLMResponse(content="Error", finish_reason="error", error_status_code=503)
     assert LLMProvider.is_transient_response(plain)
     assert FallbackProvider._should_fallback(plain)
+
+
+class _Scripted(LLMProvider):
+    def __init__(self, name: str, response: LLMResponse) -> None:
+        super().__init__(provider_name=name)
+        self._response = response
+        self.calls = 0
+
+    async def chat(self, *args: Any, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return self._response
+
+    async def chat_stream(self, *args: Any, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return self._response
+
+    def get_default_model(self) -> str:
+        return "primary"
+
+
+def _preset(model: str) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        model=model,
+        max_tokens=64,
+        temperature=0.1,
+        reasoning_effort=None,
+        context_window_tokens=None,
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+async def test_a_refusal_from_a_fallback_candidate_ends_the_chain(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    """Rule: model_unavailable from ANY candidate is final and is what the
+    user sees. The gateway's refusal names the model and the gateway already
+    did its own fallback; trying the next configured model would hide it."""
+    from nanobot.providers.fallback_provider import FallbackProvider
+
+    async def _instant(_delay: float) -> None:
+        return None
+
+    # The primary's ordinary error may be retried; that is not under test.
+    monkeypatch.setattr("nanobot.providers.base.asyncio.sleep", _instant)
+    primary = _Scripted("primary", LLMResponse(
+        content="overloaded", finish_reason="error", error_status_code=502,
+    ))
+    refusal = LLMResponse(
+        content="Error",
+        finish_reason="error",
+        error_status_code=503,
+        error_kind="model_unavailable",
+        error_should_retry=False,
+        model_unavailable=ModelUnavailable("code", "paused", "Training run", None),
+    )
+    b = _Scripted("b", refusal)
+    c = _Scripted("c", LLMResponse(content="from c"))
+    providers = {"b": b, "c": c}
+    provider = FallbackProvider(
+        primary, [_preset("b"), _preset("c")], lambda preset: providers[preset.model],
+    )
+    call = provider.chat_stream_with_retry if stream else provider.chat_with_retry
+    response = await call(messages=[{"role": "user", "content": "hi"}])
+    assert primary.calls >= 1
+    assert (b.calls, c.calls) == (1, 0)
+    assert response.error_kind == "model_unavailable"
+    assert response.model_unavailable == refusal.model_unavailable
+    assert response.is_fallback is True
+
+
+_TOTAL_CASES: list[Any] = [
+    ModelUnavailable("code", "paused", "r", "9999-12-31T23:59:59-01:00"),
+    ModelUnavailable("code", "paused", "r", "0001-01-01T00:00:00+01:00"),
+    ModelUnavailable("code", "paused", "r", "0001-01-01T00:00:00"),
+    ModelUnavailable("code", "paused", "r", "9999-12-31T23:59:59"),
+    ModelUnavailable("code", "paused", "r", "2026-13-45T99:99:99Z"),
+    ModelUnavailable("code", "paused", "r", "Z" * 100_000),
+    ModelUnavailable(cast(Any, 7), cast(Any, {"a": 1}), cast(Any, ["x"]), cast(Any, 1.5)),
+    ModelUnavailable(cast(Any, {"nested": {"deep": [1, 2]}}), cast(Any, None), cast(Any, b"bytes"), cast(Any, object())),
+    ModelUnavailable("m" * 100_000, "paused", "r" * 100_000, None),
+    cast(Any, "not a ModelUnavailable"),
+    cast(Any, 42),
+]
+
+
+@pytest.mark.parametrize("info", _TOTAL_CASES)
+def test_the_message_is_total(info: Any) -> None:
+    text = model_unavailable_message(info)
+    assert isinstance(text, str)
+    assert text.startswith("The model")
+    assert text.endswith("Please try again later.")
+    assert len(text) < 1_000
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"error": {"code": "model_unavailable", "status": "paused",
+                   "status_until": "9999-12-31T23:59:59-01:00"}},
+        {"error": {"code": "model_unavailable", "status": "paused",
+                   "status_until": "0001-01-01T00:00:00+01:00"}},
+        {"error": {"code": "model_unavailable", "model": {"x": [1]}, "status": 3,
+                   "status_reason": "r" * 100_000, "status_until": []}},
+    ],
+)
+def test_parse_then_message_never_raises(payload: Any) -> None:
+    info = parse_model_unavailable(payload)
+    assert info is not None
+    assert model_unavailable_message(info).endswith("Please try again later.")
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "[Sign in](https://example.invalid/)",
+            'The model "code" is paused for now: '
+            "\\[Sign in\\]\\(https://example\\.invalid/\\). Please try again later.",
+        ),
+        (
+            "![x](https://example.invalid/a.png)",
+            'The model "code" is paused for now: '
+            "\\!\\[x\\]\\(https://example\\.invalid/a\\.png\\). Please try again later.",
+        ),
+        (
+            "<img src=x onerror=alert(1)>",
+            'The model "code" is paused for now: '
+            "\\<img src=x onerror=alert\\(1\\)\\>. Please try again later.",
+        ),
+        (
+            "use `rm -rf`",
+            'The model "code" is paused for now: '
+            "use \\`rm \\-rf\\`. Please try again later.",
+        ),
+        (
+            "line one\n\n# line two",
+            'The model "code" is paused for now: '
+            "line one \\# line two. Please try again later.",
+        ),
+    ],
+)
+def test_reason_is_rendered_as_literal_text(reason: str, expected: str) -> None:
+    info = parse_model_unavailable(
+        {"error": {"code": "model_unavailable", "model": "code", "status": "paused",
+                   "status_reason": reason}}
+    )
+    assert model_unavailable_message(info) == expected
+
+
+def test_model_id_is_rendered_as_literal_text() -> None:
+    info = ModelUnavailable("[x](https://example.invalid/)", "down", None, None)
+    assert model_unavailable_message(info) == (
+        'The model "\\[x\\]\\(https://example\\.invalid/\\)" is offline right now. '
+        "Please try again later."
+    )
+
+
+def test_a_formatting_bug_still_yields_a_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nanobot.providers.inference_gateway as gateway_module
+
+    def _broken(_value: object) -> str:
+        raise RuntimeError("formatting bug")
+
+    monkeypatch.setattr(gateway_module, "_format_until", _broken)
+    info = ModelUnavailable("code", "paused", "r", "2026-12-17T14:00:00Z")
+    assert model_unavailable_message(info) == (
+        "The model is not available right now. Please try again later."
+    )

@@ -38,3 +38,29 @@ async def test_runner_ends_the_turn_with_plain_text() -> None:
         'The model "code" is paused for now: Training run. Please try again later.'
     )
     assert result.failure_error_kind == "model_unavailable"
+
+
+async def test_an_out_of_range_return_time_still_ends_with_plain_text() -> None:
+    provider = MagicMock(spec=LLMProvider)
+    provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(
+        content="Error",
+        finish_reason="error",
+        error_status_code=503,
+        error_kind="model_unavailable",
+        error_should_retry=False,
+        model_unavailable=ModelUnavailable("code", "paused", None, "9999-12-31T23:59:59-01:00"),
+    ))
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+
+    result = await AgentRunner().run(make_run_spec(
+        provider,
+        initial_messages=[{"role": "user", "content": "hello"}],
+        tools=tools,
+        model="code",
+        max_iterations=3,
+        max_tool_result_chars=10_000,
+    ))
+
+    assert result.final_content == 'The model "code" is paused for now. Please try again later.'
+    assert result.failure_error_kind == "model_unavailable"

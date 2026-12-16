@@ -35,6 +35,7 @@ from nanobot.providers.base import (
     tool_arguments_json_for_replay,
 )
 from nanobot.providers.inference_gateway import (
+    GATEWAY_VIRTUAL_MODEL_IDS,
     MODEL_UNAVAILABLE,
     SCHEDULING_CLASS_HEADER,
     SESSION_HEADER,
@@ -979,14 +980,13 @@ class OpenAICompatProvider(LLMProvider):
         # the chat template (chat_template_kwargs), not the OpenAI wire
         # fields; it needs the per-request profile applied below, and the
         # scheduling-header branch at the end of this function recognises the
-        # same deployment. An inference gateway serves the same backends, so
-        # a Qwen id behind it gets the same profile.
-        local_qwen = "qwen" in model_name.lower() and (
-            gateway
-            or (
-                bool(spec and spec.name == "custom")
-                and _is_local_endpoint(spec, self.api_base)
-            )
+        # same deployment. The inference-gateway flag does not change this:
+        # whatever body an id gets at a base URL with the flag off, it gets
+        # with the flag on (only the gateway's virtual names differ, below).
+        local_qwen = (
+            "qwen" in model_name.lower()
+            and bool(spec and spec.name == "custom")
+            and _is_local_endpoint(spec, self.api_base)
         )
 
         if spec and spec.supports_prompt_caching:
@@ -995,6 +995,9 @@ class OpenAICompatProvider(LLMProvider):
                 messages, tools = self._apply_cache_control(messages, tools)
 
         model_name = self._request_model_name(model_name)
+        # The gateway's virtual model names take thinking through the chat
+        # template kwargs; every other id keeps its body exactly.
+        gateway_virtual = gateway and model_name.lower() in GATEWAY_VIRTUAL_MODEL_IDS
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -1085,7 +1088,7 @@ class OpenAICompatProvider(LLMProvider):
 
         if strip_effort:
             wire_effort = None
-        elif wire_effort and semantic_effort != "none" and not (local_qwen or gateway):
+        elif wire_effort and semantic_effort != "none" and not (local_qwen or gateway_virtual):
             # The local Qwen deployment does not implement the OpenAI wire
             # reasoning_effort field; its thinking mode travels in the chat
             # template kwargs set by the profile below, so sending the wire
@@ -1184,8 +1187,8 @@ class OpenAICompatProvider(LLMProvider):
             extra_body["repetition_penalty"] = 1.0
             extra_body["chat_template_kwargs"] = chat_template_kwargs
             kwargs["extra_body"] = extra_body
-        elif gateway and reasoning_effort is not None:
-            # Any other id behind the inference gateway (auto, fast, code...):
+        elif gateway_virtual and reasoning_effort is not None:
+            # A virtual name behind the inference gateway (auto, fast, code):
             # the turn's explicit thinking choice travels in the chat template
             # kwargs, which the gateway maps onto each backend. With no effort
             # set, nothing is sent and the gateway applies the model's default.

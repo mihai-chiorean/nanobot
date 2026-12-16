@@ -12,8 +12,11 @@ What the runtime adds with the flag on:
 * ``X-Ziggy-Session``: sha256 hex of the session key, so the gateway can keep
   one conversation on one backend. The raw key is never sent.
 * ``X-Ziggy-Scheduling-Class``: ``foreground`` or ``background``.
-* ``chat_template_kwargs.enable_thinking`` when the turn sets a reasoning
-  effort; with no effort the gateway applies the model's own default.
+* For the gateway's virtual model names only (``auto``, ``fast``, ``code``):
+  ``chat_template_kwargs.enable_thinking`` when the turn sets a reasoning
+  effort, and no wire ``reasoning_effort`` field; with no effort the gateway
+  applies the model's own default. Every other id keeps the exact body it
+  gets with the flag off at the same base URL.
 
 What the runtime reads back:
 
@@ -35,9 +38,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, cast
 
+from nanobot.utils.markdown_text import markdown_inline_literal
+
 SESSION_HEADER = "X-Ziggy-Session"
 ROUTED_MODEL_HEADER = "X-Ziggy-Routed-Model"
 SCHEDULING_CLASS_HEADER = "X-Ziggy-Scheduling-Class"
+
+GATEWAY_VIRTUAL_MODEL_IDS = frozenset({"auto", "fast", "code"})
+"""Gateway model names that resolve to a backend at the gateway."""
 
 MODEL_UNAVAILABLE = "model_unavailable"
 """Error code in the gateway body, and the error kind the runtime reports."""
@@ -54,7 +62,10 @@ def _clean_text(value: object) -> str | None:
     """Return printable, bounded text, or ``None`` for anything unusable."""
     if not isinstance(value, str):
         return None
-    text = "".join(ch if ch.isprintable() else " " for ch in value)
+    # Bound the work on a huge value before looking at every character.
+    text = "".join(
+        ch if ch.isprintable() else " " for ch in value[: _MAX_FIELD_CHARS * 4]
+    )
     text = " ".join(text.split())
     if not text:
         return None
@@ -122,34 +133,59 @@ def parse_model_unavailable(payload: object) -> ModelUnavailable | None:
     )
 
 
+_GENERIC_MESSAGE = "The model is not available right now. Please try again later."
+
+
 def _format_until(value: str | None) -> str | None:
     if not value:
         return None
     try:
         when = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        # Edge-of-range values (year 9999 west of UTC, year 1 east of it)
+        # parse but overflow here.
+        when = when.astimezone(timezone.utc)
+        return f"{when:%H:%M} UTC on {when:%b} {when.day}"
+    except (ValueError, OverflowError, TypeError):
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    when = when.astimezone(timezone.utc)
-    return f"{when:%H:%M} UTC on {when:%b} {when.day}"
 
 
-def model_unavailable_message(info: ModelUnavailable | None) -> str:
-    """Return the plain sentence shown to the user for this failure."""
-    if info is None:
+def _literal(value: object) -> str | None:
+    """Gateway text as literal Markdown: one bounded line, syntax escaped."""
+    text = _clean_text(value)
+    if text is None:
+        return None
+    return markdown_inline_literal(text.rstrip("."), _MAX_FIELD_CHARS)
+
+
+def _compose(info: object) -> str:
+    if not isinstance(info, ModelUnavailable):
         info = ModelUnavailable()
-    name = f'The model "{info.model}"' if info.model else "The model"
-    status = (info.status or "").lower()
-    until = _format_until(info.status_until)
+    model = _literal(info.model)
+    name = f'The model "{model}"' if model else "The model"
+    status = (_clean_text(info.status) or "").lower()
+    until = _format_until(_clean_text(info.status_until))
     if status == "paused":
         head = f"{name} is paused until {until}" if until else f"{name} is paused for now"
     elif status == "down":
         head = f"{name} is offline right now"
     else:
         head = f"{name} is not available right now"
-    reason = info.status_reason
+    reason = _literal(info.status_reason)
     if reason:
-        reason = reason.rstrip(".")
         head = f"{head}: {reason}"
     return f"{head}. Please try again later."
+
+
+def model_unavailable_message(info: ModelUnavailable | None) -> str:
+    """Return the plain sentence shown to the user for this failure.
+
+    Total: any field value, of any type, yields a sentence. The model id and
+    reason come from the gateway and are rendered as literal text because
+    chat surfaces render Markdown.
+    """
+    try:
+        return _compose(info)
+    except Exception:
+        return _GENERIC_MESSAGE
