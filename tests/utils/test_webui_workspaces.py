@@ -119,7 +119,9 @@ def test_workspace_payload_uses_webui_default_access_mode(tmp_path, monkeypatch)
 
     assert payload["default_access_mode"] == "full"
     assert payload["default_scope"]["project_path"] == str(default.resolve())
-    assert payload["default_scope"]["access_mode"] == "full"
+    # The preference is recorded but cannot raise the operator ceiling.
+    assert payload["default_scope"]["access_mode"] == "restricted"
+    assert payload["controls"]["can_use_full_access"] is False
 
 
 def test_legacy_restricted_webui_default_access_mode_maps_to_default(tmp_path, monkeypatch) -> None:
@@ -150,8 +152,9 @@ def test_webui_default_access_applies_to_unscoped_old_sessions(tmp_path, monkeyp
     )
 
     assert scope.project_path == default.resolve()
-    assert scope.access_mode == "full"
-    assert new_scope.access_mode == "full"
+    # A UI preference cannot raise the operator-configured restriction.
+    assert scope.access_mode == "restricted"
+    assert new_scope.access_mode == "restricted"
 
 
 def test_indexed_scope_preserves_missing_and_explicit_null_semantics(tmp_path, monkeypatch) -> None:
@@ -177,7 +180,9 @@ def test_indexed_scope_preserves_missing_and_explicit_null_semantics(tmp_path, m
         default_scope=webui_default,
     )
 
-    assert missing.access_mode == "full"
+    # The "full" preference cannot raise the operator ceiling, so the WebUI
+    # default and the explicit-null fallback agree.
+    assert missing.access_mode == "restricted"
     assert explicit_null.access_mode == "restricted"
 
 
@@ -191,7 +196,7 @@ def test_webui_default_access_does_not_override_explicit_session_scope(tmp_path,
     controller = WebUIWorkspaceController(
         session_manager=sessions,
         default_workspace=default,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,
     )
     explicit = default_workspace_scope(project, restrict_to_workspace=False)
     controller.persist_scope("explicit-chat", explicit)
@@ -215,7 +220,7 @@ def test_scope_for_session_key_reads_metadata_without_full_history(
     controller = WebUIWorkspaceController(
         session_manager=sessions,
         default_workspace=default,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,
     )
     explicit = default_workspace_scope(project, restrict_to_workspace=False)
     controller.persist_scope("metadata-only", explicit)
@@ -289,7 +294,7 @@ def test_scope_for_session_key_always_reads_the_active_store(tmp_path, monkeypat
     controller = WebUIWorkspaceController(
         session_manager=sessions,
         default_workspace=default,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,
     )
 
     first = controller.scope_for_session_key("websocket:cached")
@@ -312,7 +317,7 @@ def test_remote_existing_chat_can_reduce_its_workspace_access(tmp_path, monkeypa
     controller = WebUIWorkspaceController(
         session_manager=sessions,
         default_workspace=default,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,
     )
     controller.persist_scope(
         "remote-chat",
@@ -384,7 +389,8 @@ def test_remote_new_chat_allows_project_selection_only_in_restricted_mode(
     else:
         with pytest.raises(
             WorkspaceScopeError,
-            match="full workspace access is unavailable for this connection",
+            match="full workspace access is (unavailable for this connection"
+            "|disabled by the operator configuration)",
         ):
             resolve()
 
@@ -395,7 +401,7 @@ def test_project_selection_can_remain_disabled_for_untrusted_connections(
 ) -> None:
     monkeypatch.setattr("nanobot.webui.workspaces.get_webui_dir", lambda: tmp_path / "webui")
     default = tmp_path / "default"
-    other = tmp_path / "other"
+    other = default / "other"  # inside the ceiling: only the connection gate applies
     default.mkdir()
     other.mkdir()
     controller = WebUIWorkspaceController(

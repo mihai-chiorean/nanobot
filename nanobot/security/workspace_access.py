@@ -39,6 +39,13 @@ class WorkspaceScopeError(ValueError):
         self.status = status
 
 
+class WorkspaceScopeCeilingError(WorkspaceScopeError):
+    """Raised when a scope exceeds the operator-configured workspace authority."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status=403)
+
+
 @dataclass(frozen=True)
 class WorkspaceSandboxStatus:
     """Resolved workspace sandbox state for runtime display and tooling."""
@@ -161,8 +168,23 @@ class WorkspaceScopeResolver:
             return
         metadata_data = cast(dict[str, Any], metadata)
         raw = metadata_data.get(WORKSPACE_SCOPE_METADATA_KEY)
-        if isinstance(raw, dict):
-            session.metadata[WORKSPACE_SCOPE_METADATA_KEY] = dict(cast(dict[str, Any], raw))
+        if not isinstance(raw, dict):
+            return
+        try:
+            validate_workspace_scope_payload(
+                raw,
+                default_workspace=self.default_workspace,
+                default_restrict_to_workspace=self.default_restrict_to_workspace,
+                source_channel=self.scoped_channel,
+            )
+        except WorkspaceScopeCeilingError:
+            # Never save a scope above the operator ceiling; the turn itself
+            # already ran clamped to the default.
+            session.metadata.pop(WORKSPACE_SCOPE_METADATA_KEY, None)
+            return
+        except WorkspaceScopeError:
+            pass
+        session.metadata[WORKSPACE_SCOPE_METADATA_KEY] = dict(cast(dict[str, Any], raw))
 
 
 def workspace_sandbox_status(
@@ -285,7 +307,64 @@ def validate_workspace_scope_payload(
         raw_mode = default_access_mode(default_restrict_to_workspace)
     if not isinstance(raw_mode, str):
         raise WorkspaceScopeError("access_mode must be a string")
-    return build_workspace_scope(project, raw_mode, source_channel=source_channel)
+    return enforce_workspace_scope_ceiling(
+        build_workspace_scope(project, raw_mode, source_channel=source_channel),
+        default_workspace=default_workspace,
+        default_restrict_to_workspace=default_restrict_to_workspace,
+    )
+
+
+def enforce_workspace_scope_ceiling(
+    scope: WorkspaceScope,
+    *,
+    default_workspace: str | Path,
+    default_restrict_to_workspace: bool,
+) -> WorkspaceScope:
+    """Reject a scope that exceeds the operator-configured workspace authority.
+
+    The ceiling for any requested, saved, drafted or replayed scope is the
+    operator's configuration. When ``restrict_to_workspace`` is enabled, a
+    scope must stay in restricted mode and its project must be the configured
+    workspace or a directory inside it, compared after symlinks and ``..``
+    segments are resolved. Nothing a client sends, and no session metadata or
+    UI preference, can raise that ceiling. Without the restriction the
+    operator has deliberately granted unrestricted tool access, so there is
+    no tighter ceiling to apply here.
+
+    Every path that turns a client payload or persisted metadata into a
+    ``WorkspaceScope`` goes through ``validate_workspace_scope_payload``,
+    which calls this function, so a new entry path cannot skip it.
+    """
+    if not default_restrict_to_workspace:
+        return scope
+    if scope.access_mode != "restricted" or not scope.restrict_to_workspace:
+        raise WorkspaceScopeCeilingError(
+            "full workspace access is disabled by the operator configuration",
+        )
+    root = Path(default_workspace).expanduser().resolve(strict=False)
+    project = scope.project_path.expanduser().resolve(strict=False)
+    if not project.is_relative_to(root):
+        raise WorkspaceScopeCeilingError(
+            "project_path must be inside the configured workspace",
+        )
+    return scope
+
+
+def workspace_scope_within_ceiling(
+    scope: WorkspaceScope,
+    *,
+    default_workspace: str | Path,
+    default_restrict_to_workspace: bool,
+) -> bool:
+    try:
+        enforce_workspace_scope_ceiling(
+            scope,
+            default_workspace=default_workspace,
+            default_restrict_to_workspace=default_restrict_to_workspace,
+        )
+    except WorkspaceScopeCeilingError:
+        return False
+    return True
 
 
 def workspace_scope_from_metadata(
