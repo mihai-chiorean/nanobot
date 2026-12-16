@@ -2823,18 +2823,36 @@ class AgentLoop:
         closed as superseded (``RecoveryCoordinator.admit`` reports it).
         """
         session = ctx.session
-        if session is None or ctx.ephemeral or not session.policy.persist:
+        if session is None or ctx.ephemeral:
+            return
+        self._close_session_turn(session, ctx.msg, ctx.session_key, exc)
+
+    def _close_session_turn(
+        self,
+        session: Session,
+        msg: InboundMessage,
+        session_key: str,
+        exc: BaseException,
+    ) -> None:
+        """The policy half of ``_close_turn_without_save``, given the session.
+
+        ``_dispatch_one`` also calls it for a cancellation that lands outside
+        ``_process_message_impl`` (the turn is then closed by the same rule;
+        a turn already closed where it unwound is left as it is).
+        """
+        policy = getattr(session, "policy", None)
+        if policy is not None and not policy.persist:
             return
         superseded = False
         if isinstance(exc, asyncio.CancelledError):
             if (
                 self._preserve_inflight_turns_on_shutdown
-                or ctx.session_key in self._discarding_sessions
+                or session_key in self._discarding_sessions
             ):
                 return
             superseded = (
-                RECOVERY_INBOUND_METADATA_KEY in ctx.msg.metadata
-                and not self._cancellation_is_user_stop(ctx.session_key)
+                RECOVERY_INBOUND_METADATA_KEY in msg.metadata
+                and not self._cancellation_is_user_stop(session_key)
             )
         if self._close_unsaved_turn(session, superseded=superseded):
             logger.info("Closed the unsaved turn for session {}", session.key)
@@ -3008,7 +3026,7 @@ class AgentLoop:
                             session_key,
                             exc_info=True,
                         )
-                    # The turn itself was closed where it unwound
+                    # The turn itself is closed where it unwound
                     # (``_close_turn_without_save``): partial context kept,
                     # marker gone. Gateway shutdown keeps the checkpoint for
                     # RecoveryCoordinator instead, and a discarded session is
@@ -3018,6 +3036,22 @@ class AgentLoop:
                         or self._preserve_inflight_turns_on_shutdown
                     ):
                         raise
+                    # A cancellation that landed outside the turn body (before
+                    # it started, or in a wrapper) is closed by the same rule;
+                    # a turn already closed is left as it is.
+                    try:
+                        self._close_session_turn(
+                            self.sessions.get_or_create(self._effective_session_key(msg)),
+                            msg,
+                            session_key,
+                            asyncio.CancelledError(),
+                        )
+                    except Exception as close_exc:
+                        logger.warning(
+                            "Could not close the cancelled turn for {}: {}",
+                            session_key,
+                            type(close_exc).__name__,
+                        )
                     # Ziggy-local (MIT-1010): a Work subscriber is waiting on a
                     # terminal status.changed; without one the task is left
                     # "running" forever on every client.

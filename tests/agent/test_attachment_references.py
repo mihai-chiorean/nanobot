@@ -108,7 +108,10 @@ async def test_document_reference_survives_session_reload(tmp_path: Path) -> Non
     loop.sessions.invalidate(session_key)
     persisted = loop.sessions.get_or_create(session_key)
 
-    assert [message["role"] for message in persisted.messages] == ["user"]
+    # MIT-2369: the failed turn is closed where it unwound, so its
+    # interruption row follows the stored user row.
+    assert [message["role"] for message in persisted.messages] == ["user", "assistant"]
+    assert persisted.messages[1].get("_recovery_interrupted") is True
     assert persisted.messages[0]["content"] == (
         f"review this\n\n[Attachment: {doc_path.resolve()}]"
     )
