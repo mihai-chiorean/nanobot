@@ -137,8 +137,8 @@ async def test_cron_tool_keeps_task_local_context(tmp_path) -> None:
 
     result_one, result_two = await asyncio.gather(task_one(), task_two())
 
-    assert result_one.startswith("Created job")
-    assert result_two.startswith("Created job")
+    assert result_one.startswith("Created reminder")
+    assert result_two.startswith("Created reminder")
 
     jobs = tool._cron.list_jobs()
     assert {job.payload.session_key for job in jobs} == {"feishu:chat-a", "email:chat-b"}
@@ -268,7 +268,7 @@ async def test_cron_tool_basic_request_context_and_execute(tmp_path) -> None:
         RequestContext(channel="wechat", chat_id="user-789", session_key="wechat:user-789")
     ):
         result = await tool.execute(action="add", message="standup", every_seconds=300)
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
 
     jobs = tool._cron.list_jobs()
     assert len(jobs) == 1
@@ -291,7 +291,7 @@ async def test_webui_cron_tool_uses_origin_session_when_unified_enabled(tmp_path
         )
     ):
         result = await tool.execute(action="add", message="standup", every_seconds=300)
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
 
     jobs = tool._cron.list_jobs()
     assert len(jobs) == 1
@@ -325,7 +325,7 @@ async def test_cron_tool_snapshots_only_persistable_request_metadata(tmp_path) -
         ):
             result = await tool.execute(action="add", message="standup", every_seconds=300)
 
-        assert result.startswith("Created job")
+        assert result.startswith("Created reminder")
         jobs = service.list_jobs()
         assert len(jobs) == 1
         assert jobs[0].payload.origin_metadata == {"webui": True}
@@ -349,7 +349,7 @@ async def test_cron_tool_preserves_thread_scoped_session_key(tmp_path) -> None:
         )
     ):
         result = await tool.execute(action="add", message="check thread", every_seconds=300)
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
 
     jobs = tool._cron.list_jobs()
     assert len(jobs) == 1

@@ -256,7 +256,13 @@ class CronTool(Tool):
             origin_chat_id=origin_chat_id,
             origin_metadata=origin_metadata,
         )
-        return f"Created job '{job.name}' (id: {job.id})"
+        # The job is delivered to the chat it was created from (the origin
+        # captured above), whatever the channel: for the user that is "this chat".
+        return (
+            f"Created reminder '{job.name}' (id: {job.id}), "
+            f"{self._format_timing(job.schedule)}. It will be posted in this chat. "
+            "It is listed under Reminders in Automations."
+        )
 
     def _format_timing(self, schedule: CronSchedule) -> str:
         """Format schedule as a human-readable timing string."""
