@@ -12,6 +12,10 @@ edge-of-range timestamps, where the detector itself raises: B5). The rows
 under "added in review" were recorded the same way, on the same base commit.
 The refactor must keep every row. Do not edit an expected value to make a change pass.
 
+The rows under "producers of USER-kind turns" (MIT-2369) were recorded the
+same way, on base commit 9e6c75cc: one row per producer that reaches the
+detector as a USER-kind turn, so a fix shows exactly which decisions move.
+
 All sessions, ids and texts are invented.
 """
 
@@ -25,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -91,6 +95,9 @@ class Row:
     last_archived: int = 0
     # Naive timestamps are read as local time: rows that depend on it pin it.
     tz: str | None = None
+    channel: str = "websocket"
+    sender_id: str = "user"
+    input_role: Literal["user", "system"] | None = None
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
@@ -365,6 +372,80 @@ ROWS: list[Row] = [
         ],
         "call_a",
     ),
+    # -- producers of USER-kind turns (MIT-2369), recorded on 9e6c75cc -------
+    # Typed by the user: these must keep answering.
+    Row(
+        "producer_chat_channel_adapter",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        channel="telegram",
+    ),
+    Row("producer_cli", [_user("go", 2), _ask_row(1, _call("call_a"))], "call_a", channel="cli"),
+    Row("producer_api", [_user("go", 2), _ask_row(1, _call("call_a"))], "call_a", channel="api"),
+    Row(
+        "producer_followup_requeued_after_restart",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        metadata={"_recovery_followup_id": "fu_1"},
+    ),
+    Row(
+        "producer_background_work_reply",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        metadata={"work_task_id": "work_1", "work_mode": "background"},
+    ),
+    # Not typed by the user.
+    Row(
+        "producer_local_trigger",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="Invented trigger payload",
+        sender_id="trigger-sender",
+        metadata={"_local_trigger": {"trigger_id": "trg_1", "delivery_id": "dlv_1"}},
+    ),
+    Row(
+        "producer_scheduled_work",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="Invented stored instruction",
+        metadata={"work_task_id": "work_1", "work_mode": "scheduled", "cron_job_id": "job_1"},
+    ),
+    Row(
+        "producer_session_message",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="Invented note from another session",
+        channel="system",
+        sender_id="session",
+        input_role="user",
+        metadata={
+            "_session_message": {
+                "message_id": "msg_1",
+                "created_at_ms": 1,
+                "expect_reply": False,
+                "source_handle": "other",
+                "source_session_key": "websocket:other",
+                "target_session_key": "websocket:table",
+            }
+        },
+    ),
+    Row(
+        "producer_session_reply_timeout",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="No reply from @other after 60 seconds.",
+        channel="system",
+        sender_id="session_timeout",
+        input_role="user",
+    ),
+    Row(
+        # The heartbeat job runs in its own ``heartbeat`` session through
+        # ``process_direct`` and carries no marker of its own.
+        "producer_heartbeat",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="You are executing periodic heartbeat tasks.",
+    ),
 ]
 
 
@@ -380,11 +461,12 @@ def _context(row: Row) -> SimpleNamespace:
     )
     session.last_archived = row.last_archived
     msg = InboundMessage(
-        channel="websocket",
-        sender_id="user",
+        channel=row.channel,
+        sender_id=row.sender_id,
         chat_id="table",
         content=row.content,
         metadata=dict(row.metadata),
+        input_role=row.input_role,
     )
     return SimpleNamespace(
         kind=row.kind,
