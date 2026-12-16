@@ -15,7 +15,17 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Collection, Generator, Iterable, Protocol, TypedDict, cast
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    cast,
+)
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
@@ -31,6 +41,12 @@ from nanobot.providers.base import ProviderConversationState
 from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
     public_history_message,
+)
+from nanobot.session.ask_ledger import (
+    ASK_LEDGER_RECORD_FIELD,
+    ask_ledger_rev,
+    refresh_ask_ledger,
+    stored_ask_ledger,
 )
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.model_selection import SESSION_MODEL_PRESET_METADATA_KEY
@@ -191,6 +207,10 @@ class Session:
     # Keep the legacy storage name while persisted sessions and SDK callers migrate.
     last_consolidated: int = 0
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
+    # MIT-2368: derived ask_user ledger (``nanobot.session.ask_ledger``). Kept
+    # beside ``metadata`` on the record's first line, recomputed from the
+    # messages on every full write; ``None`` until first computed.
+    ask_ledger: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     policy: SessionPolicy = field(default_factory=SessionPolicy, repr=False, compare=False)
     # A background caller may retain this object beyond cache eviction/delete.
     # Never let that old object recreate a deleted conversation on its next save.
@@ -406,6 +426,9 @@ class SessionMetadataPayload(TypedDict):
     created_at: str | None
     updated_at: str | None
     metadata: dict[str, Any]
+    # MIT-2368: the record's stored ask ledger; absent when it has none
+    # (a record written by a runtime without the ledger).
+    ask_ledger: NotRequired[dict[str, Any]]
 
 
 class SessionInfo(TypedDict):
@@ -1036,6 +1059,7 @@ class JsonlSessionStore:
             updated_at: datetime | None = None
             last_consolidated = 0
             provider_state: ProviderConversationState | None = None
+            ask_ledger: dict[str, Any] | None = None
 
             with open(path, encoding="utf-8") as f:
                 for line in f:
@@ -1067,6 +1091,7 @@ class JsonlSessionStore:
                             else None
                         )
                         last_consolidated = _archive_offset(data)
+                        ask_ledger = stored_ask_ledger(data.get(ASK_LEDGER_RECORD_FIELD))
                     elif record_type == _PROVIDER_STATE_RECORD_TYPE:
                         provider_state = ProviderConversationState.from_private_record(
                             data.get("state")
@@ -1082,6 +1107,7 @@ class JsonlSessionStore:
                 metadata=metadata,
                 last_consolidated=last_consolidated,
                 provider_state=provider_state,
+                ask_ledger=ask_ledger,
             )
             self._overlay_runtime_checkpoint_unlocked(session, path)
             return session
@@ -1113,6 +1139,7 @@ class JsonlSessionStore:
             updated_at: datetime | None = None
             last_consolidated = 0
             provider_state: ProviderConversationState | None = None
+            ask_ledger: dict[str, Any] | None = None
             skipped = 0
 
             with open(path, encoding="utf-8") as f:
@@ -1147,6 +1174,7 @@ class JsonlSessionStore:
                             with suppress(ValueError):
                                 updated_at = datetime.fromisoformat(updated_at_value)
                         last_consolidated = _archive_offset(data)
+                        ask_ledger = stored_ask_ledger(data.get(ASK_LEDGER_RECORD_FIELD))
                     elif record_type == _PROVIDER_STATE_RECORD_TYPE:
                         candidate = ProviderConversationState.from_private_record(
                             data.get("state")
@@ -1172,6 +1200,7 @@ class JsonlSessionStore:
                 metadata=metadata,
                 last_consolidated=last_consolidated,
                 provider_state=provider_state,
+                ask_ledger=ask_ledger,
             )
             self._overlay_runtime_checkpoint_unlocked(session, path)
             return session
@@ -1316,6 +1345,10 @@ class JsonlSessionStore:
 
     def _save_unlocked(self, session: Session, *, fsync: bool = False) -> None:
         path = self.get_session_path(session.key)
+        # MIT-2368: every full record write carries a freshly derived ask
+        # ledger. It is recomputed from the messages being written, never
+        # patched, so the stored copy cannot drift from the transcript.
+        refresh_ask_ledger(session)
         tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
 
         try:
@@ -1326,6 +1359,7 @@ class JsonlSessionStore:
                     "created_at": session.created_at.isoformat(),
                     "updated_at": session.updated_at.isoformat(),
                     "metadata": session.metadata,
+                    ASK_LEDGER_RECORD_FIELD: session.ask_ledger,
                     "last_archived": session.last_archived,
                     # Keep old nanobot releases able to read sessions written
                     # during the field-name migration.
@@ -1362,6 +1396,34 @@ class JsonlSessionStore:
                         os.close(fd)
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    def update_ask_ledger(self, key: str, ledger: dict[str, Any] | None) -> bool:
+        """Atomically replace only the record's ask ledger (MIT-2368).
+
+        Used when the in-flight resume state changes without a transcript
+        write. The rest of the first line and every later line are copied.
+        """
+        with self._session_files_lock:
+            path = self.get_session_path(key)
+            if not path.exists():
+                return False
+            tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            try:
+                with open(path, encoding="utf-8") as source:
+                    data = _json_object(json.loads(source.readline()))
+                    if data.get("_type") != "metadata":
+                        return False
+                    data[ASK_LEDGER_RECORD_FIELD] = ledger
+                    with open(tmp_path, "x", encoding="utf-8") as target:
+                        target.write(json.dumps(data, ensure_ascii=False) + "\n")
+                        shutil.copyfileobj(source, target)
+                os.replace(tmp_path, path)
+                return True
+            except _SESSION_DATA_ERRORS as exc:
+                logger.warning("Failed to update the ask ledger of session {}: {}", key, exc)
+                return False
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     def update_metadata(
         self,
@@ -1522,7 +1584,7 @@ class JsonlSessionStore:
                     key_value = cast(object, data.get("key"))
                     created_at_value = cast(object, data.get("created_at"))
                     updated_at_value = cast(object, data.get("updated_at"))
-                    return {
+                    payload: SessionMetadataPayload = {
                         "key": key_value if isinstance(key_value, str) and key_value else key,
                         "created_at": (
                             created_at_value if isinstance(created_at_value, str) else None
@@ -1536,18 +1598,25 @@ class JsonlSessionStore:
                             else {}
                         ),
                     }
+                    ask_ledger = stored_ask_ledger(data.get(ASK_LEDGER_RECORD_FIELD))
+                    if ask_ledger is not None:
+                        payload["ask_ledger"] = ask_ledger
+                    return payload
             return None
         except _SESSION_DATA_ERRORS as e:
             logger.warning("Failed to read session metadata {}: {}", key, e)
             repaired = self._repair_unlocked(key, path=path)
             if repaired is not None:
                 logger.info("Recovered read-only session metadata {} from corrupt file", key)
-                return {
+                recovered: SessionMetadataPayload = {
                     "key": repaired.key,
                     "created_at": repaired.created_at.isoformat(),
                     "updated_at": repaired.updated_at.isoformat(),
                     "metadata": repaired.metadata,
                 }
+                if repaired.ask_ledger is not None:
+                    recovered["ask_ledger"] = repaired.ask_ledger
+                return recovered
             return None
 
     def list_sessions(self) -> list[SessionInfo]:
@@ -1691,6 +1760,10 @@ class SessionManager:
         self._overflow_cache: WeakValueDictionary[str, Session] = WeakValueDictionary()
         self._max_cached_sessions = SESSION_CACHE_MAX_SIZE
         self._delete_observer: Callable[[str], None] | None = None
+        # MIT-2368: told (with the session key) when a write changed a
+        # session's ask ledger. Observers may run on a worker thread and must
+        # only hand off; they never fail a save.
+        self._ask_state_observers: list[Callable[[str], None]] = []
 
     def _remember(self, session: Session) -> None:
         """Keep recent sessions strongly cached without duplicating live objects."""
@@ -1826,8 +1899,51 @@ class SessionManager:
         """Attempt to recover a session from a corrupt JSONL file."""
         return self._jsonl_store.repair(key, path=path)
 
+    def add_ask_state_observer(self, observer: Callable[[str], None]) -> Callable[[], None]:
+        """Register *observer* for ask-ledger changes; returns the remover (MIT-2368)."""
+        self._ask_state_observers.append(observer)
+
+        def _remove() -> None:
+            with suppress(ValueError):
+                self._ask_state_observers.remove(observer)
+
+        return _remove
+
+    def _notify_ask_state(self, key: str) -> None:
+        for observer in list(self._ask_state_observers):
+            try:
+                observer(key)
+            except Exception as exc:
+                # Derived notification: it must never fail the write. Only the
+                # key and the error type are logged: a rendered traceback
+                # could carry the question text from local variables.
+                logger.warning(
+                    "ask_state observer failed for session {}: {}",
+                    key,
+                    type(exc).__name__,
+                )
+
+    def refresh_ask_ledger(self, session: Session) -> bool:
+        """Recompute *session*'s ask ledger and persist it alone if it changed.
+
+        Used when the in-flight resume state changes without a transcript
+        write (MIT-2368). Returns whether the ledger changed.
+        """
+        with self.locked_session_files():
+            if not session.policy.persist or session.deleted:
+                return False
+            if not refresh_ask_ledger(session):
+                return False
+            if not self._get_session_path(session.key).exists():
+                # Nothing on disk yet; the first save writes the ledger.
+                return True
+            self._jsonl_store.update_ask_ledger(session.key, session.ask_ledger)
+        self._notify_ask_state(session.key)
+        return True
+
     def save(self, session: Session, *, fsync: bool = False) -> None:
         """Persist a live session and retain it in the cache."""
+        ask_rev_before = ask_ledger_rev(session.ask_ledger)
         with self.locked_session_files():
             if not session.policy.persist or session.deleted:
                 return
@@ -1839,16 +1955,28 @@ class SessionManager:
                     self._indexer.on_session_saved(session)
                 except Exception:
                     logger.exception("Recall index update failed for {}", session.key)
+        if ask_ledger_rev(session.ask_ledger) != ask_rev_before:
+            self._notify_ask_state(session.key)
 
     def save_runtime_checkpoint(self, session: Session) -> None:
         """Persist volatile recovery state without rewriting long history."""
+        ask_rev_before = ask_ledger_rev(session.ask_ledger)
         with self.locked_session_files():
             if not session.policy.persist or session.deleted:
                 return
             if self._store is self._jsonl_store:
                 self._jsonl_store.save_runtime_checkpoint(session)
                 self._remember(session)
-                return
+                checkpoint_only = True
+            else:
+                checkpoint_only = False
+        if checkpoint_only:
+            # A first checkpoint of a session with no file writes the full
+            # record (and so a fresh ask ledger).
+            if ask_ledger_rev(session.ask_ledger) != ask_rev_before:
+                self._notify_ask_state(session.key)
+            return
+        with self.locked_session_files():
             # Third-party stores keep their existing all-or-nothing semantics until
             # they opt into a dedicated checkpoint primitive.
             self.save(session)

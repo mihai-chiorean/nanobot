@@ -1184,6 +1184,9 @@ def _run_gateway(
             tasks,
             console.print,
         )
+        # MIT-2368: session saves may run on worker threads; ask_state frames
+        # are published from this loop.
+        webui_turn_coordinator.bind_event_loop(asyncio.get_running_loop())
         try:
             # Re-read once on first admission to close the watcher subscription window.
             agent.runtime_resolver.invalidate()

@@ -8,6 +8,7 @@ from loguru import logger
 
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.outbound_events import (
+    AskStateSyncEvent,
     ContextCompactionEvent,
     GoalStateSyncEvent,
     GoalStatusEvent,
@@ -84,6 +85,8 @@ class WebUIOutboundTransport(Protocol):
 
     async def send_goal_state(self, chat_id: str, blob: dict[str, Any]) -> None: ...
 
+    async def send_ask_state(self, chat_id: str, blob: dict[str, Any]) -> None: ...
+
     async def send_goal_status(
         self,
         chat_id: str,
@@ -129,6 +132,9 @@ class WebUIOutboundProjector:
             if event["event"] == "goal_state":
                 await self._transport.send_goal_state(chat_id, event["goal_state"])
                 continue
+            if event["event"] == "ask_state":
+                await self._transport.send_ask_state(chat_id, event["ask_state"])
+                continue
             await self._transport.send_goal_status(
                 chat_id,
                 "running",
@@ -166,6 +172,7 @@ class WebUIOutboundProjector:
                 SessionUpdatedEvent,
                 GoalStatusEvent,
                 GoalStateSyncEvent,
+                AskStateSyncEvent,
                 ContextCompactionEvent,
             )
             log = (
@@ -212,6 +219,11 @@ class WebUIOutboundProjector:
                     msg.chat_id,
                     event.goal_state or {"active": False},
                 )
+            return
+        if isinstance(event, AskStateSyncEvent):
+            if conns:
+                await self._transport.send_ask_state(msg.chat_id, event.ask_state)
+                await self._transport.send_session_updated(msg.chat_id, scope="metadata")
             return
         if isinstance(event, GoalStatusEvent):
             turn_id = (msg.metadata or {}).get(WEBUI_TURN_METADATA_KEY)

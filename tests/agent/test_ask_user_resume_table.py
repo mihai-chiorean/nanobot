@@ -25,9 +25,9 @@ import pytest
 
 from nanobot.agent.loop import AgentLoop, TurnKind
 from nanobot.bus.events import InboundMessage
+from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import Session, SessionPolicy
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
-from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 
 
 def _ts(hours_ago: float) -> str:

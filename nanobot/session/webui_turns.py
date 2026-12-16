@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from nanobot.agent.tools.context import current_request_context
 from nanobot.agent.turn_delivery import TurnRoute
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.outbound_events import (
+    AskStateSyncEvent,
     GoalStateSyncEvent,
     GoalStatusEvent,
     RuntimeModelUpdatedEvent,
@@ -40,6 +42,7 @@ from nanobot.llm_usage.context import llm_usage_source
 from nanobot.providers.base import LLMProvider, LLMUsage
 from nanobot.providers.fallback_provider import FallbackModelObserver
 from nanobot.runtime_context import public_history_message
+from nanobot.session.ask_ledger import ask_state, stored_ask_ledger
 from nanobot.session.goal_state import goal_state_ws_blob
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import Session, SessionManager
@@ -55,7 +58,7 @@ from nanobot.webui.metadata import (
     WEBSOCKET_TURN_OWNER_METADATA_KEY,
     WEBUI_TURN_METADATA_KEY,
 )
-from nanobot.webui.session_identity import is_webui_session_key
+from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
 from nanobot.webui.transcript import append_session_message_input
 
 WEBUI_SESSION_METADATA_KEY = "webui"
@@ -650,9 +653,72 @@ class WebuiTurnCoordinator:
     sessions: SessionManager
     schedule_background: Callable[[Awaitable[None]], None]
     recovery: RecoveryCoordinator | None = None
+    # MIT-2368: the event loop that owns the bus; ask-ledger changes reported
+    # by the session store (possibly on a worker thread) are handed to it.
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _ask_sent_rev: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+
+    def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Name the loop that publishes ``ask_state`` frames (MIT-2368)."""
+        self._loop = loop
+
+    def _on_ask_state_changed(self, session_key: str) -> None:
+        """Session-store observer: may run on any thread, so it only hands off.
+
+        Nothing is sent from here: the frame is built and published on the
+        bound event loop. Without a running loop the change is not announced;
+        clients still read it from history.
+        """
+        if not is_webui_session_key(session_key):
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._schedule_ask_state, session_key)
+
+    def _schedule_ask_state(self, session_key: str) -> None:
+        self.schedule_background(self._publish_ask_state(session_key))
+
+    def current_ask_state(self, session_key: str) -> dict[str, Any] | None:
+        """The session's ``ask_state`` from its stored ledger, or ``None``."""
+        session = self.sessions.get_cached(session_key)
+        if session is not None:
+            stored: object = session.ask_ledger
+        else:
+            snapshot = self.sessions.read_session_metadata(session_key)
+            stored = snapshot.get("ask_ledger") if snapshot is not None else None
+        ledger = stored_ask_ledger(stored)
+        if ledger is None:
+            return None
+        return ask_state(ledger, session_key=session_key)
+
+    async def _publish_ask_state(self, session_key: str) -> None:
+        blob = self.current_ask_state(session_key)
+        if blob is None:
+            return
+        rev = blob["rev"]
+        sent = self._ask_sent_rev.get(session_key)
+        # Several writes in one burst are announced once: a frame for a rev
+        # already sent (or older) carries nothing new.
+        if isinstance(sent, int) and isinstance(rev, int) and rev <= sent:
+            return
+        chat_id = webui_chat_id(session_key)
+        if chat_id is None:
+            return
+        if isinstance(rev, int):
+            self._ask_sent_rev[session_key] = rev
+        await self.bus.publish_outbound(
+            outbound_message_for_event(
+                channel="websocket",
+                chat_id=chat_id,
+                event=AskStateSyncEvent(ask_state=blob),
+            )
+        )
+
     def subscribe(self) -> Callable[[], None]:
         """Subscribe this coordinator to runtime events."""
         unsubscribe = [
+            self.sessions.add_ask_state_observer(self._on_ask_state_changed),
             self.bus.subscribe(
                 self._handle_user_input_accepted,
                 UserInputAccepted,
@@ -887,6 +953,7 @@ class WebuiTurnCoordinator:
                     ),
                     used=used,
                     other_steps=other_steps,
+                    ask_state=_with_asks(self.current_ask_state(session_key)),
                 ),
                 metadata=msg.metadata,
             )
@@ -940,3 +1007,14 @@ class WebuiTurnCoordinator:
                 metadata=metadata,
             )
         )
+
+
+def _with_asks(blob: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The turn_end copy is left off for a chat that never asked anything.
+
+    The standalone ``ask_state`` frame still goes out on every ``rev``
+    change, including the one that empties the list (a cleared chat).
+    """
+    if blob is None or not blob.get("asks"):
+        return None
+    return blob

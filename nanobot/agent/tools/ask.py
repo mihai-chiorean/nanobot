@@ -2,26 +2,37 @@
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
 from typing import Any, Mapping, cast
 
 from nanobot.agent.tools.base import Tool, tool_parameters
 from nanobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameters_schema
 
+# The transcript helpers live in the session layer (MIT-2368) so the session
+# store can keep the ask ledger; they are re-exported here unchanged.
+# ``X as X`` marks each name as an explicit re-export.
+from nanobot.session.ask_ledger import (
+    ASK_USER_ANSWER_MAX_AGE_S as ASK_USER_ANSWER_MAX_AGE_S,
+)
+from nanobot.session.ask_ledger import ASK_USER_TOOL_NAME as ASK_USER_TOOL_NAME
+from nanobot.session.ask_ledger import (
+    _assistant_tool_calls as _assistant_tool_calls,  # pyright: ignore[reportPrivateUsage]
+)
+from nanobot.session.ask_ledger import (
+    _parse_timestamp as _parse_timestamp,  # pyright: ignore[reportPrivateUsage]
+)
+from nanobot.session.ask_ledger import (
+    _tool_call_arguments as _tool_call_arguments,  # pyright: ignore[reportPrivateUsage]
+)
+from nanobot.session.ask_ledger import (
+    _tool_call_name as _tool_call_name,  # pyright: ignore[reportPrivateUsage]
+)
+from nanobot.session.ask_ledger import (
+    ask_user_call_is_expired as ask_user_call_is_expired,
+)
+from nanobot.session.ask_ledger import pending_ask_user_id as pending_ask_user_id
+
 STRUCTURED_BUTTON_CHANNELS = frozenset({"telegram", "websocket"})
 
-# A parked ``ask_user`` is only answerable while it is the live tail of the
-# conversation. MIT-1029 asks "what happens when the user never answers": an
-# abandoned question must not be silently resolved by whichever unrelated
-# message happens to arrive days later -- that message is a fresh request, and
-# the stale question is left for the history/compaction path to expire. A
-# question parked longer than this is treated as abandoned and the next plain
-# message starts a new turn instead of becoming the tool result.
-ASK_USER_ANSWER_MAX_AGE_S = 24 * 60 * 60
-
-
-ASK_USER_TOOL_NAME = "ask_user"
 
 # Metadata key a session-bound cron run carries (``nanobot.cron.session_turns``);
 # spelled here rather than imported so this leaf module stays import-light.
@@ -105,104 +116,6 @@ class AskUserTool(Tool):
         raise AskUserInterrupt(question=question, options=options)
 
 
-def _tool_call_name(tool_call: dict[str, Any]) -> str:
-    function = tool_call.get("function")
-    if isinstance(function, dict):
-        function_data = cast(dict[str, Any], function)
-        name = function_data.get("name")
-        if isinstance(name, str):
-            return name
-    name_value = tool_call.get("name")
-    return name_value if isinstance(name_value, str) else ""
-
-
-def _tool_call_arguments(tool_call: dict[str, Any]) -> dict[str, Any]:
-    function_value = tool_call.get("function")
-    raw: Any
-    if isinstance(function_value, dict):
-        raw = cast(dict[str, Any], function_value).get("arguments")
-    else:
-        raw = tool_call.get("arguments")
-    if isinstance(raw, dict):
-        return cast(dict[str, Any], raw)
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-        return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {}
-    return {}
-
-
-def _assistant_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = message.get("tool_calls")
-    if not isinstance(raw, list):
-        return []
-    return [cast(dict[str, Any], item) for item in cast(list[object], raw) if isinstance(item, dict)]
-
-
-def pending_ask_user_id(history: list[dict[str, Any]]) -> str | None:
-    """Return the tool-call id of the newest unanswered ``ask_user`` call."""
-    pending: dict[str, str] = {}
-    for message in history:
-        role = message.get("role")
-        if role == "assistant":
-            for tool_call in _assistant_tool_calls(message):
-                tool_call_id = tool_call.get("id")
-                if isinstance(tool_call_id, str):
-                    pending[tool_call_id] = _tool_call_name(tool_call)
-        elif role == "tool":
-            tool_call_id = message.get("tool_call_id")
-            if isinstance(tool_call_id, str):
-                pending.pop(tool_call_id, None)
-    for tool_call_id, name in reversed(list(pending.items())):
-        if name == "ask_user":
-            return tool_call_id
-    return None
-
-
-def _parse_timestamp(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    # Session rows are written with naive local time (datetime.now().isoformat()),
-    # so a naive value is local time, not UTC. Reading it as UTC shrinks or grows
-    # the answer window by the host's UTC offset (about 7h on the PDT Spark).
-    return parsed if parsed.tzinfo is not None else parsed.astimezone()
-
-
-def ask_user_call_is_expired(
-    history: list[dict[str, Any]],
-    tool_call_id: str,
-    *,
-    max_age_s: float = ASK_USER_ANSWER_MAX_AGE_S,
-    now: datetime | None = None,
-) -> bool:
-    """Whether the assistant row parking ``tool_call_id`` is older than ``max_age_s``.
-
-    Reads the persisted ``timestamp`` the session writer stamps on every row
-    (``Session.add_message``). A missing or unparseable timestamp returns
-    ``False`` so a data glitch never orphans a resumable question; the caller
-    still gates on :func:`pending_ask_user_id`, which is what makes the call
-    resumable in the first place.
-    """
-    for message in reversed(history):
-        if message.get("role") != "assistant":
-            continue
-        for tool_call in _assistant_tool_calls(message):
-            if tool_call.get("id") != tool_call_id or _tool_call_name(tool_call) != "ask_user":
-                continue
-            timestamp = _parse_timestamp(message.get("timestamp"))
-            if timestamp is None:
-                return False
-            base = now if now is not None else datetime.now(timezone.utc)
-            return (base - timestamp).total_seconds() > max_age_s
-    return False
-
-
 def ask_user_tool_result_messages(
     system_prompt: str,
     history: list[dict[str, Any]],
@@ -238,6 +151,19 @@ def ask_user_options_from_messages(messages: list[dict[str, Any]]) -> list[str]:
                     if isinstance(option, str)
                 ]
     return []
+
+
+def ask_user_call_id_from_messages(messages: list[dict[str, Any]]) -> str | None:
+    """The id of the trailing ``ask_user`` call (the one a parked turn waits on)."""
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        for tool_call in reversed(_assistant_tool_calls(message)):
+            if _tool_call_name(tool_call) != "ask_user":
+                continue
+            call_id = tool_call.get("id")
+            return call_id if isinstance(call_id, str) and call_id else None
+    return None
 
 
 def ask_user_outbound(

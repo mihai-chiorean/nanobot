@@ -4,6 +4,7 @@ import re
 import shutil
 import signal
 import urllib.error
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -137,6 +138,9 @@ class _EmptyGatewaySessionManager:
 
     def flush_all(self) -> int:
         return 0
+
+    def add_ask_state_observer(self, observer: object) -> Callable[[], None]:
+        return lambda: None
 
 
 def test_gateway_signal_handler_first_signal_stops_and_second_forces() -> None:
@@ -3449,6 +3453,9 @@ def test_gateway_local_trigger_queue_submits_agent_turns(
 
         def list_sessions(self) -> list[dict[str, object]]:
             return []
+
+        def add_ask_state_observer(self, observer: object) -> Callable[[], None]:
+            return lambda: None
 
     class _FakeCronService:
         def __init__(self) -> None:

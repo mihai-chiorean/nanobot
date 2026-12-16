@@ -73,6 +73,9 @@ class TurnEndEvent(AgentEvent):
     # built-in steps, both lifted from the turn's provenance record.
     used: list[dict[str, Any]] | None = None
     other_steps: int | None = None
+    # MIT-2368: the session's ``ask_state`` when the turn ended. Sent to the
+    # owner's connections only and never written to the transcript journal.
+    ask_state: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,13 @@ class GoalStatusEvent(AgentEvent):
 @dataclass(frozen=True)
 class GoalStateSyncEvent(AgentEvent):
     goal_state: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AskStateSyncEvent(AgentEvent):
+    """MIT-2368: the session's ask ledger changed; carries the new ``ask_state``."""
+
+    ask_state: dict[str, Any]
 
 
 @dataclass(frozen=True)
