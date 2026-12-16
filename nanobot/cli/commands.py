@@ -536,6 +536,68 @@ def sessions_backfill_transcripts(
         raise typer.Exit(1)
 
 
+@sessions_app.command("backfill-titles")
+def sessions_backfill_titles(
+    config: str | None = typer.Option(None, "--config", "-c", help="Path to config file"),
+    workspace: str | None = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
+    limit: int = typer.Option(200, "--limit", help="Maximum sessions to title in one run"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="List candidates without calling the model"),
+    sleep_s: float = typer.Option(
+        1.0, "--sleep", help="Seconds to wait between title generation calls",
+    ),
+) -> None:
+    """Generate titles for existing WebUI chats that have none (MIT-2256).
+
+    Only untitled chats are touched: user-defined or user-edited names are
+    never replaced. Runs one model call at a time so the GPU is never shared
+    with the gateway mid-generation. Session keys and counts are printed;
+    titles and message text are never printed.
+    """
+    import asyncio
+
+    from nanobot.cli.title_backfill import backfill_titles
+    from nanobot.providers.factory import make_provider
+    from nanobot.session.manager import SessionManager
+
+    runtime_config = _load_runtime_config(config, workspace)
+    data_dir = runtime_config.runtime_data_dir
+    manager = SessionManager(
+        runtime_config.workspace_path,
+        sessions_root=data_dir / "sessions" if data_dir is not None else None,
+    )
+    provider = make_provider(runtime_config)
+    model = runtime_config.resolve_preset().model
+    result = asyncio.run(
+        backfill_titles(
+            manager,
+            provider,
+            model,
+            limit=limit,
+            dry_run=dry_run,
+            sleep_s=sleep_s,
+        )
+    )
+    if dry_run:
+        console.print(
+            f"Dry run: scanned {result.scanned} WebUI session(s), "
+            f"{result.candidates} untitled candidate(s) would be titled "
+            f"(limit {limit}). No model calls were made."
+        )
+    else:
+        console.print(
+            f"Scanned {result.scanned} WebUI session(s): titled {result.titled}, "
+            f"rejected {result.rejected}, failed {result.failed}."
+        )
+    for key in result.candidate_keys:
+        console.print(Text(f"- {key}", style="green"))
+    if result.attempted and result.failed == result.attempted:
+        console.print(
+            f"[red]{result.failed} title generation call(s) failed; "
+            "see the nanobot logs.[/red]"
+        )
+        raise typer.Exit(1)
+
+
 # ============================================================================
 # Channel Commands
 # ============================================================================
