@@ -1993,7 +1993,6 @@ def test_reused_call_id_reports_the_latest_ask() -> None:
     ]
 
 
-@pytest.mark.xfail(strict=True, reason="MIT-2368 B5: a naive edge-of-range timestamp makes the resume detector raise")
 def test_b5_naive_edge_of_range_timestamp_is_answerable() -> None:
     from agent.test_ask_user_resume_table import ROWS, detect
 
