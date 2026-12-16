@@ -177,7 +177,7 @@ def _ask_user_asked_at(history: list[dict[str, Any]], tool_call_id: str) -> tupl
         for tool_call in _assistant_tool_calls(message):
             if tool_call.get("id") != tool_call_id or _tool_call_name(tool_call) != "ask_user":
                 continue
-            return True, _parse_timestamp(message.get("timestamp"))
+            return True, _safe_timestamp(message.get("timestamp"))
     return False, None
 
 

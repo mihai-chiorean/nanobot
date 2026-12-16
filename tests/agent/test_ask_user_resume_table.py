@@ -125,6 +125,9 @@ class Row:
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
+# No row records a raise since MIT-2374: an edge-of-range stamp no longer
+# makes the resume detector raise (it is read via _safe_timestamp), but the
+# sentinel stays for any future detector that can raise.
 RAISES_VALUE_ERROR = "<raises ValueError>"
 
 _ANSWERED_THEN_REASKED = [
@@ -357,26 +360,26 @@ ROWS: list[Row] = [
     Row(
         "ts_far_future_naive_utc_host",
         [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T23:59:59")],
-        RAISES_VALUE_ERROR,
+        "call_a",
         tz="UTC",
     ),
     Row(
         "ts_far_future_naive_west_host",
         [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T23:59:59")],
-        RAISES_VALUE_ERROR,
+        "call_a",
         tz="America/Los_Angeles",
     ),
     Row("ts_year_one_aware", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00+00:00")], None),
     Row(
         "ts_year_one_naive_west_host",
         [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00")],
-        RAISES_VALUE_ERROR,
+        "call_a",
         tz="America/Los_Angeles",
     ),
     Row(
         "ts_year_one_naive_east_host",
         [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00")],
-        RAISES_VALUE_ERROR,
+        "call_a",
         tz="Asia/Tokyo",
     ),
     Row("ts_garbage_string", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="not-a-date")], "call_a"),
