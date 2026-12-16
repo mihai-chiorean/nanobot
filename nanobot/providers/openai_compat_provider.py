@@ -523,6 +523,34 @@ def _merge_responses_extra_body(
     return merged
 
 
+def _without_template_thinking(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """``kwargs`` without ``extra_body.chat_template_kwargs.enable_thinking``.
+
+    Copies the containers it changes, so a configured ``extra_body`` dict is
+    never edited in place; empty containers left behind are removed.
+    """
+    extra = kwargs.get("extra_body")
+    if not isinstance(extra, dict):
+        return kwargs
+    template = cast(dict[str, Any], extra).get("chat_template_kwargs")
+    if not isinstance(template, dict) or "enable_thinking" not in template:
+        return kwargs
+    new_template = {
+        k: v for k, v in cast(dict[str, Any], template).items() if k != "enable_thinking"
+    }
+    new_extra = dict(cast(dict[str, Any], extra))
+    if new_template:
+        new_extra["chat_template_kwargs"] = new_template
+    else:
+        new_extra.pop("chat_template_kwargs")
+    out = dict(kwargs)
+    if new_extra:
+        out["extra_body"] = new_extra
+    else:
+        out.pop("extra_body")
+    return out
+
+
 class OpenAICompatProvider(LLMProvider):
     """Unified provider for all OpenAI-compatible APIs.
 
@@ -1252,6 +1280,12 @@ class OpenAICompatProvider(LLMProvider):
             )
             gateway_body["chat_template_kwargs"] = gateway_template
             kwargs["extra_body"] = gateway_body
+
+        if gateway_thinking == "omit":
+            # The gateway's list says this id cannot think. That decision
+            # wins over every branch above (the local-Qwen profile and any
+            # configured extra_body), so the request never asks for thinking.
+            kwargs = _without_template_thinking(kwargs)
 
         # Ziggy: the admission gateway in front of the local vLLM caps
         # background concurrency separately from foreground chat. It reads the

@@ -22,9 +22,13 @@ This module is the runtime's only reader of that list:
 * :meth:`GatewayModelsClient.thinking_supported` answers from the cache only,
   without any network call, so a model request never waits on the list.
 
-Clients are shared per (base URL, key) in a process-wide registry, so every
-provider instance that points at the same gateway (including ones rebuilt on
-a config change) and the WebUI route read one cache.
+Clients are shared per (base URL, key hash, proxy) in a process-wide
+registry, so every provider instance that points at the same gateway
+(including ones rebuilt on a config change) and the WebUI route read one
+cache. The registry keeps the most recently used few; an evicted client's
+HTTP connection is closed. Each client builds one HTTP client on first use,
+in a worker thread (building it loads the TLS context), and reuses it until
+the runtime's refresher closes every client on shutdown.
 """
 
 from __future__ import annotations
@@ -32,8 +36,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -61,6 +67,14 @@ SHORT_TEXT_MAX_BYTES = 32
 STATUS_CODE_MAX_BYTES = 64
 TIMESTAMP_MAX_BYTES = 64
 ETAG_MAX_BYTES = 256
+REGISTRY_MAX_CLIENTS = 8
+"""Shared clients kept at once; the least recently used one is closed."""
+
+_RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})",
+    re.ASCII,
+)
 
 Source = Literal["live", "cached", "unavailable"]
 
@@ -68,6 +82,16 @@ Source = Literal["live", "cached", "unavailable"]
 # ---------------------------------------------------------------------------
 # Field allowlist
 # ---------------------------------------------------------------------------
+
+
+def _encodable(text: str) -> bool:
+    """Whether ``text`` round-trips through UTF-8 (``json.loads`` lets lone
+    surrogates through, and they would make every later encode raise)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _cap_bytes(text: str, limit: int) -> str:
@@ -88,7 +112,7 @@ def _text(value: object, limit: int) -> str | None:
         ch if ch.isprintable() and unicodedata.category(ch) != "Cf" else " " for ch in raw
     )
     cleaned = " ".join(cleaned.split())
-    if not cleaned:
+    if not cleaned or not _encodable(cleaned):
         return None
     return _cap_bytes(cleaned, limit) or None
 
@@ -100,7 +124,7 @@ def _model_id(value: object) -> str | None:
     whitespace or control characters is rejected, never truncated, because a
     shortened id would name a different model.
     """
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or not _encodable(value):
         return None
     if len(value.encode("utf-8")) > ID_MAX_BYTES:
         return None
@@ -120,11 +144,16 @@ def _positive_int(value: object) -> int | None:
 
 
 def _timestamp(value: object) -> str | None:
-    """An RFC 3339 timestamp as sent, if it parses; else None."""
+    """A strict RFC 3339 date-time (ASCII, with an offset) as sent; else None."""
     if not isinstance(value, str) or len(value) > TIMESTAMP_MAX_BYTES:
         return None
+    if _RFC3339.fullmatch(value) is None:
+        return None
+    # The pattern fixes the shape; this rejects impossible dates and times.
+    # Python parses at most microseconds, so longer fractions are cut here.
+    normalized = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", value.upper().replace("Z", "+00:00"))
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+        datetime.fromisoformat(normalized)
     except ValueError:
         return None
     return value
@@ -281,6 +310,8 @@ class GatewayModelsClient:
         self._checked_at: datetime | None = None
         self._last: _Outcome | None = None
         self._inflight: asyncio.Task[None] | None = None
+        self._http: httpx.AsyncClient | None = None
+        self._registry_key: tuple[str, str, str] | None = None
 
     # -- cache reads (no network) ------------------------------------------
 
@@ -319,6 +350,9 @@ class GatewayModelsClient:
         problem: a failure returns the last good list as ``cached``, or an
         empty ``unavailable`` result.
         """
+        if self._registry_key is not None:
+            # A client in use stays registered (and so is closed on shutdown).
+            _register(self._registry_key, self)
         if self._last is None or self._clock() - self._last.at >= self._ttl_s:
             task = self._inflight
             if task is None or task.done():
@@ -338,7 +372,30 @@ class GatewayModelsClient:
             ok = False
         self._last = _Outcome(ok=ok, at=self._clock())
 
-    def _client(self) -> httpx.AsyncClient:
+    @property
+    def http_client_closed(self) -> bool:
+        """Whether no open HTTP client is held (never built, or closed)."""
+        return self._http is None or self._http.is_closed
+
+    async def aclose(self) -> None:
+        """Close the HTTP client. A later fetch builds a new one."""
+        http = self._http
+        if http is not None and not http.is_closed:
+            await http.aclose()
+
+    async def _http_client(self) -> httpx.AsyncClient:
+        """The one HTTP client of this gateway client, built on first use.
+
+        Building one loads the TLS context, which is blocking work, so it
+        runs in a worker thread rather than on the event loop.
+        """
+        http = self._http
+        if http is None or http.is_closed:
+            http = await asyncio.to_thread(self._build_http_client)
+            self._http = http
+        return http
+
+    def _build_http_client(self) -> httpx.AsyncClient:
         timeout = httpx.Timeout(TOTAL_TIMEOUT_S, connect=CONNECT_TIMEOUT_S)
         if self._transport is not None:
             return httpx.AsyncClient(timeout=timeout, transport=self._transport)
@@ -355,27 +412,27 @@ class GatewayModelsClient:
             headers["Authorization"] = f"Bearer {self._api_key}"
         if self._etag and self._models is not None:
             headers["If-None-Match"] = self._etag
-        async with self._client() as client:
-            # One overall deadline on top of httpx's per-phase timeouts.
-            async with asyncio.timeout(TOTAL_TIMEOUT_S):
-                async with client.stream("GET", self._url, headers=headers) as response:
-                    status = response.status_code
-                    if status == 304:
-                        if self._models is None:
-                            logger.warning("Gateway model list: 304 with nothing cached")
-                            return False
-                        self._checked_at = self._now()
-                        return True
-                    if status != 200:
-                        logger.warning("Gateway model list fetch failed: HTTP {}", status)
+        client = await self._http_client()
+        # One overall deadline on top of httpx's per-phase timeouts.
+        async with asyncio.timeout(TOTAL_TIMEOUT_S):
+            async with client.stream("GET", self._url, headers=headers) as response:
+                status = response.status_code
+                if status == 304:
+                    if self._models is None:
+                        logger.warning("Gateway model list: 304 with nothing cached")
                         return False
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body.extend(chunk)
-                        if len(body) > MAX_RESPONSE_BYTES:
-                            logger.warning("Gateway model list fetch failed: body too large")
-                            return False
-                    etag = response.headers.get("ETag")
+                    self._checked_at = self._now()
+                    return True
+                if status != 200:
+                    logger.warning("Gateway model list fetch failed: HTTP {}", status)
+                    return False
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > MAX_RESPONSE_BYTES:
+                        logger.warning("Gateway model list fetch failed: body too large")
+                        return False
+                etag = response.headers.get("ETag")
         try:
             payload = json.loads(bytes(body))
         except (ValueError, RecursionError):
@@ -411,7 +468,40 @@ class GatewayModelsClient:
 # Shared instances
 # ---------------------------------------------------------------------------
 
-_REGISTRY: dict[tuple[str, str, str], GatewayModelsClient] = {}
+_REGISTRY: OrderedDict[tuple[str, str, str], GatewayModelsClient] = OrderedDict()
+_CLOSING: set[asyncio.Task[None]] = set()
+
+
+def _close_soon(client: GatewayModelsClient) -> None:
+    """Close an evicted client's HTTP client without blocking the caller."""
+    if client.http_client_closed:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.run(client.aclose())
+        except Exception:
+            pass
+        return
+    task = loop.create_task(client.aclose())
+    _CLOSING.add(task)
+    task.add_done_callback(_CLOSING.discard)
+
+
+def _register(key: tuple[str, str, str], client: GatewayModelsClient) -> None:
+    """Mark ``client`` most recently used, evicting (and closing) the oldest."""
+    current = _REGISTRY.get(key)
+    if current is client:
+        _REGISTRY.move_to_end(key)
+        return
+    if current is not None:
+        _close_soon(current)
+    _REGISTRY[key] = client
+    _REGISTRY.move_to_end(key)
+    while len(_REGISTRY) > REGISTRY_MAX_CLIENTS:
+        _old_key, evicted = _REGISTRY.popitem(last=False)
+        _close_soon(evicted)
 
 
 def gateway_models_client(
@@ -429,8 +519,20 @@ def gateway_models_client(
     client = _REGISTRY.get(registry_key)
     if client is None:
         client = GatewayModelsClient(base_url, api_key, proxy=proxy, local=local)
-        _REGISTRY[registry_key] = client
+        client._registry_key = registry_key
+    _register(registry_key, client)
     return client
+
+
+async def close_gateway_models_clients() -> None:
+    """Close the HTTP client of every shared client (runtime shutdown)."""
+    for client in list(_REGISTRY.values()):
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.warning("Gateway model list client close failed: {}", type(exc).__name__)
+    if _CLOSING:
+        await asyncio.gather(*list(_CLOSING), return_exceptions=True)
 
 
 def reset_gateway_models_registry() -> None:
@@ -460,15 +562,23 @@ async def run_gateway_models_refresher(
     """Keep the active gateway's list warm so turns can read it from cache.
 
     Runs until cancelled. ``resolve`` is called every cycle because the
-    active provider can change on a config reload. Errors never escape.
+    active provider can change on a config reload. Errors never escape. On
+    the way out it closes the HTTP clients of every shared client.
     """
-    while True:
-        try:
-            client = resolve()
-            if client is not None:
-                await client.get()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Gateway model list refresh failed: {}", type(exc).__name__)
-        await asyncio.sleep(interval_s)
+    last: GatewayModelsClient | None = None
+    try:
+        while True:
+            try:
+                client = resolve()
+                if client is not None:
+                    last = client
+                    await client.get()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Gateway model list refresh failed: {}", type(exc).__name__)
+            await asyncio.sleep(interval_s)
+    finally:
+        if last is not None:
+            await last.aclose()
+        await close_gateway_models_clients()

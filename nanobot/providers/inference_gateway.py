@@ -1,7 +1,7 @@
 """Request and response details for a deployment behind an inference gateway.
 
 Some deployments put an inference gateway between the runtime and the model
-servers. The gateway exposes model ids (for example ``code``, ``fast`` or
+servers. The gateway exposes model ids (for example ``chat``, ``code``, ``fast`` or
 ``vision``), routes each request to a backend, may pause a model, and reports
 where a request went. A provider is told it talks to such a gateway by the
 ``inferenceGateway`` flag on its provider config; with the flag off none of
@@ -50,7 +50,7 @@ SESSION_HEADER = "X-Ziggy-Session"
 ROUTED_MODEL_HEADER = "X-Ziggy-Routed-Model"
 SCHEDULING_CLASS_HEADER = "X-Ziggy-Scheduling-Class"
 
-GATEWAY_VIRTUAL_MODEL_IDS = frozenset({"fast", "code", "vision"})
+GATEWAY_VIRTUAL_MODEL_IDS = frozenset({"chat", "fast", "code", "vision"})
 """Gateway virtual names that take the thinking flag when the model list
 cannot say (not fetched yet, or the id is not in it)."""
 

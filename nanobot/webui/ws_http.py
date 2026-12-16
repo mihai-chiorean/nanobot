@@ -102,7 +102,13 @@ from nanobot.webui.http_utils import (
 )
 from nanobot.webui.ingress_policy import WebUIIngressPolicy
 from nanobot.webui.media_gateway import WebUIMediaGateway
-from nanobot.webui.models_api import MODELS_PATH, encode_models_payload, models_payload
+from nanobot.webui.models_api import (
+    MODELS_PATH,
+    UNAVAILABLE_BODY,
+    UNAVAILABLE_ETAG,
+    encode_models_payload,
+    models_payload,
+)
 from nanobot.webui.native_folder_picker import (
     NativeFolderPickerError,
     native_folder_picker_available,
@@ -694,7 +700,12 @@ class GatewayHTTPHandler:
         except Exception as exc:  # the client never raises; belt and braces
             self._log.warning("model list route: {}", type(exc).__name__)
             result = client.snapshot()
-        body, etag = encode_models_payload(models_payload(result))
+        try:
+            body, etag = encode_models_payload(models_payload(result))
+        except Exception as exc:
+            # Never a 5xx because of what the gateway sent.
+            self._log.warning("model list route: payload failed: {}", type(exc).__name__)
+            body, etag = UNAVAILABLE_BODY, UNAVAILABLE_ETAG
         headers = [("ETag", etag), ("Cache-Control", "no-cache")]
         if _etag_matches(_case_insensitive_header(request.headers, "If-None-Match"), etag):
             return _http_response(b"", status=304, extra_headers=headers)

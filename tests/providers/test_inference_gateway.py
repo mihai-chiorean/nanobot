@@ -58,7 +58,7 @@ def _no_langfuse(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # The names that take the thinking flag while no gateway model list is cached
 # (none is in these tests); ``auto`` is no longer a gateway name.
-VIRTUAL_IDS = frozenset({"fast", "code", "vision"})
+VIRTUAL_IDS = frozenset({"chat", "fast", "code", "vision"})
 
 
 def _expected_thinking(scenario: Scenario) -> bool | None:
@@ -128,7 +128,7 @@ async def test_gate_on_adds_only_the_documented_fields(scenario: Scenario) -> No
     assert on_body == off_body
 
 
-@pytest.mark.parametrize("model", ["fast", "code", "vision"])
+@pytest.mark.parametrize("model", ["chat", "fast", "code", "vision"])
 @pytest.mark.parametrize(
     ("effort", "thinking"),
     [(None, None), ("none", False), ("minimal", False), ("low", True), ("high", True), ("max", True)],

@@ -48,7 +48,7 @@ from nanobot.providers.inference_gateway import (
 )
 
 FIXTURE_PATH = Path(__file__).parents[1] / "fixtures" / "gateway" / "models_fixtures.json"
-FIXTURE_SHA256 = "457425fac5d2742fe6444b90b1055c69c9d5638a8429fd839c9490f5cd97e646"
+FIXTURE_SHA256 = "e25523a98c71ab2e603ca6b35fa0550cfcd6e5b50beb146dcb7d0e11216d927e"
 FIXTURES: dict[str, Any] = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))["fixtures"]
 MODEL_KEYS = sorted(key for key in FIXTURES if key.startswith("models."))
 
@@ -57,6 +57,12 @@ BASE = "http://gateway.example.test/v1"
 GOLDEN = json.loads(
     (Path(__file__).parent / "fixtures" / GOLDEN_PATH_NAME).read_text(encoding="utf-8")
 )
+
+
+def _index(body: dict[str, Any], model_id: str) -> int:
+    """Position of ``model_id`` in a gateway list body."""
+    return [entry["id"] for entry in body["data"]].index(model_id)
+
 
 ENTRY_KEYS = {
     "id",
@@ -136,6 +142,16 @@ def _client(gateway: FakeGateway, clock: Clock, base: str = BASE) -> GatewayMode
     )
 
 
+async def _until(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    """Yield to the loop until ``condition`` holds (the HTTP client is built in
+    a worker thread, so a fixed number of loop turns is not enough)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not condition():
+        assert loop.time() < deadline, "condition not reached"
+        await asyncio.sleep(0.001)
+
+
 def _connect_error(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("refused", request=request)
 
@@ -182,7 +198,8 @@ def test_unknown_fields_are_dropped_at_every_level() -> None:
     entry["capabilities"]["audio"] = True
     entry["thinking"]["endpoint"] = "http://backend-3.example.test"
     entry["routing"] = {"hosts": ["backend-4.example.test"]}
-    raw["data"][3]["internal_name"] = "backend-5.example.test"
+    glm = _index(raw, "GLM-5.3-Flash")
+    raw["data"][glm]["internal_name"] = "backend-5.example.test"
 
     models = sanitize_models(raw)
 
@@ -190,7 +207,7 @@ def test_unknown_fields_are_dropped_at_every_level() -> None:
     assert set(models[0]) == VIRTUAL_KEYS
     assert set(models[0]["capabilities"]) == {"images", "tools", "max_prompt_tokens"}
     assert set(models[0]["thinking"]) == {"supported", "default"}
-    assert set(models[3]) == ENTRY_KEYS
+    assert set(models[glm]) == ENTRY_KEYS
     dumped = json.dumps(models)
     assert "example.test" not in dumped
     assert "backend" not in dumped
@@ -359,7 +376,8 @@ async def test_fetch_sends_the_key_and_returns_a_live_list() -> None:
 
     assert result.source == "live"
     assert result.checked_at == clock.wall
-    assert [m["id"] for m in result.models][:3] == ["code", "fast", "vision"]
+    assert [m["id"] for m in result.models][:4] == ["chat", "code", "fast", "vision"]
+    assert len(result.models) == 8
     (request,) = gateway.requests
     assert request.method == "GET"
     assert str(request.url) == BASE + "/models"
@@ -537,10 +555,7 @@ async def test_refresher_fills_the_cache_and_survives_errors() -> None:
         return client
 
     task = asyncio.create_task(run_gateway_models_refresher(resolve, interval_s=0))
-    for _ in range(50):
-        await asyncio.sleep(0)
-        if client.snapshot().source == "live":
-            break
+    await _until(lambda: client.snapshot().source == "live")
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -663,10 +678,18 @@ async def test_listed_id_that_cannot_think_gets_no_flag(model: str, effort: str)
 
 @pytest.mark.parametrize(
     ("model", "flag"),
-    [("vision", True), ("code", True), ("fast", True), ("auto", False), ("glm-4.9", False)],
+    [
+        ("chat", True),
+        ("vision", True),
+        ("code", True),
+        ("fast", True),
+        ("auto", False),
+        ("glm-4.9", False),
+    ],
 )
 async def test_id_missing_from_the_list_uses_the_built_in_names(model: str, flag: bool) -> None:
-    body = {"object": "list", "data": [ALL_ONLINE["data"][3]]}  # GLM only
+    glm = ALL_ONLINE["data"][_index(ALL_ONLINE, "GLM-5.3-Flash")]
+    body = {"object": "list", "data": [glm]}  # GLM only
     provider, _ = await _provider_with_list(model, body)
     kwargs = _kwargs(provider, model, "high")
     if flag:
@@ -722,7 +745,8 @@ async def test_flag_off_is_byte_identical_with_a_list_cached(
     for entry in body["data"]:
         entry["thinking"]["supported"] = supported
     if scenario.model not in {entry["id"] for entry in body["data"]}:
-        body["data"].append({**copy.deepcopy(body["data"][3]), "id": scenario.model})
+        glm = body["data"][_index(body, "GLM-5.3-Flash")]
+        body["data"].append({**copy.deepcopy(glm), "id": scenario.model})
     await _provider_with_list(scenario.model, body, gateway_flag=False)
 
     captured = await run_scenario(scenario, gateway=False)
@@ -807,3 +831,309 @@ def test_prompt_too_long_parser_reads_the_fixture() -> None:
 )
 def test_prompt_too_long_parsing_is_tolerant(payload: Any, expected: PromptTooLong | None) -> None:
     assert parse_prompt_too_long(payload) == expected
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (PR #196)
+# ---------------------------------------------------------------------------
+
+SURROGATE = "\ud800"
+
+
+def _decoded(entry: dict[str, Any]) -> Any:
+    """``entry`` as the gateway would send it, decoded by ``json.loads``."""
+    return json.loads(json.dumps({"data": [entry, _entry(id="m-ok")]}))
+
+
+@pytest.mark.parametrize(
+    ("fields", "check"),
+    [
+        ({"display_name": f"M{SURROGATE}1"}, lambda e: e["display_name"] in (None, "M 1")),
+        ({"description": SURROGATE}, lambda e: e["description"] is None),
+        ({"status_reason": f"x{SURROGATE}"}, lambda e: e["status_reason"] in (None, "x")),
+        ({"status": f"paused{SURROGATE}"}, lambda e: e["status"] in (None, "paused")),
+        ({"status_code": SURROGATE}, lambda e: e["status_code"] is None),
+        ({"speed_class": SURROGATE}, lambda e: e["speed_class"] is None),
+        ({"status_until": f"2030-01-01{SURROGATE}00:00:00"}, lambda e: e["status_until"] is None),
+        ({"status_until": f"2030-01-01T00:00:00Z{SURROGATE}"}, lambda e: e["status_until"] is None),
+        (
+            {"virtual": True, "resolves_to": f"m2{SURROGATE}"},
+            lambda e: e["resolves_to"] is None,
+        ),
+        (
+            {"virtual": True, "fallbacks": ["m3", f"m4{SURROGATE}", "m5"]},
+            lambda e: e["fallbacks"] == ["m3", "m5"],
+        ),
+    ],
+)
+def test_unencodable_text_becomes_null_or_is_dropped(
+    fields: dict[str, Any], check: Callable[[dict[str, Any]], bool]
+) -> None:
+    models = sanitize_models(_decoded(_entry(**fields)))
+    assert models is not None
+    assert [m["id"] for m in models] == ["m1", "m-ok"]
+    assert check(models[0]), models[0]
+    json.dumps(models, ensure_ascii=False).encode("utf-8")
+
+
+def test_unencodable_id_drops_only_its_entry() -> None:
+    models = sanitize_models(_decoded(_entry(id=f"m{SURROGATE}")))
+    assert models is not None
+    assert [m["id"] for m in models] == ["m-ok"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2030-01-01T03:00:00",  # no offset
+        "20300101T030000Z",  # basic format
+        "2030-01-01 03:00:00Z",  # space separator
+        "2030-01-01",  # date only
+        "２０３０-01-01T03:00:00Z",  # non-ASCII digits
+        "2030-13-01T03:00:00Z",  # no such month
+        "2030-01-01T03:00:00+0100",  # offset without colon
+    ],
+)
+def test_status_until_must_be_strict_rfc3339(value: str) -> None:
+    entry = _one(status_until=value)
+    assert entry is not None and entry["status_until"] is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["2030-01-01T03:00:00Z", "2030-01-01t03:00:00z", "2030-01-01T03:00:00.123456789+05:30"],
+)
+def test_status_until_keeps_valid_rfc3339(value: str) -> None:
+    entry = _one(status_until=value)
+    assert entry is not None and entry["status_until"] == value
+
+
+async def test_a_poisoned_body_is_cached_clean() -> None:
+    raw = copy.deepcopy(ALL_ONLINE)
+    for entry in raw["data"]:
+        entry["status_until"] = f"2030-01-01{SURROGATE}00:00:00"
+        entry["display_name"] = f"N{SURROGATE}"
+    raw["data"][_index(raw, "fast")]["id"] = f"fast{SURROGATE}"
+    gateway, clock = FakeGateway(), Clock()
+    gateway.fail = lambda request: httpx.Response(200, content=json.dumps(raw).encode())
+
+    result = await _client(gateway, clock).get()
+
+    assert result.source == "live"
+    assert "fast" not in [m["id"] for m in result.models]
+    json.dumps(list(result.models), ensure_ascii=False).encode("utf-8")
+
+
+# -- One HTTP client per gateway client, built off the event loop ---------------
+
+
+class _CountingClient(GatewayModelsClient):
+    built: list[int]
+
+    def _build_http_client(self) -> httpx.AsyncClient:
+        import threading
+
+        self.built.append(threading.get_ident())
+        return super()._build_http_client()
+
+
+async def test_fetches_reuse_one_http_client_built_off_the_loop() -> None:
+    import threading
+
+    gateway, clock = FakeGateway(), Clock()
+    client = _CountingClient(
+        BASE,
+        TOKEN,
+        transport=gateway.transport(),
+        clock=lambda: clock.now,
+        wall_clock=lambda: clock.wall,
+    )
+    client.built = []
+    for _ in range(5):
+        await client.get()
+        clock.advance(CACHE_TTL_S)
+
+    assert len(gateway.requests) == 5
+    assert len(client.built) == 1
+    assert client.built[0] != threading.get_ident()
+
+    await client.aclose()
+    assert client.http_client_closed
+
+
+async def test_refresher_shutdown_closes_every_shared_client(recwarn: Any) -> None:
+    import gc
+
+    shared = gateway_models_client(BASE, TOKEN)
+    assert shared is not None
+    gateway, clock = FakeGateway(), Clock()
+    shared._transport = gateway.transport()
+    shared._clock = lambda: clock.now
+    # Another shared client in use (the route's, before a provider swap).
+    other = gateway_models_client(BASE, "other-key")
+    assert other is not None
+    other._transport = FakeGateway().transport()
+    await other.get()
+    assert not other.http_client_closed
+
+    task = asyncio.create_task(run_gateway_models_refresher(lambda: shared, interval_s=3600))
+    await _until(lambda: shared.snapshot().source == "live")
+    assert not shared.http_client_closed
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert shared.http_client_closed
+    assert other.http_client_closed
+    gc.collect()
+    assert not [w for w in recwarn if "nclosed" in str(w.message)]
+
+
+# -- Bounded registry -----------------------------------------------------------
+
+
+async def test_registry_keeps_a_bounded_number_of_clients() -> None:
+    import gc
+    import weakref
+
+    from nanobot.providers import gateway_models as module
+
+    first = gateway_models_client(BASE, "rotated-key-0")
+    assert first is not None
+    gateway, clock = FakeGateway(), Clock()
+    first._transport = gateway.transport()
+    first._clock = lambda: clock.now
+    await first.get()
+    assert not first.http_client_closed
+    refs = [weakref.ref(first)]
+    del first
+
+    for n in range(1, 100):
+        client = gateway_models_client(BASE, f"rotated-key-{n}")
+        refs.append(weakref.ref(client))
+        del client
+    await _until(lambda: not module._CLOSING)
+    gc.collect()
+
+    alive = [ref() for ref in refs if ref() is not None]
+    assert len(module._REGISTRY) == module.REGISTRY_MAX_CLIENTS == 8
+    assert len(alive) <= module.REGISTRY_MAX_CLIENTS
+    # The raw key never appears in the registry's keys.
+    assert all("rotated-key" not in part for key in module._REGISTRY for part in key)
+
+
+async def test_an_evicted_client_is_closed() -> None:
+    from nanobot.providers import gateway_models as module
+
+    first = gateway_models_client(BASE, "rotated-key-0")
+    assert first is not None
+    gateway, clock = FakeGateway(), Clock()
+    first._transport = gateway.transport()
+    first._clock = lambda: clock.now
+    await first.get()
+
+    for n in range(1, module.REGISTRY_MAX_CLIENTS + 1):
+        gateway_models_client(BASE, f"rotated-key-{n}")
+    await _until(lambda: not module._CLOSING)
+
+    assert first.http_client_closed
+
+
+def test_registry_reuse_marks_a_client_recently_used() -> None:
+    from nanobot.providers import gateway_models as module
+
+    keep = gateway_models_client(BASE, "keep")
+    for n in range(module.REGISTRY_MAX_CLIENTS - 1):
+        gateway_models_client(BASE, f"k{n}")
+    assert gateway_models_client(BASE, "keep") is keep
+    gateway_models_client(BASE, "one-more")
+    assert gateway_models_client(BASE, "keep") is keep
+
+
+# -- The catalog decision wins over the local-Qwen profile ----------------------
+
+LOCAL_GATEWAY = "http://localhost/v1"
+
+
+async def _local_provider_with_list(model: str, body: Any | None, *, flag: bool = True) -> Any:
+    if body is not None:
+        shared = gateway_models_client(LOCAL_GATEWAY, "test-key", local=True)
+        assert shared is not None
+        shared._transport = FakeGateway(body=body).transport()
+        await shared.get()
+    return make_provider(spec_name="custom", api_base=LOCAL_GATEWAY, model=model, gateway=flag)
+
+
+def _listing(model: str, supported: bool) -> dict[str, Any]:
+    entry = copy.deepcopy(ALL_ONLINE["data"][_index(ALL_ONLINE, "qwen4-35b-a3b")])
+    entry["id"] = model
+    entry["thinking"]["supported"] = supported
+    return {"object": "list", "data": [entry]}
+
+
+@pytest.mark.parametrize("model", ["qwen4-35b-a3b", "qwen3.6-35b"])
+@pytest.mark.parametrize("effort", [None, "none", "high", "max"])
+async def test_local_qwen_listed_as_unable_to_think_gets_no_flag(
+    model: str, effort: str | None
+) -> None:
+    provider = await _local_provider_with_list(model, _listing(model, False))
+    kwargs = _kwargs(provider, model, effort)
+    template = (kwargs.get("extra_body") or {}).get("chat_template_kwargs") or {}
+    assert "enable_thinking" not in template
+    assert "reasoning_effort" not in kwargs
+
+
+async def test_configured_template_flag_is_removed_for_an_unable_model() -> None:
+    provider, _ = await _provider_with_list("GLM-5.3-Flash", _with_thinking("GLM-5.3-Flash", False))
+    provider._extra_body = {"chat_template_kwargs": {"enable_thinking": True, "other": 1}}
+    kwargs = _kwargs(provider, "GLM-5.3-Flash", "high")
+    assert kwargs["extra_body"]["chat_template_kwargs"] == {"other": 1}
+
+
+@pytest.mark.parametrize("model", ["qwen3.6-35b", "qwen4-35b-a3b"])
+@pytest.mark.parametrize("effort", [None, "none", "high", "max"])
+@pytest.mark.parametrize("listed", ["no-list", "absent"])
+async def test_local_qwen_absent_from_the_list_keeps_its_flag_off_body(
+    model: str, effort: str | None, listed: str
+) -> None:
+    body = None if listed == "no-list" else _listing("some-other-model", False)
+    on = await _local_provider_with_list(model, body)
+    off = make_provider(spec_name="custom", api_base=LOCAL_GATEWAY, model=model, gateway=False)
+    on_kwargs = _kwargs(on, model, effort)
+    off_kwargs = _kwargs(off, model, effort)
+    on_kwargs.pop("extra_headers", None)
+    off_kwargs.pop("extra_headers", None)
+    assert json.dumps(on_kwargs, sort_keys=True) == json.dumps(off_kwargs, sort_keys=True)
+
+
+@pytest.mark.parametrize("model", ["qwen3.6-35b", "qwen4-35b-a3b"])
+@pytest.mark.parametrize("effort", [None, "none", "high"])
+async def test_local_qwen_listed_as_able_keeps_its_profile(model: str, effort: str | None) -> None:
+    on = await _local_provider_with_list(model, _listing(model, True))
+    off = make_provider(spec_name="custom", api_base=LOCAL_GATEWAY, model=model, gateway=False)
+    on_kwargs = _kwargs(on, model, effort)
+    off_kwargs = _kwargs(off, model, effort)
+    on_kwargs.pop("extra_headers", None)
+    off_kwargs.pop("extra_headers", None)
+    assert on_kwargs == off_kwargs
+
+
+@pytest.mark.parametrize("key", MODEL_KEYS)
+def test_thinking_default_false_passes_through(key: str) -> None:
+    """``thinking.default: false`` is kept as false, not dropped or flipped."""
+    raw = FIXTURES[key]["response"]
+    models = sanitize_models(raw)
+    assert models is not None
+    gemma = next(m for m in models if m["id"] == "gemma-4-26b-a4b")
+    assert gemma["thinking"] == {"supported": True, "default": False}
+    assert gemma["capabilities"]["max_prompt_tokens"] == 65536
+    for entry, source in zip(models, raw["data"]):
+        assert entry["thinking"]["default"] is source["thinking"]["default"]
+
+
+@pytest.mark.parametrize("model", ["chat", "code", "fast", "vision"])
+async def test_chat_is_one_of_the_built_in_names(model: str) -> None:
+    provider, _ = await _provider_with_list(model, None)
+    kwargs = _kwargs(provider, model, "none")
+    assert kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert "reasoning_effort" not in kwargs

@@ -156,15 +156,17 @@ async def test_owner_gets_the_live_list(env: _Env) -> None:
     payload = _json(response)
     assert set(payload) == {"models", "default_model", "checked_at", "source"}
     assert payload["source"] == "live"
-    assert payload["default_model"] == "code"
+    assert payload["default_model"] == "chat"
     assert payload["checked_at"] == "2030-01-01T00:00:00Z"
     assert [m["id"] for m in payload["models"]] == [
+        "chat",
         "code",
         "fast",
         "vision",
         "GLM-5.3-Flash",
         "qwen4-35b-a3b",
         "inkling-2-mini",
+        "gemma-4-26b-a4b",
     ]
     assert all("object" not in m and "owned_by" not in m for m in payload["models"])
     # The gateway was asked with the provider's key.
@@ -426,3 +428,83 @@ async def test_channel_manager_hands_the_models_source_to_the_route(tmp_path: Pa
 
     assert response.status_code == 200
     assert _json(response)["source"] == "live"
+
+
+# -- Unencodable gateway text never breaks the route ------------------------------
+
+
+def _poisoned_body() -> bytes:
+    from models_route_support import GATEWAY_FIXTURES
+
+    raw = json.loads(json.dumps(GATEWAY_FIXTURES["models.all_online"]["response"]))
+    bad = "\ud800"
+    for entry in raw["data"]:
+        for field in (
+            "display_name",
+            "description",
+            "status",
+            "status_code",
+            "status_reason",
+            "speed_class",
+        ):
+            entry[field] = f"x{bad}"
+        entry["status_until"] = f"2030-01-01{bad}00:00:00"
+        if entry["virtual"]:
+            entry["resolves_to"] = f"y{bad}"
+            entry["fallbacks"] = [f"z{bad}", "GLM-5.3-Flash"]
+    vision = [entry["id"] for entry in raw["data"]].index("vision")
+    raw["data"][vision]["id"] = f"vision{bad}"
+    return json.dumps(raw).encode()
+
+
+async def test_unencodable_gateway_text_keeps_the_route_up_and_recovers(env: _Env) -> None:
+    env.gateway.fail = lambda request: httpx.Response(200, content=_poisoned_body())
+
+    first = await _get(env, token=env.token)
+    again = await _get(env, token=env.token)
+
+    for response in (first, again):
+        assert response.status_code == 200
+        payload = _json(response)
+        assert payload["source"] == "live"
+        assert "vision" not in [m["id"] for m in payload["models"]]
+
+    env.gateway.fail = None
+    env.clock.advance(CACHE_TTL_S)
+    recovered = await _get(env, token=env.token)
+
+    assert recovered.status_code == 200
+    assert "vision" in [m["id"] for m in _json(recovered)["models"]]
+
+
+async def test_a_serialisation_failure_answers_unavailable(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nanobot.webui.ws_http as ws_http
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr(ws_http, "encode_models_payload", boom)
+
+    response = await _get(env, token=env.token)
+
+    assert response.status_code == 200
+    payload = _json(response)
+    assert payload["models"] == [] and payload["source"] == "unavailable"
+    assert payload["default_model"] is None and payload["checked_at"] is None
+    assert response.headers["ETag"]
+
+
+async def test_a_poisoned_timestamp_does_not_500_the_route(env: _Env) -> None:
+    """The reviewer's case: only ``status_until`` carries a lone surrogate."""
+    from models_route_support import GATEWAY_FIXTURES
+
+    raw = json.loads(json.dumps(GATEWAY_FIXTURES["models.all_online"]["response"]))
+    raw["data"][0]["status_until"] = "2030-01-01\ud80000:00:00"
+    env.gateway.fail = lambda request: httpx.Response(200, content=json.dumps(raw).encode())
+
+    for _ in range(2):
+        response = await _get(env, token=env.token)
+        assert response.status_code == 200
+        assert _json(response)["models"][0]["status_until"] is None

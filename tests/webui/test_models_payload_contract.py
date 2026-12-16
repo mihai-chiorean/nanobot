@@ -39,7 +39,7 @@ from nanobot.webui.models_api import encode_models_payload, models_payload
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "models_payload.json"
 REGEN_ENV = "NANOBOT_REGEN_MODELS_FIXTURE"
-GATEWAY_FIXTURE_SHA256 = "457425fac5d2742fe6444b90b1055c69c9d5638a8429fd839c9490f5cd97e646"
+GATEWAY_FIXTURE_SHA256 = "e25523a98c71ab2e603ca6b35fa0550cfcd6e5b50beb146dcb7d0e11216d927e"
 
 
 async def _generate() -> str:
@@ -85,9 +85,10 @@ async def test_models_payload_matches_committed_fixture() -> None:
 async def test_fixture_has_one_entry_per_gateway_key() -> None:
     document = json.loads(await _generate())
     assert sorted(document["fixtures"]) == MODEL_FIXTURE_KEYS
-    assert len(MODEL_FIXTURE_KEYS) == 4
+    assert len(MODEL_FIXTURE_KEYS) == 5
     for entry in document["fixtures"].values():
         payload = entry["response"]
         assert payload["checked_at"] == "2030-01-01T00:00:00Z"
         assert payload["source"] == "live"
-        assert payload["default_model"] == "code"
+        assert payload["default_model"] == "chat"
+        assert len(payload["models"]) == 8

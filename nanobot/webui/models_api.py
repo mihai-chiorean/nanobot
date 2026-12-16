@@ -60,3 +60,9 @@ def encode_models_payload(payload: dict[str, Any]) -> tuple[bytes, str]:
     hashed = {key: value for key, value in payload.items() if key != "checked_at"}
     etag = '"' + hashlib.sha256(_encode(hashed)).hexdigest() + '"'
     return body, etag
+
+
+UNAVAILABLE_BODY, UNAVAILABLE_ETAG = encode_models_payload(
+    models_payload(ModelsResult(models=(), source="unavailable", checked_at=None))
+)
+"""The route's answer when building the real payload fails: nothing listed."""
