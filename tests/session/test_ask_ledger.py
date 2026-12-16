@@ -200,7 +200,8 @@ def test_resume_detection_matches_ledger() -> None:
     """The recorded table, read through the ledger: same decision on every row.
 
     Rows whose turn-level gates refuse the reply (system turn, blank text,
-    room, continuation, ephemeral, unsaved session) still have a session-level
+    room, continuation, ephemeral, unsaved session, a turn nobody typed)
+    still have a session-level
     answer; for every other row the ledger's ``waiting`` must be exactly what
     the runtime resumed.
     """
@@ -219,6 +220,12 @@ def test_resume_detection_matches_ledger() -> None:
         "internal_continuation",
         "ephemeral",
         "not_persisted",
+        # MIT-2369: turns nobody typed never answer.
+        "cron_turn_consumes_b1",
+        "producer_local_trigger",
+        "producer_scheduled_work",
+        "producer_session_message",
+        "producer_session_reply_timeout",
     }
     for row in ROWS:
         assert detect(row) == row.expected, row.name
@@ -585,7 +592,6 @@ async def test_observer_hands_off_to_the_event_loop(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="MIT-2368 B1: a session-bound cron turn answers a parked question")
 async def test_b1_cron_turn_does_not_answer_a_parked_question(tmp_path: Path) -> None:
     loop = _loop(tmp_path, [_ask("call_a"), LLMResponse(content="reminded", finish_reason="stop")])
     await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="b1", content="go"))
@@ -600,6 +606,117 @@ async def test_b1_cron_turn_does_not_answer_a_parked_question(tmp_path: Path) ->
     )
     session = loop.sessions.get_or_create("cli:b1")
     assert ask_state(session.ask_ledger, session_key=session.key)["waiting"]["call_id"] == "call_a"
+
+
+def _recording_loop(tmp_path: Path, responses: list[Any]) -> tuple[AgentLoop, list[list[dict[str, Any]]]]:
+    """``_loop`` that also keeps the messages of every model request."""
+    queue = iter(responses)
+    requests: list[list[dict[str, Any]]] = []
+
+    async def chat(**kwargs: Any) -> Any:
+        requests.append([dict(m) for m in kwargs.get("messages") or []])
+        return next(queue)
+
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.chat_stream_with_retry = chat
+    return AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model"), requests
+
+
+def _ask_results(session: Session, call_id: str) -> list[Any]:
+    return [
+        m.get("content")
+        for m in session.messages
+        if m.get("role") == "tool" and m.get("tool_call_id") == call_id
+    ]
+
+
+def _text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        )
+    return ""
+
+
+# MIT-2369: every producer that is not the user, as it reaches the loop.
+_NOT_TYPED_BY_USER: dict[str, dict[str, Any]] = {
+    "reminder": {
+        "channel": "cli",
+        "sender_id": "cron",
+        "content": "Reminder: water the invented plants",
+        "metadata": {"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+    },
+    "local_trigger": {
+        "channel": "cli",
+        "sender_id": "trigger-sender",
+        "content": "Invented trigger payload",
+        "metadata": {"_local_trigger": {"trigger_id": "trg_1", "delivery_id": "dlv_1"}},
+    },
+    "session_message": {
+        "channel": "system",
+        "sender_id": "session",
+        "content": "Invented note from another session",
+        "input_role": "user",
+        "metadata": {
+            "_session_message": {
+                "message_id": "msg_1",
+                "created_at_ms": 1,
+                "expect_reply": False,
+                "source_handle": "other",
+                "source_session_key": "cli:other",
+                "target_session_key": "cli:mit2369",
+            }
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", sorted(_NOT_TYPED_BY_USER))
+async def test_a_turn_nobody_typed_leaves_the_question_waiting(tmp_path: Path, producer: str) -> None:
+    """MIT-2369: the automated turn runs as an ordinary turn; the next reply answers."""
+    loop, requests = _recording_loop(
+        tmp_path,
+        [
+            _ask("call_a"),
+            LLMResponse(content="handled", finish_reason="stop"),
+            LLMResponse(content="done", finish_reason="stop"),
+        ],
+    )
+    key = "cli:mit2369"
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="mit2369", content="go"))
+    spec = _NOT_TYPED_BY_USER[producer]
+    out = await loop._process_message(
+        InboundMessage(chat_id="mit2369", session_key_override=key, **spec)
+    )
+    session = loop.sessions.get_or_create(key)
+    assert ask_state(session.ask_ledger, session_key=key)["waiting"]["call_id"] == "call_a"
+    assert _ask_results(session, "call_a") == []
+    assert active_resume(key) is None
+    # It ran as an ordinary turn: its own text reached the model as user
+    # input, not as the question's tool result (the request builder fills
+    # the open call with its usual placeholder, which is never persisted).
+    assert out is not None and out.content == "handled"
+    turn_request = requests[1]
+    assert all(
+        spec["content"] not in _text(m)
+        for m in turn_request
+        if m.get("role") == "tool" and m.get("tool_call_id") == "call_a"
+    )
+    assert turn_request[-1].get("role") == "user"
+    assert spec["content"] in _text(turn_request[-1])
+
+    # A plain reply afterwards still answers the question.
+    out = await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="mit2369", content="Blue"))
+    assert out is not None and out.content == "done"
+    session = loop.sessions.get_or_create(key)
+    assert _ask_results(session, "call_a") == ["Blue"]
+    assert ask_state(session.ask_ledger, session_key=key)["waiting"] is None
 
 
 @pytest.mark.asyncio

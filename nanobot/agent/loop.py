@@ -50,6 +50,7 @@ from nanobot.agent.tools.ask import (
     ask_user_options_from_messages,
     ask_user_outbound,
     ask_user_tool_result_messages,
+    ask_user_unanswerable,
     pending_ask_user_id,
 )
 from nanobot.agent.tools.audit import AuditLogger
@@ -581,6 +582,31 @@ def work_task_id(metadata: Mapping[str, Any] | None) -> str | None:
         return None
     value = metadata.get("work_task_id")
     return value if isinstance(value, str) and value.startswith("work_") else None
+
+
+def _turn_typed_by_user(msg: InboundMessage) -> bool:
+    """MIT-2369: whether this turn's text was written by a person in the chat.
+
+    ``InboundMessage.is_user_input`` (hence ``TurnKind.USER``) only says the
+    text enters the conversation as a user message. Several producers send
+    text that nobody typed in that role, and each already carries the marker
+    the rest of the runtime reads:
+
+    * the reserved ``system`` channel: deliveries from another session
+      (``input_role="user"``) and its reply-timeout notices;
+    * automation trigger metadata (session-bound cron jobs, which is what a
+      reminder is, and local triggers): the same marker that stores the
+      turn's user row as a hidden automation record and keeps it from
+      running slash commands or moving the session route;
+    * unattended runs (scheduled Work): the marker that refuses ``ask_user``
+      in them (``ask_user_unanswerable``).
+    """
+    if msg.channel == "system":
+        return False
+    _, automation_metadata = automation_history_overrides(msg.metadata)
+    if automation_metadata:
+        return False
+    return not ask_user_unanswerable(msg.metadata)
 
 
 def _reasoning_profile_messages(
@@ -1495,10 +1521,13 @@ class AgentLoop:
 
         Only a plain private-channel user message may consume a parked
         question: shared-room chatter, system deliveries, internal goal
-        continuations and ephemeral runs keep the question parked.
+        continuations, ephemeral runs and turns nobody typed (reminders and
+        other scheduled or automated turns, MIT-2369) keep the question
+        parked and run as ordinary turns.
         """
         if (
             ctx.kind is not TurnKind.USER
+            or not _turn_typed_by_user(ctx.msg)
             or ctx.ephemeral
             or ctx.session is None
             or not ctx.session.policy.persist
