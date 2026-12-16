@@ -226,6 +226,7 @@ def test_resume_detection_matches_ledger() -> None:
         "producer_scheduled_work",
         "producer_session_message",
         "producer_session_reply_timeout",
+        "producer_heartbeat",
     }
     for row in ROWS:
         assert detect(row) == row.expected, row.name
@@ -717,6 +718,81 @@ async def test_a_turn_nobody_typed_leaves_the_question_waiting(tmp_path: Path, p
     session = loop.sessions.get_or_create(key)
     assert _ask_results(session, "call_a") == ["Blue"]
     assert ask_state(session.ask_ledger, session_key=key)["waiting"] is None
+
+
+def _heartbeat_loop(tmp_path: Path, responses: list[Any]) -> tuple[AgentLoop, list[dict[str, Any]]]:
+    """``_loop`` that keeps each model request's messages and tool names."""
+    queue = iter(responses)
+    requests: list[dict[str, Any]] = []
+
+    async def chat(**kwargs: Any) -> Any:
+        tools = kwargs.get("tools") or []
+        requests.append(
+            {
+                "messages": [dict(m) for m in kwargs.get("messages") or []],
+                "tools": {(t.get("function") or t).get("name") for t in tools},
+            }
+        )
+        return next(queue)
+
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.chat_stream_with_retry = chat
+    return AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model"), requests
+
+
+HEARTBEAT_PROMPT = "You are executing periodic heartbeat tasks. Invented task list."
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_turn_is_refused_ask_user(tmp_path: Path) -> None:
+    """MIT-2369: nobody can answer in the heartbeat session, so asking is refused."""
+    from nanobot.agent.tools.ask import HEARTBEAT_TURN_META, ask_user_unavailable_message
+
+    loop, requests = _heartbeat_loop(
+        tmp_path, [_ask("call_h"), LLMResponse(content="assumed", finish_reason="stop")]
+    )
+    out = await loop.process_direct(
+        HEARTBEAT_PROMPT,
+        session_key="heartbeat",
+        channel="telegram",
+        chat_id="invented",
+        metadata={HEARTBEAT_TURN_META: True},
+    )
+    assert out is not None and out.content == "assumed"
+    assert "ask_user" not in requests[0]["tools"]
+    refusal = [
+        m for m in requests[1]["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_h"
+    ]
+    assert len(refusal) == 1
+    assert str(refusal[0].get("content")).startswith(ask_user_unavailable_message())
+    session = loop.sessions.get_or_create("heartbeat")
+    assert ask_state(session.ask_ledger, session_key="heartbeat")["waiting"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_turn_never_answers_an_older_parked_question(tmp_path: Path) -> None:
+    """MIT-2369: a question an older heartbeat record parked is not answered by the next run."""
+    from nanobot.agent.tools.ask import HEARTBEAT_TURN_META
+
+    loop, requests = _heartbeat_loop(tmp_path, [LLMResponse(content="checked", finish_reason="stop")])
+    session = loop.sessions.get_or_create("heartbeat")
+    session.add_message("user", "earlier heartbeat")
+    session.messages.append(_asked("call_old", 0.1))
+    loop.sessions.save(session)
+    out = await loop.process_direct(
+        HEARTBEAT_PROMPT,
+        session_key="heartbeat",
+        channel="telegram",
+        chat_id="invented",
+        metadata={HEARTBEAT_TURN_META: True},
+    )
+    assert out is not None and out.content == "checked"
+    session = loop.sessions.get_or_create("heartbeat")
+    assert _ask_results(session, "call_old") == []
+    last = requests[0]["messages"][-1]
+    assert last.get("role") == "user" and HEARTBEAT_PROMPT in _text(last)
 
 
 @pytest.mark.asyncio

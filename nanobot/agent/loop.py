@@ -598,8 +598,8 @@ def _turn_typed_by_user(msg: InboundMessage) -> bool:
       reminder is, and local triggers): the same marker that stores the
       turn's user row as a hidden automation record and keeps it from
       running slash commands or moving the session route;
-    * unattended runs (scheduled Work): the marker that refuses ``ask_user``
-      in them (``ask_user_unanswerable``).
+    * unattended runs (scheduled Work, heartbeat): the marker that refuses
+      ``ask_user`` in them (``ask_user_unanswerable``).
     """
     if msg.channel == "system":
         return False

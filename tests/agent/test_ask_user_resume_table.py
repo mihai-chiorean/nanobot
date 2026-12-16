@@ -443,9 +443,10 @@ ROWS: list[Row] = [
         # The heartbeat job runs in its own ``heartbeat`` session through
         # ``process_direct``; nobody can type into that session. Recorded with
         # the marker the heartbeat producer stamps (``_heartbeat_turn``).
+        # Recorded "call_a"; None since the heartbeat fix.
         "producer_heartbeat",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
-        "call_a",
+        None,
         content="You are executing periodic heartbeat tasks.",
         metadata={"_heartbeat_turn": True},
     ),

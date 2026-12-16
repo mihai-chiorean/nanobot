@@ -37,6 +37,9 @@ STRUCTURED_BUTTON_CHANNELS = frozenset({"telegram", "websocket"})
 # Metadata key a session-bound cron run carries (``nanobot.cron.session_turns``);
 # spelled here rather than imported so this leaf module stays import-light.
 _CRON_TRIGGER_META = "_cron_trigger"
+# Stamped by the gateway's heartbeat job on its turns (MIT-2369). They run in
+# the ``heartbeat`` session, which no person can type into.
+HEARTBEAT_TURN_META = "_heartbeat_turn"
 
 
 def ask_user_unanswerable(
@@ -48,14 +51,19 @@ def ask_user_unanswerable(
     A scheduled (cron) Work run executes in a dedicated ``cron:<job>`` session
     that no person ever writes to, so a question parked there waits forever
     while the cron work runner records the task ``succeeded``. A session-bound
-    cron turn is unattended by definition too. Background (non-scheduled) Work
-    is deliberately *not* included: its ``waiting -> message -> running`` flow
-    delivers the owner's reply back into the parked turn.
+    cron turn is unattended by definition too, and so is a heartbeat turn
+    (MIT-2369): its session is never written by a person, so a question it
+    parked could only be "answered" by the next heartbeat prompt. Background
+    (non-scheduled) Work is deliberately *not* included: its
+    ``waiting -> message -> running`` flow delivers the owner's reply back into
+    the parked turn.
     """
     if isinstance(metadata, Mapping):
         if metadata.get("work_mode") == "scheduled":
             return True
         if metadata.get(_CRON_TRIGGER_META):
+            return True
+        if metadata.get(HEARTBEAT_TURN_META) is True:
             return True
     return bool(session_key) and str(session_key).startswith("cron:")
 
