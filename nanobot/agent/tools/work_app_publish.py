@@ -153,7 +153,9 @@ _PARAMETERS = tool_parameters_schema(
         "about 2,000 characters, use this instead of typing it into "
         "work_app_update or work_app_create: give the file paths, and this tool "
         "reads the files, sends them and polls the build. If the content is not "
-        "in a file yet, write it to one first (with a script for anything long). "
+        "in a file yet, write it to one first with write_file. Build a long "
+        "file in parts: write the first part with write_file, then add each "
+        "further part with edit_file. There is no shell. "
         "The reply is a short status (app id, version, build status, byte "
         "counts), not the file contents."
     ),
