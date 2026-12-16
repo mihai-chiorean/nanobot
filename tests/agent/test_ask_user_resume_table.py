@@ -7,8 +7,10 @@ the ask ledger (``nanobot/session/ask_ledger.py``) so that what the app is told
 
 The expected values below were RECORDED by running this table against the
 code before that refactor (base commit f3ec8ce8): they describe the
-behaviour as it was, bugs included (the cron row: MIT-2368 B1). The refactor
-must keep every row. Do not edit an expected value to make a change pass.
+behaviour as it was, bugs included (the cron row: MIT-2368 B1; the naive
+edge-of-range timestamps, where the detector itself raises: B5). The rows
+under "added in review" were recorded the same way, on the same base commit.
+The refactor must keep every row. Do not edit an expected value to make a change pass.
 
 All sessions, ids and texts are invented.
 """
@@ -16,6 +18,10 @@ All sessions, ids and texts are invented.
 from __future__ import annotations
 
 import json
+import os
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -83,6 +89,29 @@ class Row:
     ephemeral: bool = False
     persist: bool = True
     last_archived: int = 0
+    # Naive timestamps are read as local time: rows that depend on it pin it.
+    tz: str | None = None
+
+
+# What ``detect`` returns when the detector itself raises (recorded as-is).
+RAISES_VALUE_ERROR = "<raises ValueError>"
+
+_ANSWERED_THEN_REASKED = [
+    _user("go", 4),
+    _ask_row(3, _call("call_q")),
+    _tool("call_q", "Left", 2.5),
+    _reply("ok", 2.5),
+    _user("again", 2),
+]
+
+
+def _archive(hours_ago: float) -> dict[str, Any]:
+    return {
+        "role": "user",
+        "content": SUMMARY_CONTINUATION_TEXT,
+        HIDDEN_HISTORY_META: True,
+        "timestamp": _ts(hours_ago),
+    }
 
 
 ROWS: list[Row] = [
@@ -240,6 +269,102 @@ ROWS: list[Row] = [
         [_user("go", 3), _ask_row(2, _call("call_a")), _reply("reminder delivered", 1)],
         "call_a",
     ),
+    # -- added in review: a call id the model reuses --------------------------
+    Row("reused_id_reasked", [*_ANSWERED_THEN_REASKED, _ask_row(1, _call("call_q"))], "call_q"),
+    Row(
+        "reused_id_reasked_and_answered",
+        [*_ANSWERED_THEN_REASKED, _ask_row(1.5, _call("call_q")), _tool("call_q", "Right", 1), _reply("ok", 1)],
+        None,
+    ),
+    Row(
+        "reused_id_three_times",
+        [
+            *_ANSWERED_THEN_REASKED,
+            _ask_row(1.5, _call("call_q")),
+            _tool("call_q", "Right", 1.4),
+            _user("once more", 1.2),
+            _ask_row(1, _call("call_q")),
+        ],
+        "call_q",
+    ),
+    Row(
+        "reused_id_reasked_then_archived",
+        [*_ANSWERED_THEN_REASKED, _ask_row(1.5, _call("call_q")), _archive(1), _user("later", 0.5), _reply("ok", 0.5)],
+        None,
+        last_archived=6,
+    ),
+    Row(
+        "reused_id_first_ask_old_reask_fresh",
+        [
+            _user("go", 40),
+            _ask_row(30, _call("call_q")),
+            _tool("call_q", "Left", 29),
+            _user("again", 2),
+            _ask_row(1, _call("call_q")),
+        ],
+        "call_q",
+    ),
+    Row(
+        "reused_id_reask_expired",
+        [
+            _user("go", 40),
+            _ask_row(30, _call("call_q")),
+            _tool("call_q", "Left", 29),
+            _user("again", 27),
+            _ask_row(26, _call("call_q")),
+        ],
+        None,
+    ),
+    Row(
+        "reused_id_two_open_without_answer",
+        [_user("go", 3), _ask_row(2, _call("call_q")), _user("sub", 1.5), _ask_row(1, _call("call_q"))],
+        "call_q",
+    ),
+    # -- added in review: timestamps outside what the writer produces ---------
+    Row("ts_far_future_aware", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T00:00:00+00:00")], "call_a"),
+    Row("ts_far_future_end_aware", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T23:59:59+00:00")], "call_a"),
+    Row(
+        "ts_far_future_naive_utc_host",
+        [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T23:59:59")],
+        RAISES_VALUE_ERROR,
+        tz="UTC",
+    ),
+    Row(
+        "ts_far_future_naive_west_host",
+        [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="9999-12-31T23:59:59")],
+        RAISES_VALUE_ERROR,
+        tz="America/Los_Angeles",
+    ),
+    Row("ts_year_one_aware", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00+00:00")], None),
+    Row(
+        "ts_year_one_naive_west_host",
+        [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00")],
+        RAISES_VALUE_ERROR,
+        tz="America/Los_Angeles",
+    ),
+    Row(
+        "ts_year_one_naive_east_host",
+        [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="0001-01-01T00:00:00")],
+        RAISES_VALUE_ERROR,
+        tz="Asia/Tokyo",
+    ),
+    Row("ts_garbage_string", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="not-a-date")], "call_a"),
+    Row("ts_empty_string", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp="")], "call_a"),
+    Row("ts_integer", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp=1_700_000_000)], "call_a"),
+    Row("ts_float", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp=1.5)], "call_a"),
+    Row("ts_null", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp=None)], "call_a"),
+    Row("ts_list", [_user("go", 2), _ask_row(None, _call("call_a"), timestamp=["x"])], "call_a"),
+    Row(
+        "ts_far_future_on_an_old_answered_ask",
+        [
+            _user("go", 4),
+            _ask_row(None, _call("call_old"), timestamp="9999-12-31T00:00:00+00:00"),
+            _tool("call_old", "Left", 3),
+            _user("next", 2),
+            _ask_row(1, _call("call_a")),
+        ],
+        "call_a",
+    ),
 ]
 
 
@@ -270,8 +395,31 @@ def _context(row: Row) -> SimpleNamespace:
     )
 
 
+@contextmanager
+def local_timezone(tz: str | None) -> Iterator[None]:
+    """Pin the process's local timezone (naive timestamps are read in it)."""
+    if tz is None:
+        yield
+        return
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = tz
+    time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
 def detect(row: Row) -> str | None:
-    return AgentLoop._detect_ask_user_resume(_LoopStub(), _context(row))  # type: ignore[arg-type]
+    with local_timezone(row.tz):
+        try:
+            return AgentLoop._detect_ask_user_resume(_LoopStub(), _context(row))  # type: ignore[arg-type]
+        except ValueError:
+            return RAISES_VALUE_ERROR
 
 
 @pytest.mark.parametrize("row", ROWS, ids=[row.name for row in ROWS])
