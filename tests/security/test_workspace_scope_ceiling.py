@@ -179,3 +179,53 @@ def test_owner_webui_selection_cannot_exceed_the_ceiling(
             can_change_project=True,
             can_use_full_access=True,
         )
+
+
+def _unresolved(paths: dict[str, Path], textual: str):
+    """A scope whose project_path is exactly ``textual``, not pre-resolved.
+
+    Every current caller builds scopes with ``build_workspace_scope``, which
+    resolves the path. The ceiling must not depend on that: it resolves the
+    project itself, so a future caller that skips resolution stays safe.
+    """
+    import dataclasses
+
+    from nanobot.security.workspace_access import build_workspace_scope
+
+    scope = build_workspace_scope(paths["inner"], "restricted")
+    return dataclasses.replace(scope, project_path=Path(textual))
+
+
+@pytest.mark.parametrize("case", ["symlink_escape", "dotdot", "symlink_escape_child"])
+def test_ceiling_resolves_an_unresolved_project_path(tmp_path: Path, case: str) -> None:
+    from nanobot.security.workspace_access import (
+        enforce_workspace_scope_ceiling,
+        workspace_scope_within_ceiling,
+    )
+
+    paths = _layout(tmp_path)
+    textual = _requested(paths, case)
+    # Textually under the workspace, but it resolves outside it.
+    assert textual.startswith(str(paths["workspace"]) + "/")
+    assert not Path(textual).resolve().is_relative_to(paths["workspace"].resolve())
+    scope = _unresolved(paths, textual)
+
+    with pytest.raises(WorkspaceScopeCeilingError, match="inside the configured workspace"):
+        enforce_workspace_scope_ceiling(
+            scope, default_workspace=paths["workspace"], default_restrict_to_workspace=True,
+        )
+    assert not workspace_scope_within_ceiling(
+        scope, default_workspace=paths["workspace"], default_restrict_to_workspace=True,
+    )
+
+
+@pytest.mark.parametrize("textual", ["alias", "inner/../alias"])
+def test_ceiling_accepts_an_unresolved_symlink_that_stays_inside(tmp_path: Path, textual: str) -> None:
+    from nanobot.security.workspace_access import enforce_workspace_scope_ceiling
+
+    paths = _layout(tmp_path)
+    scope = _unresolved(paths, f"{paths['workspace']}/{textual}")
+
+    assert enforce_workspace_scope_ceiling(
+        scope, default_workspace=paths["workspace"], default_restrict_to_workspace=True,
+    ) is scope
