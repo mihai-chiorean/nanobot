@@ -1,0 +1,347 @@
+{
+  "jobs": [
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": true,
+      "enabled": true,
+      "id": "at000001",
+      "name": "Water the ferns",
+      "origin": {
+        "channel": "websocket",
+        "chat_id": "00000000-0000-4000-8000-0000000000a1",
+        "preview": "Help me plan the garden.",
+        "session_key": "websocket:00000000-0000-4000-8000-0000000000a1",
+        "title": "Garden plans"
+      },
+      "payload": {
+        "kind": "agent_turn",
+        "message": "Remind me to water the ferns."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": 1893463200000,
+        "every_ms": null,
+        "expr": null,
+        "kind": "at",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": null,
+        "last_status": null,
+        "next_run_at_ms": 1893463200000,
+        "pending": false,
+        "run_history": []
+      },
+      "updated_at_ms": 1890864000000
+    },
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": false,
+      "enabled": false,
+      "id": "at000002",
+      "name": "Call the bakery",
+      "origin": {
+        "channel": "websocket",
+        "chat_id": "00000000-0000-4000-8000-0000000000b2",
+        "preview": "",
+        "session_key": "websocket:00000000-0000-4000-8000-0000000000b2",
+        "title": ""
+      },
+      "payload": {
+        "kind": "agent_turn",
+        "message": "Remind me to call the bakery about the cake."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": 1893369600000,
+        "every_ms": null,
+        "expr": null,
+        "kind": "at",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": 1893369600000,
+        "last_status": "ok",
+        "next_run_at_ms": null,
+        "pending": false,
+        "run_history": [
+          {
+            "duration_ms": 900,
+            "error": null,
+            "run_at_ms": 1893369600000,
+            "status": "ok"
+          }
+        ]
+      },
+      "updated_at_ms": 1893369600000
+    },
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": false,
+      "enabled": false,
+      "id": "ev000003",
+      "name": "Stretch break",
+      "origin": {
+        "channel": "telegram",
+        "preview": "",
+        "title": ""
+      },
+      "payload": {
+        "kind": "agent_turn",
+        "message": "Tell me to stand up and stretch."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": 7200000,
+        "expr": null,
+        "kind": "every",
+        "tz": null
+      },
+      "state": {
+        "last_error": "delivery failed",
+        "last_run_at_ms": 1893445200000,
+        "last_status": "error",
+        "next_run_at_ms": null,
+        "pending": false,
+        "run_history": [
+          {
+            "duration_ms": 1200,
+            "error": null,
+            "run_at_ms": 1893438000000,
+            "status": "ok"
+          },
+          {
+            "duration_ms": 1200,
+            "error": "delivery failed",
+            "run_at_ms": 1893445200000,
+            "status": "error"
+          }
+        ]
+      },
+      "updated_at_ms": 1893445200000
+    },
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": false,
+      "enabled": true,
+      "id": "cr000004",
+      "name": "Morning digest",
+      "origin": {
+        "channel": "websocket",
+        "chat_id": "00000000-0000-4000-8000-0000000000a1",
+        "preview": "Help me plan the garden.",
+        "session_key": "websocket:00000000-0000-4000-8000-0000000000a1",
+        "title": "Garden plans"
+      },
+      "payload": {
+        "kind": "work_task",
+        "message": "Summarise yesterday's notes."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": null,
+        "expr": "0 8 * * *",
+        "kind": "cron",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": 1893398400000,
+        "last_status": "ok",
+        "next_run_at_ms": 1893484800000,
+        "pending": true,
+        "run_history": [
+          {
+            "duration_ms": 1200,
+            "error": "previous run active",
+            "run_at_ms": 1893168000000,
+            "status": "skipped"
+          },
+          {
+            "duration_ms": 1200,
+            "error": null,
+            "run_at_ms": 1893254400000,
+            "status": "ok"
+          },
+          {
+            "duration_ms": 1200,
+            "error": null,
+            "run_at_ms": 1893340800000,
+            "status": "ok"
+          },
+          {
+            "duration_ms": 1200,
+            "error": null,
+            "run_at_ms": 1893427200000,
+            "status": "ok"
+          },
+          {
+            "duration_ms": 1200,
+            "error": null,
+            "run_at_ms": 1893398400000,
+            "status": "ok"
+          }
+        ]
+      },
+      "updated_at_ms": 1893398400000
+    },
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": false,
+      "enabled": true,
+      "id": "cr000005",
+      "name": "Weekly plant check",
+      "origin": null,
+      "payload": {
+        "kind": "agent_turn",
+        "message": "Check on the plants."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": null,
+        "expr": "30 18 * * 5",
+        "kind": "cron",
+        "tz": "Europe/Lisbon"
+      },
+      "state": {
+        "last_error": "no linked chat",
+        "last_run_at_ms": 1893110400000,
+        "last_status": "skipped",
+        "next_run_at_ms": 1893715200000,
+        "pending": false,
+        "run_history": [
+          {
+            "duration_ms": 1200,
+            "error": "no linked chat",
+            "run_at_ms": 1893110400000,
+            "status": "skipped"
+          }
+        ]
+      },
+      "updated_at_ms": 1893110400000
+    },
+    {
+      "created_at_ms": 1890864000000,
+      "delete_after_run": false,
+      "enabled": true,
+      "id": "sys-check",
+      "name": "system check",
+      "origin": null,
+      "payload": {
+        "kind": "system_event",
+        "message": "system check"
+      },
+      "protected": true,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": 1800000,
+        "expr": null,
+        "kind": "every",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": null,
+        "last_status": null,
+        "next_run_at_ms": 1893457800000,
+        "pending": false,
+        "run_history": []
+      },
+      "updated_at_ms": 1890864000000
+    },
+    {
+      "created_at_ms": 1892592000000,
+      "delete_after_run": false,
+      "enabled": true,
+      "id": "trg00001",
+      "kind": "local_trigger",
+      "name": "Build finished",
+      "origin": {
+        "channel": "websocket",
+        "chat_id": "00000000-0000-4000-8000-0000000000c3",
+        "preview": "Watching the example build.",
+        "session_key": "websocket:00000000-0000-4000-8000-0000000000c3",
+        "title": "Example builds"
+      },
+      "payload": {
+        "command": "nanobot trigger trg00001 \"message\"",
+        "kind": "local_trigger",
+        "message": "The example build is done."
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": null,
+        "expr": null,
+        "kind": "local",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": 1893452400000,
+        "last_status": "ok",
+        "next_run_at_ms": null,
+        "pending": true,
+        "run_history": [
+          {
+            "duration_ms": 0,
+            "error": "busy",
+            "run_at_ms": 1893448800000,
+            "status": "error"
+          },
+          {
+            "duration_ms": 0,
+            "error": null,
+            "run_at_ms": 1893452400000,
+            "status": "ok"
+          }
+        ]
+      },
+      "trigger": {
+        "command": "nanobot trigger trg00001 \"message\"",
+        "id": "trg00001"
+      },
+      "updated_at_ms": 1893452400000
+    },
+    {
+      "created_at_ms": 1892592000000,
+      "delete_after_run": false,
+      "enabled": false,
+      "id": "trg00002",
+      "kind": "local_trigger",
+      "name": "Unlinked trigger",
+      "origin": null,
+      "payload": {
+        "command": "nanobot trigger trg00002 \"message\"",
+        "kind": "local_trigger",
+        "message": "nanobot trigger trg00002 \"message\""
+      },
+      "protected": false,
+      "schedule": {
+        "at_ms": null,
+        "every_ms": null,
+        "expr": null,
+        "kind": "local",
+        "tz": null
+      },
+      "state": {
+        "last_error": null,
+        "last_run_at_ms": null,
+        "last_status": null,
+        "next_run_at_ms": null,
+        "pending": false,
+        "run_history": []
+      },
+      "trigger": {
+        "command": "nanobot trigger trg00002 \"message\"",
+        "id": "trg00002"
+      },
+      "updated_at_ms": 1892592000000
+    }
+  ]
+}
