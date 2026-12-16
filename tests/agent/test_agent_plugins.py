@@ -239,7 +239,7 @@ async def test_restricted_project_can_read_only_enabled_plugin_skill(
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "restricted"},
         default_workspace=agent_workspace,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
 
     token = bind_workspace_scope(scope)
@@ -281,7 +281,7 @@ async def test_restricted_project_revokes_cached_plugin_read_after_replacement(
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "restricted"},
         default_workspace=agent_workspace,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
 
     token = bind_workspace_scope(scope)
@@ -337,7 +337,7 @@ async def test_project_reads_do_not_rescan_cached_plugin_packages(
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "restricted"},
         default_workspace=agent_workspace,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
 
     token = bind_workspace_scope(scope)
