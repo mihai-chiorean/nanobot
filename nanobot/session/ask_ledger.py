@@ -1,15 +1,16 @@
 """The ``ask_user`` ledger: which parked question a plain reply answers (MIT-2368).
 
-``ask_user`` parks a turn until the user answers. Which parked call the next
-plain reply answers is decided here, once, for two consumers:
+``ask_user`` parks a turn until the user answers. The runtime decides which
+parked call the next plain reply answers with :func:`pending_ask_user_id` and
+:func:`ask_user_call_is_expired` (``AgentLoop._detect_ask_user_resume``),
+unchanged from before MIT-2368. The ledger reports that same decision to
+clients (``ask_state``) so they stop guessing it from transcript rows; tests
+hold the two to the same answer (``test_resume_detection_matches_ledger``).
 
-* the runtime (``AgentLoop._detect_ask_user_resume``), which routes the reply
-  into that call's tool result, and
-* clients, which are told the same answer (``ask_state``) instead of guessing
-  it from transcript rows.
-
-Both read the same facts through the same functions, so what a client shows
-("waiting for your answer") and what the runtime does cannot disagree.
+The ledger is derived and must never cost the user anything: every
+computation here tolerates any stored value (timestamps of any type or
+range), and a computation that still fails leaves the record without a ledger
+(readers then report nothing) instead of failing a save, a turn or a read.
 
 ``build_ask_ledger`` scans the transcript into facts. ``refresh_ask_ledger``
 keeps a derived copy of those facts on the session record
@@ -25,12 +26,16 @@ the session store can use it.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, cast
+
+from loguru import logger
 
 ASK_USER_TOOL_NAME = "ask_user"
 
@@ -186,21 +191,72 @@ def _past_age(asked_at: datetime, *, now: datetime | None, max_age_s: float) -> 
 # Between the moment a reply is accepted as an answer (turn build) and the save
 # that writes its tool row (turn end), the transcript still shows the call
 # open. The runtime records the accepted answer here, in this process only:
-# after a crash nothing is in flight, so a stale entry can never outlive the
-# turn that made it.
+# after a restart nothing is in flight. An entry is also only believed while
+# the task that registered it is alive: it is dropped when that task finishes
+# (done, cancelled, raised) or is garbage-collected, and a read that finds a
+# dead task drops it too, so a turn that dies without reaching its own
+# cleanup cannot leave a question reported as answered.
 
-_active_resumes: dict[str, dict[str, str]] = {}
+
+class _InFlight:
+    __slots__ = ("call_id", "turn_id", "accepted_at", "task_ref", "__weakref__")
+
+    def __init__(self, call_id: str, turn_id: str, accepted_at: str) -> None:
+        self.call_id = call_id
+        self.turn_id = turn_id
+        self.accepted_at = accepted_at
+        self.task_ref: weakref.ref[asyncio.Task[Any]] | None = None
+
+    def alive(self) -> bool:
+        if self.task_ref is None:
+            return True
+        task = self.task_ref()
+        return task is not None and not task.done()
+
+
+_active_resumes: dict[str, _InFlight] = {}
 _active_resumes_lock = threading.Lock()
 
 
-def mark_resume_active(session_key: str, call_id: str, turn_id: str) -> None:
-    accepted_at = _utcnow().isoformat()
+def _drop_resume(session_key: str, record: _InFlight) -> None:
     with _active_resumes_lock:
-        _active_resumes[session_key] = {
-            "call_id": call_id,
-            "turn_id": turn_id,
-            "accepted_at": accepted_at,
-        }
+        if _active_resumes.get(session_key) is record:
+            del _active_resumes[session_key]
+
+
+def _current_task() -> asyncio.Task[Any] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def mark_resume_active(
+    session_key: str,
+    call_id: str,
+    turn_id: str,
+    *,
+    task: asyncio.Task[Any] | None = None,
+) -> None:
+    """Record that *call_id*'s answer is in flight, owned by *task*.
+
+    *task* defaults to the running task. With no task at all (synchronous
+    callers) the entry lives until :func:`clear_resume_active`.
+    """
+    owner = task if task is not None else _current_task()
+    record = _InFlight(call_id, turn_id, _utcnow().isoformat())
+    if owner is not None:
+        # A weak reference: holding the task would keep a task nobody else
+        # references alive forever, and its entry with it.
+        record.task_ref = weakref.ref(
+            owner,
+            lambda _ref, key=session_key, rec=record: _drop_resume(key, rec),
+        )
+        owner.add_done_callback(
+            lambda _task, key=session_key, rec=record: _drop_resume(key, rec)
+        )
+    with _active_resumes_lock:
+        _active_resumes[session_key] = record
 
 
 def clear_resume_active(session_key: str) -> bool:
@@ -210,8 +266,17 @@ def clear_resume_active(session_key: str) -> bool:
 
 def active_resume(session_key: str) -> dict[str, str] | None:
     with _active_resumes_lock:
-        entry = _active_resumes.get(session_key)
-        return dict(entry) if entry is not None else None
+        record = _active_resumes.get(session_key)
+        if record is None:
+            return None
+        if not record.alive():
+            del _active_resumes[session_key]
+            return None
+        return {
+            "call_id": record.call_id,
+            "turn_id": record.turn_id,
+            "accepted_at": record.accepted_at,
+        }
 
 
 # -- facts -------------------------------------------------------------------
@@ -221,10 +286,30 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+def _safe_timestamp(value: Any) -> datetime | None:
+    """:func:`_parse_timestamp` that never raises.
+
+    A naive stamp at the edge of the datetime range cannot be converted to
+    local time (``ValueError``); the ledger treats it like a missing stamp.
+    """
+    try:
+        return _parse_timestamp(value)
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
 def _expires_at(asked_at: datetime | None) -> datetime | None:
+    """Expiry of an ask, or ``None`` (never) when there is none to compute.
+
+    Past ``datetime.max`` (an ask stamped in year 9999) the answer window
+    never ends within the calendar: reported as no expiry.
+    """
     if asked_at is None:
         return None
-    return asked_at + timedelta(seconds=ASK_USER_ANSWER_MAX_AGE_S)
+    try:
+        return asked_at + timedelta(seconds=ASK_USER_ANSWER_MAX_AGE_S)
+    except OverflowError:
+        return None
 
 
 def has_ask_user_call(messages: list[dict[str, Any]]) -> bool:
@@ -251,14 +336,6 @@ def build_ask_ledger(
     (``Session.get_history()``), exactly what ``_detect_ask_user_resume``
     reads. ``resuming`` is the in-flight resume for this session, if any.
     """
-    tool_rows: dict[str, dict[str, Any]] = {}
-    for message in messages:
-        if message.get("role") != "tool":
-            continue
-        call_id = message.get("tool_call_id")
-        if isinstance(call_id, str) and call_id not in tool_rows:
-            tool_rows[call_id] = message
-
     in_window: set[str] = set()
     for message in history:
         if message.get("role") != "assistant":
@@ -270,16 +347,28 @@ def build_ask_ledger(
 
     pending_call_id = pending_ask_user_id(history)
 
+    # Each ask is paired with the first result for its id that comes after it
+    # (a model can reuse a call id: ask(q), answer(q), ask(q) leaves the second
+    # ask open). One entry per call id is kept: the latest ask with that id,
+    # which is also the one the resume path reads.
     asks: dict[str, dict[str, Any]] = {}
+    awaiting: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for message in messages:
-        if message.get("role") != "assistant":
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str):
+                for entry, _ in awaiting.pop(call_id, []):
+                    _record_result(entry, message)
+            continue
+        if role != "assistant":
             continue
         for tool_call in _assistant_tool_calls(message):
             call_id = tool_call.get("id")
             if not isinstance(call_id, str) or _tool_call_name(tool_call) != ASK_USER_TOOL_NAME:
                 continue
             turn_id = message.get("turn_id")
-            asked_at = _parse_timestamp(message.get("timestamp"))
+            asked_at = _safe_timestamp(message.get("timestamp"))
             entry: dict[str, Any] = {
                 "call_id": call_id,
                 "turn_id": turn_id if isinstance(turn_id, str) and turn_id else None,
@@ -287,38 +376,21 @@ def build_ask_ledger(
                 "expires_at": _iso(_expires_at(asked_at)),
                 "in_window": call_id in in_window,
             }
-            row = tool_rows.get(call_id)
-            if row is None:
-                entry["status"] = "open"
-                arguments = _tool_call_arguments(tool_call)
-                question = arguments.get("question")
-                options = arguments.get("options")
-                entry["question"] = question if isinstance(question, str) else ""
-                entry["options"] = (
-                    [option for option in cast(list[object], options) if isinstance(option, str)]
-                    if isinstance(options, list)
-                    else []
-                )
-            elif row.get(_RECOVERY_INTERRUPTED_KEY) is True:
-                entry["status"] = "not_asked"
-                entry["reason"] = "interrupted"
-            elif isinstance(row.get(ASK_ANSWER_TURN_ID_KEY), str):
-                entry["status"] = "answered"
-                entry["answered_turn_id"] = row[ASK_ANSWER_TURN_ID_KEY]
-                entry["answered_at"] = _iso(_parse_timestamp(row.get("timestamp")))
-            elif isinstance(row.get("content"), str) and row["content"].startswith("Error:"):
-                # Legacy rows (no answer stamp): an error result was written by
-                # the registry or argument validation in the asking turn; the
-                # resume path never prefixes the user's reply.
-                entry["status"] = "not_asked"
-                entry["reason"] = "error"
-            else:
-                entry["status"] = "answered"
-                entry["answered_turn_id"] = None
-                entry["answered_at"] = _iso(_parse_timestamp(row.get("timestamp")))
-            # The resume path reads the newest parking row for an id; so does this.
             asks.pop(call_id, None)
             asks[call_id] = entry
+            awaiting.setdefault(call_id, []).append((entry, tool_call))
+    for pairs in awaiting.values():
+        for entry, tool_call in pairs:
+            entry["status"] = "open"
+            arguments = _tool_call_arguments(tool_call)
+            question = arguments.get("question")
+            options = arguments.get("options")
+            entry["question"] = question if isinstance(question, str) else ""
+            entry["options"] = (
+                [option for option in cast(list[object], options) if isinstance(option, str)]
+                if isinstance(options, list)
+                else []
+            )
 
     ordered = list(asks.values())
     if len(ordered) > ASK_LEDGER_MAX_ASKS:
@@ -347,6 +419,27 @@ def build_ask_ledger(
         "resuming": resuming_fact,
         "asks": ordered,
     }
+
+
+def _record_result(entry: dict[str, Any], row: Mapping[str, Any]) -> None:
+    """Set *entry*'s outcome from the tool row that closed it."""
+    if row.get(_RECOVERY_INTERRUPTED_KEY) is True:
+        entry["status"] = "not_asked"
+        entry["reason"] = "interrupted"
+    elif isinstance(row.get(ASK_ANSWER_TURN_ID_KEY), str):
+        entry["status"] = "answered"
+        entry["answered_turn_id"] = row[ASK_ANSWER_TURN_ID_KEY]
+        entry["answered_at"] = _iso(_safe_timestamp(row.get("timestamp")))
+    elif isinstance(row.get("content"), str) and cast(str, row["content"]).startswith("Error:"):
+        # Legacy rows (no answer stamp): an error result was written by the
+        # registry or argument validation in the asking turn; the resume path
+        # never prefixes the user's reply.
+        entry["status"] = "not_asked"
+        entry["reason"] = "error"
+    else:
+        entry["status"] = "answered"
+        entry["answered_turn_id"] = None
+        entry["answered_at"] = _iso(_safe_timestamp(row.get("timestamp")))
 
 
 def _digest(facts: Mapping[str, Any]) -> str:
@@ -398,18 +491,50 @@ def refresh_ask_ledger(session: Any) -> bool:
     so it keeps increasing across restarts and even if the key was lost.
     """
     old = stored_ask_ledger(session.ask_ledger)
-    facts = compute_ask_facts(session)
-    if facts is None:
-        # Stored even when empty: a missing key then means "written by a
-        # runtime without the ledger", which readers compute on demand.
-        facts = build_ask_ledger([], [])
-    digest = _digest(facts)
+    key = str(getattr(session, "key", ""))
+    try:
+        facts = compute_ask_facts(session)
+        if facts is None:
+            # Stored even when empty: a missing key then means "written by a
+            # runtime without the ledger", which readers compute on demand.
+            facts = build_ask_ledger([], [])
+        digest = _digest(facts)
+    except Exception as exc:
+        # Derived data must never fail the write that called this. The record
+        # is written without a ledger; readers then compute it (and fail the
+        # same way, reporting nothing) rather than serve a stale one.
+        logger.warning(
+            "Could not compute the ask ledger for session {}: {}",
+            key,
+            type(exc).__name__,
+        )
+        if old is not None:
+            _raise_rev_floor(key, cast(int, old["rev"]))
+        session.ask_ledger = None
+        return old is not None
     if old is not None and old.get("digest") == digest:
         return False
     old_rev = cast(int, old["rev"]) if old is not None else 0
-    rev = max(old_rev + 1, _now_ms())
+    rev = max(old_rev + 1, _rev_floor(key) + 1, _now_ms())
     session.ask_ledger = {**facts, "rev": rev, "digest": digest}
     return True
+
+
+# The last ``rev`` of a session whose ledger had to be dropped, so the next
+# ledger still continues above it (in this process; after a restart the epoch
+# milliseconds alone are past it).
+_rev_floors: dict[str, int] = {}
+_rev_floors_lock = threading.Lock()
+
+
+def _raise_rev_floor(key: str, rev: int) -> None:
+    with _rev_floors_lock:
+        _rev_floors[key] = max(rev, _rev_floors.get(key, 0))
+
+
+def _rev_floor(key: str) -> int:
+    with _rev_floors_lock:
+        return _rev_floors.get(key, 0)
 
 
 def ask_ledger_rev(value: object) -> int | None:
@@ -421,40 +546,27 @@ def ask_ledger_rev(value: object) -> int | None:
 
 
 def _resume_in_flight(ledger: Mapping[str, Any], session_key: str | None) -> dict[str, str] | None:
-    resuming = ledger.get("resuming")
-    if not isinstance(resuming, dict) or session_key is None:
+    """The live in-flight answer for the ledger's pending call, if any.
+
+    Read from this process's registry, not from the stored ledger: a record
+    written mid-turn may still say ``resuming`` after the turn died.
+    """
+    if session_key is None:
         return None
     live = active_resume(session_key)
-    resuming_data = cast(dict[str, Any], resuming)
-    if (
-        live is None
-        or live.get("call_id") != resuming_data.get("call_id")
-        or live.get("turn_id") != resuming_data.get("turn_id")
-    ):
+    if live is None or live.get("call_id") != ledger.get("pending_call_id"):
         return None
-    return cast(dict[str, str], resuming_data)
+    return live
 
 
 def _entry_expired(entry: Mapping[str, Any], now: datetime) -> bool:
-    asked_at = _parse_timestamp(entry.get("asked_at"))
+    asked_at = _safe_timestamp(entry.get("asked_at"))
     if asked_at is None:
         return False
-    return _past_age(asked_at, now=now, max_age_s=ASK_USER_ANSWER_MAX_AGE_S)
-
-
-def resumable_ask_user_id(ledger: Mapping[str, Any], *, now: datetime | None = None) -> str | None:
-    """The parked call a plain reply answers now: the resume path's decision."""
-    current = now if now is not None else _utcnow()
-    pending = ledger.get("pending_call_id")
-    if not isinstance(pending, str):
-        return None
-    for entry in cast(list[dict[str, Any]], ledger.get("asks") or []):
-        if entry.get("call_id") == pending:
-            return None if _entry_expired(entry, current) else pending
-    # Not in the (bounded) list: only possible for a ledger built from an
-    # unusual transcript; fall back to "never expires", as a missing
-    # timestamp does.
-    return pending
+    try:
+        return _past_age(asked_at, now=now, max_age_s=ASK_USER_ANSWER_MAX_AGE_S)
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def ask_state(
@@ -462,19 +574,39 @@ def ask_state(
     *,
     session_key: str | None,
     now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Project ledger facts onto the ``ask_state`` wire blob at ``now``.
+
+    ``None`` when there is no ledger, or when the projection fails: a reader
+    then reports nothing rather than something false.
+    """
+    if ledger is None:
+        return None
+    try:
+        return _project_ask_state(ledger, session_key=session_key, now=now)
+    except Exception as exc:
+        logger.warning(
+            "Could not project the ask state for session {}: {}",
+            session_key,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _project_ask_state(
+    ledger: Mapping[str, Any],
+    *,
+    session_key: str | None,
+    now: datetime | None,
 ) -> dict[str, Any]:
-    """Project ledger facts onto the ``ask_state`` wire blob at ``now``."""
     current = now if now is not None else _utcnow()
     blob: dict[str, Any] = {
         "version": ASK_STATE_WIRE_VERSION,
-        "rev": 0,
+        "rev": ledger.get("rev", 0),
         "as_of": current.isoformat(),
         "waiting": None,
         "asks": [],
     }
-    if ledger is None:
-        return blob
-    blob["rev"] = ledger.get("rev", 0)
     entries = cast(list[dict[str, Any]], ledger.get("asks") or [])
     pending = ledger.get("pending_call_id")
     resuming = _resume_in_flight(ledger, session_key)
@@ -548,7 +680,8 @@ def pending_ask_summary(
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """The ``waiting`` object of :func:`ask_state`, or ``None``."""
-    return cast(dict[str, Any] | None, ask_state(ledger, session_key=session_key, now=now)["waiting"])
+    blob = ask_state(ledger, session_key=session_key, now=now)
+    return cast(dict[str, Any] | None, blob["waiting"]) if blob is not None else None
 
 
 def ask_ledger_for_read(
@@ -564,11 +697,16 @@ def ask_ledger_for_read(
     ledger = stored_ask_ledger(stored)
     if ledger is not None:
         return ledger
-    session = load_session()
-    if session is None:
+    try:
+        session = load_session()
+        if session is None:
+            return None
+        facts = compute_ask_facts(session) or build_ask_ledger([], [])
+        return {**facts, "rev": 0, "digest": _digest(facts)}
+    except Exception as exc:
+        # Reports nothing (the reader omits ask_state) rather than fail.
+        logger.warning("Could not compute the ask ledger on read: {}", type(exc).__name__)
         return None
-    facts = compute_ask_facts(session) or build_ask_ledger([], [])
-    return {**facts, "rev": 0, "digest": _digest(facts)}
 
 
 def pending_only_ledger(ledger: Mapping[str, Any] | None) -> dict[str, Any] | None:

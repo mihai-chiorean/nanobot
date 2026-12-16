@@ -204,7 +204,13 @@ def test_resume_detection_matches_ledger() -> None:
     answer; for every other row the ledger's ``waiting`` must be exactly what
     the runtime resumed.
     """
-    from agent.test_ask_user_resume_table import ROWS, _context, detect
+    from agent.test_ask_user_resume_table import (
+        RAISES_VALUE_ERROR,
+        ROWS,
+        _context,
+        detect,
+        local_timezone,
+    )
 
     gated = {
         "blank_reply",
@@ -216,12 +222,23 @@ def test_resume_detection_matches_ledger() -> None:
     }
     for row in ROWS:
         assert detect(row) == row.expected, row.name
-        if row.name in gated:
+        if row.name in gated or row.expected == RAISES_VALUE_ERROR:
+            # RAISES rows: the runtime itself fails on the reply (MIT-2368 B5,
+            # test_b5_naive_edge_of_range_timestamp_is_answerable).
             continue
-        ctx = _context(row)
-        facts = build_ask_ledger(ctx.session.messages, ctx.history)
-        waiting = ask_state(facts, session_key=None)["waiting"]
+        with local_timezone(row.tz):
+            ctx = _context(row)
+            facts = build_ask_ledger(ctx.session.messages, ctx.history)
+            blob = ask_state(facts, session_key=None)
+        assert blob is not None, row.name
+        waiting = blob["waiting"]
         assert (waiting["call_id"] if waiting else None) == row.expected, row.name
+        if waiting is not None:
+            # The waiting entry is the one call it names, and the call id is
+            # unique in ``asks`` (a reused id keeps only its latest ask).
+            ids = [item["call_id"] for item in blob["asks"]]
+            assert len(ids) == len(set(ids)), row.name
+            assert _by_id(blob)[waiting["call_id"]]["state"] == "waiting", row.name
 
 
 # -- storage -----------------------------------------------------------------
@@ -372,12 +389,19 @@ async def test_save_paths_keep_the_ledger_in_step(tmp_path: Path) -> None:
     await loop._process_message(InboundMessage(channel="system", sender_id="subagent", chat_id="cli:paths", content="subagent done"))
     assert _assert_in_step(loop.sessions, key)["pending_call_id"] == "call_q2"  # system turn save
 
+    before_answer = _first_line(loop.sessions, key)
     task = asyncio.create_task(
         loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="paths", content="Blue"), asyncio.Queue())
     )
     await asyncio.wait_for(held.started.wait(), timeout=5)
-    during = _assert_in_step(loop.sessions, key)  # build-stage ledger write
+    # Accepting the answer changes the ledger in memory only: the record
+    # header on disk is untouched (a lone header write would outdate the
+    # turn's recovery checkpoint).
+    assert _first_line(loop.sessions, key)[ASK_LEDGER_RECORD_FIELD] == before_answer[ASK_LEDGER_RECORD_FIELD]
+    during = stored_ask_ledger(loop.sessions.current_ask_ledger(key))
+    assert during is not None
     assert during["resuming"]["call_id"] == "call_q2"
+    assert during["rev"] > before_answer[ASK_LEDGER_RECORD_FIELD]["rev"]
     session = loop.sessions.get_or_create(key)
     in_flight = ask_state(during, session_key=key)
     assert in_flight["waiting"] is None
@@ -411,11 +435,12 @@ async def test_answer_row_is_stamped_with_the_answering_turn(tmp_path: Path) -> 
     )
     session = loop.sessions.get_or_create("cli:stamp")
     row = next(m for m in session.messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_a")
-    assert isinstance(row[ASK_ANSWER_TURN_ID_KEY], str) and row[ASK_ANSWER_TURN_ID_KEY]
+    assert row[ASK_ANSWER_TURN_ID_KEY] == "turn-answer"
     blob = ask_state(session.ask_ledger, session_key=session.key)
+    assert blob is not None
     entry = _by_id(blob)["call_a"]
     assert entry["state"] == "answered"
-    assert entry["answered_turn_id"] == row[ASK_ANSWER_TURN_ID_KEY]
+    assert entry["answered_turn_id"] == "turn-answer"
     assert blob["waiting"] is None
 
 
@@ -599,7 +624,14 @@ async def test_b2_stop_during_a_resumed_turn_keeps_the_answer(tmp_path: Path) ->
         await task
     held.release.set()
     session = loop.sessions.get_or_create("cli:b2")
-    assert any(m.get("role") == "tool" and m.get("tool_call_id") == "call_a" for m in session.messages)
+    # What the model sees next for the question: the user's answer, not an
+    # interruption placeholder.
+    results = [
+        m.get("content")
+        for m in session.get_history()
+        if m.get("role") == "tool" and m.get("tool_call_id") == "call_a"
+    ]
+    assert results == ["Blue"]
 
 
 @pytest.mark.asyncio
@@ -648,3 +680,244 @@ async def test_a_failing_ledger_write_does_not_fail_the_answering_turn(
     assert active_resume("cli:fail") is None
     session = loop.sessions.get_or_create("cli:fail")
     assert any(m.get("role") == "tool" and m.get("tool_call_id") == "call_a" for m in session.messages)
+
+
+# -- review fixes (MIT-2368) -------------------------------------------------
+
+
+def test_ending_an_answer_in_flight_keeps_the_recovery_checkpoint(tmp_path: Path) -> None:
+    """A resumed turn checkpoints, then fails before its save: the checkpoint survives.
+
+    The real store methods, in the loop's order: accept the answer (build),
+    write a recovery checkpoint (run), fail, end the answer in flight
+    (``AgentLoop._end_ask_resume``), then load the session again.
+    """
+    from types import SimpleNamespace
+
+    manager = SessionManager(tmp_path)
+    key = "websocket:checkpoint"
+    session = manager.get_or_create(key)
+    session.add_message("user", "go")
+    session.messages.append(_asked("call_a", 0.1))
+    manager.save(session)
+
+    ask_ledger.mark_resume_active(key, "call_a", "turn-answer")
+    manager.refresh_ask_ledger(session)
+    session.metadata[RUNTIME_CHECKPOINT_KEY] = {
+        "phase": "awaiting_tools",
+        "assistant_message": {"role": "assistant", "content": "", "tool_calls": [_call("call_exec", "exec")]},
+        "completed_tool_results": [],
+        "pending_tool_calls": [_call("call_exec", "exec")],
+    }
+    manager.save_runtime_checkpoint(session)
+    checkpoint_path = manager._get_runtime_checkpoint_path(key)  # pyright: ignore[reportPrivateUsage]
+    assert checkpoint_path.is_file()
+
+    ctx = SimpleNamespace(ask_resume_marked=True, session=session, session_key=key)
+    AgentLoop._end_ask_resume(SimpleNamespace(sessions=manager), ctx)  # type: ignore[arg-type]
+
+    reloaded = SessionManager(tmp_path).get_or_create(key)
+    assert checkpoint_path.is_file()
+    assert isinstance(reloaded.metadata.get(RUNTIME_CHECKPOINT_KEY), dict)
+    assert reloaded.metadata[RUNTIME_CHECKPOINT_KEY]["phase"] == "awaiting_tools"
+
+
+ODD_TIMESTAMPS: list[Any] = [
+    "9999-12-31T00:00:00+00:00",
+    "9999-12-31T23:59:59+00:00",
+    "9999-12-31T23:59:59",
+    "0001-01-01T00:00:00+00:00",
+    "0001-01-01T00:00:00",
+    "not-a-date",
+    "",
+    1_700_000_000,
+    1.5,
+    None,
+    ["x"],
+    {"at": 1},
+]
+
+
+@pytest.mark.parametrize("stamp", ODD_TIMESTAMPS, ids=[repr(v) for v in ODD_TIMESTAMPS])
+def test_ledger_never_raises_for_any_timestamp(tmp_path: Path, stamp: Any) -> None:
+    """Open and answered asks with any stamp: compute, project, save, read."""
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("websocket:odd")
+    session.add_message("user", "go")
+    session.messages.append({**_asked("call_old", None), "timestamp": stamp})
+    session.messages.append({"role": "tool", "tool_call_id": "call_old", "name": "ask_user", "content": "Left", "timestamp": stamp})
+    session.messages.append({**_asked("call_open", None), "timestamp": stamp})
+    for tz in ("UTC", "America/Los_Angeles", "Asia/Tokyo"):
+        from agent.test_ask_user_resume_table import local_timezone
+
+        with local_timezone(tz):
+            manager.save(session)
+            stored = _first_line(manager, session.key)[ASK_LEDGER_RECORD_FIELD]
+            assert stored is not None and stored["pending_call_id"] == "call_open"
+            blob = ask_state(stored, session_key=session.key)
+            assert blob is not None
+            assert _by_id(blob)["call_old"]["state"] == "answered"
+            assert _by_id(blob)["call_open"]["state"] in {"waiting", "expired"}
+            session.messages.append({"role": "assistant", "content": "x", "timestamp": stamp})
+
+
+def test_a_ledger_that_cannot_be_computed_never_fails_a_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record is saved without a ledger, and readers report nothing."""
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("websocket:broken-ledger")
+    session.add_message("user", "go")
+    session.messages.append(_asked("call_a", 0.1))
+    manager.save(session)
+    rev_before = session.ask_ledger["rev"]
+
+    def explode(*_: Any, **__: Any) -> dict[str, Any]:
+        raise RuntimeError("ledger bug")
+
+    monkeypatch.setattr(ask_ledger, "build_ask_ledger", explode)
+    session.add_message("assistant", "more")
+    manager.save(session)  # must not raise
+    header = _first_line(manager, session.key)
+    assert header[ASK_LEDGER_RECORD_FIELD] is None
+    assert SessionManager(tmp_path).get_or_create(session.key).messages[-1]["content"] == "more"
+    # Readers: no stored ledger, and computing one on read fails the same
+    # way, so nothing is reported (the app keeps its own fallback).
+    assert ask_state(manager.current_ask_ledger(session.key), session_key=session.key) is None
+    assert ask_ledger.ask_ledger_for_read(None, lambda: session) is None
+
+    monkeypatch.undo()
+    session.add_message("assistant", "recovered")
+    manager.save(session)
+    assert _first_line(manager, session.key)[ASK_LEDGER_RECORD_FIELD]["rev"] > rev_before
+
+
+def test_a_failing_projection_reports_nothing() -> None:
+    blob = ask_state({"v": 1, "rev": 3, "pending_call_id": "call_a", "asks": "not-a-list"}, session_key="websocket:x")
+    assert blob is None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_survives_a_ledger_that_cannot_be_computed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = _loop(tmp_path, [_ask("call_a"), LLMResponse(content="done", finish_reason="stop")])
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="nolg", content="go"))
+
+    def explode(*_: Any, **__: Any) -> dict[str, Any]:
+        raise RuntimeError("ledger bug")
+
+    monkeypatch.setattr(ask_ledger, "build_ask_ledger", explode)
+    out = await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="nolg", content="Blue"))
+    assert out is not None and out.content == "done"
+    session = loop.sessions.get_or_create("cli:nolg")
+    assert [m.get("content") for m in session.messages if m.get("tool_call_id") == "call_a"] == ["Blue"]
+
+
+async def _registered_then(outcome: str, key: str) -> None:
+    ask_ledger.mark_resume_active(key, "call_a", "turn-x")
+    if outcome == "raise":
+        raise RuntimeError("turn failed")
+    await asyncio.Event().wait()  # until cancelled or collected
+
+
+def _waiting_state(key: str) -> str:
+    facts = build_ask_ledger([_user("go", 1), _asked("call_a", 0.5)], [_user("go", 1), _asked("call_a", 0.5)])
+    blob = ask_state(facts, session_key=key)
+    assert blob is not None
+    return _by_id(blob)["call_a"]["state"]
+
+
+@pytest.mark.asyncio
+async def test_in_flight_entry_dies_with_a_cancelled_task() -> None:
+    key = "websocket:cancelled"
+    task = asyncio.create_task(_registered_then("wait", key))
+    await asyncio.sleep(0)
+    assert active_resume(key) is not None
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert active_resume(key) is None
+    assert _waiting_state(key) == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_in_flight_entry_dies_with_a_task_that_raises() -> None:
+    key = "websocket:raised"
+    task = asyncio.create_task(_registered_then("raise", key))
+    with pytest.raises(RuntimeError):
+        await task
+    assert active_resume(key) is None
+    assert _waiting_state(key) == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_in_flight_entry_dies_with_a_collected_task() -> None:
+    import gc
+
+    key = "websocket:collected"
+    task = asyncio.create_task(_registered_then("wait", key))
+    await asyncio.sleep(0)
+    assert active_resume(key) is not None
+    # Nothing references the task any more: it is pending on a future only it
+    # holds, so the garbage collector destroys it without finishing it.
+    del task
+    for _ in range(3):
+        gc.collect()
+        await asyncio.sleep(0)
+    assert active_resume(key) is None
+    assert _waiting_state(key) == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_answer_cleanup_runs_even_when_the_provenance_reset_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ordering half of the fix: cleanup is not behind the provenance reset.
+
+    The entry is registered without an owner task here, so the liveness check
+    cannot clear it: only the turn's own cleanup can.
+    """
+    loop = _loop(tmp_path, [_ask("call_a"), LLMResponse(content="done", finish_reason="stop")])
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="prov", content="go"))
+
+    def reset_raises(_token: Any) -> None:
+        raise ValueError("token was created in a different Context")
+
+    monkeypatch.setattr("nanobot.agent.loop.reset_turn_provenance", reset_raises)
+    monkeypatch.setattr(ask_ledger, "_current_task", lambda: None, raising=False)
+    with pytest.raises(ValueError):
+        await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="prov", content="Blue"))
+    assert active_resume("cli:prov") is None
+
+
+def test_reused_call_id_reports_the_latest_ask() -> None:
+    """ask(q) -> answer(q) -> ask(q): the second ask is waiting, listed once."""
+    messages = [
+        _user("go", 3),
+        _asked("call_q", 2.5, turn_id="t-1"),
+        _tool("call_q", "Left", 2),
+        _user("again", 1.5),
+        _asked("call_q", 1, turn_id="t-2"),
+    ]
+    blob = ask_state(build_ask_ledger(messages, messages), session_key=None, now=NOW)
+    assert blob is not None
+    assert blob["waiting"] is not None and blob["waiting"]["call_id"] == "call_q"
+    assert blob["waiting"]["turn_id"] == "t-2"
+    assert blob["asks"] == [
+        {
+            "call_id": "call_q",
+            "turn_id": "t-2",
+            "asked_at": _ts(1),
+            "state": "waiting",
+            "expires_at": (NOW - timedelta(hours=1) + timedelta(hours=24)).isoformat(),
+        }
+    ]
+
+
+@pytest.mark.xfail(strict=True, reason="MIT-2368 B5: a naive edge-of-range timestamp makes the resume detector raise")
+def test_b5_naive_edge_of_range_timestamp_is_answerable() -> None:
+    from agent.test_ask_user_resume_table import ROWS, detect
+
+    row = next(r for r in ROWS if r.name == "ts_far_future_naive_utc_host")
+    assert detect(row) == "call_a"

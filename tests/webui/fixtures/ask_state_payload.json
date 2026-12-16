@@ -5,6 +5,7 @@
     "expired": "00000000-0000-4000-8000-0000000000d2",
     "no_asks": "00000000-0000-4000-8000-0000000000d5",
     "older_runtime": "00000000-0000-4000-8000-0000000000d4",
+    "reused_call_id": "00000000-0000-4000-8000-0000000000d6",
     "room": "00000000-0000-4000-8000-0000000000e1",
     "waiting": "00000000-0000-4000-8000-0000000000d1"
   },
@@ -321,6 +322,20 @@
     },
     {
       "key": "websocket:00000000-0000-4000-8000-0000000000d5"
+    },
+    {
+      "key": "websocket:00000000-0000-4000-8000-0000000000d6",
+      "pending_ask": {
+        "asked_at": "2030-01-01T11:30:00+00:00",
+        "call_id": "call_reused",
+        "expires_at": "2030-01-02T11:30:00+00:00",
+        "options": [
+          "Bold",
+          "Regular"
+        ],
+        "question": "Bold or regular?",
+        "turn_id": "turn-53"
+      }
     }
   ],
   "webui_thread": {
@@ -434,7 +449,7 @@
           "turn_id": "turn-22"
         }
       ],
-      "rev": 1893499200005,
+      "rev": 1893499200006,
       "version": 1,
       "waiting": null
     },
@@ -469,6 +484,31 @@
       "rev": 1893499200004,
       "version": 1,
       "waiting": null
+    },
+    "00000000-0000-4000-8000-0000000000d6": {
+      "as_of": "2030-01-01T12:00:00+00:00",
+      "asks": [
+        {
+          "asked_at": "2030-01-01T11:30:00+00:00",
+          "call_id": "call_reused",
+          "expires_at": "2030-01-02T11:30:00+00:00",
+          "state": "waiting",
+          "turn_id": "turn-53"
+        }
+      ],
+      "rev": 1893499200005,
+      "version": 1,
+      "waiting": {
+        "asked_at": "2030-01-01T11:30:00+00:00",
+        "call_id": "call_reused",
+        "expires_at": "2030-01-02T11:30:00+00:00",
+        "options": [
+          "Bold",
+          "Regular"
+        ],
+        "question": "Bold or regular?",
+        "turn_id": "turn-53"
+      }
     }
   }
 }

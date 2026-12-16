@@ -1397,34 +1397,6 @@ class JsonlSessionStore:
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def update_ask_ledger(self, key: str, ledger: dict[str, Any] | None) -> bool:
-        """Atomically replace only the record's ask ledger (MIT-2368).
-
-        Used when the in-flight resume state changes without a transcript
-        write. The rest of the first line and every later line are copied.
-        """
-        with self._session_files_lock:
-            path = self.get_session_path(key)
-            if not path.exists():
-                return False
-            tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-            try:
-                with open(path, encoding="utf-8") as source:
-                    data = _json_object(json.loads(source.readline()))
-                    if data.get("_type") != "metadata":
-                        return False
-                    data[ASK_LEDGER_RECORD_FIELD] = ledger
-                    with open(tmp_path, "x", encoding="utf-8") as target:
-                        target.write(json.dumps(data, ensure_ascii=False) + "\n")
-                        shutil.copyfileobj(source, target)
-                os.replace(tmp_path, path)
-                return True
-            except _SESSION_DATA_ERRORS as exc:
-                logger.warning("Failed to update the ask ledger of session {}: {}", key, exc)
-                return False
-            finally:
-                tmp_path.unlink(missing_ok=True)
-
     def update_metadata(
         self,
         key: str,
@@ -1789,6 +1761,24 @@ class SessionManager:
         """Return a cached session without creating or loading one from disk."""
         return self._cached(key)
 
+    def current_ask_ledger(
+        self,
+        key: str,
+        metadata: SessionMetadataPayload | dict[str, Any] | None = None,
+    ) -> object:
+        """The ask ledger readers should serve for *key* (MIT-2368).
+
+        A cached session's in-memory ledger wins: an in-flight answer moves
+        ``rev`` without a file write. Otherwise the record header's, from
+        *metadata* when the caller already read it.
+        """
+        cached = self._cached(key)
+        if cached is not None:
+            return cached.ask_ledger
+        if metadata is None:
+            metadata = self.read_session_metadata(key)
+        return metadata.get("ask_ledger") if metadata is not None else None
+
     def set_delete_observer(self, observer: Callable[[str], None]) -> None:
         """Observe explicit session deletion for process-local state cleanup."""
         self._delete_observer = observer
@@ -1924,20 +1914,21 @@ class SessionManager:
                 )
 
     def refresh_ask_ledger(self, session: Session) -> bool:
-        """Recompute *session*'s ask ledger and persist it alone if it changed.
+        """Recompute *session*'s ask ledger in memory and announce a change.
 
-        Used when the in-flight resume state changes without a transcript
-        write (MIT-2368). Returns whether the ledger changed.
+        Used when an in-flight answer starts or ends without a transcript
+        write (MIT-2368). It never writes the session file: a lone header
+        rewrite would make the record newer than a recovery checkpoint the
+        turn wrote, and the loader would then discard that checkpoint. The
+        in-flight state is process-local anyway; the new ``rev`` is persisted
+        by the next full save (or superseded by the epoch-ms floor after a
+        restart). Returns whether the ledger changed.
         """
         with self.locked_session_files():
             if not session.policy.persist or session.deleted:
                 return False
             if not refresh_ask_ledger(session):
                 return False
-            if not self._get_session_path(session.key).exists():
-                # Nothing on disk yet; the first save writes the ledger.
-                return True
-            self._jsonl_store.update_ask_ledger(session.key, session.ask_ledger)
         self._notify_ask_state(session.key)
         return True
 

@@ -681,13 +681,7 @@ class WebuiTurnCoordinator:
 
     def current_ask_state(self, session_key: str) -> dict[str, Any] | None:
         """The session's ``ask_state`` from its stored ledger, or ``None``."""
-        session = self.sessions.get_cached(session_key)
-        if session is not None:
-            stored: object = session.ask_ledger
-        else:
-            snapshot = self.sessions.read_session_metadata(session_key)
-            stored = snapshot.get("ask_ledger") if snapshot is not None else None
-        ledger = stored_ask_ledger(stored)
+        ledger = stored_ask_ledger(self.sessions.current_ask_ledger(session_key))
         if ledger is None:
             return None
         return ask_state(ledger, session_key=session_key)

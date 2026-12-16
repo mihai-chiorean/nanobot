@@ -15,7 +15,8 @@ running invented chats through the real serializers:
 The chats cover every state (``waiting``, ``parked``, ``answered`` with and
 without the answering turn, ``not_asked`` interrupted and error, ``expired``
 age, archived and superseded), an answer still in flight, a record written by
-an older runtime (``rev`` 0) and a chat that never asked anything.
+an older runtime (``rev`` 0), a chat that never asked anything, and a call id
+the model reused (one entry per call id: the latest ask).
 
 The clock is frozen while the payload is built, so the output is byte-stable.
 The test fails when the committed fixture differs from what the serializers
@@ -74,6 +75,7 @@ CHAT_EXPIRED = "00000000-0000-4000-8000-0000000000d2"
 CHAT_ANSWERING = "00000000-0000-4000-8000-0000000000d3"
 CHAT_OLDER_RUNTIME = "00000000-0000-4000-8000-0000000000d4"
 CHAT_NO_ASKS = "00000000-0000-4000-8000-0000000000d5"
+CHAT_REUSED_ID = "00000000-0000-4000-8000-0000000000d6"
 ROOM_CHAT = "00000000-0000-4000-8000-0000000000e1"
 ROOM_ID = "room_" + "f" * 32
 
@@ -170,6 +172,19 @@ TRANSCRIPTS: dict[str, tuple[list[dict[str, Any]], int]] = {
         0,
     ),
     CHAT_NO_ASKS: ([_user("Hello", 1), _reply("Hi.", 1, "turn-41")], 0),
+    # The model reused a call id: asked, was answered, asked again with the
+    # same id. ``asks`` holds one entry per call id, the latest ask.
+    CHAT_REUSED_ID: (
+        [
+            _user("Pick the invented font", 3),
+            _asked("call_reused", 2.5, "Serif or sans?", ["Serif", "Sans"], turn_id="turn-51"),
+            {**_result("call_reused", "Serif", 2), ASK_ANSWER_TURN_ID_KEY: "turn-52"},
+            _reply("Serif it is.", 2, "turn-52"),
+            _user("And the heading font?", 1),
+            _asked("call_reused", 0.5, "Bold or regular?", ["Bold", "Regular"], turn_id="turn-53"),
+        ],
+        0,
+    ),
 }
 
 
@@ -358,6 +373,7 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
             "answering": CHAT_ANSWERING,
             "older_runtime": CHAT_OLDER_RUNTIME,
             "no_asks": CHAT_NO_ASKS,
+            "reused_call_id": CHAT_REUSED_ID,
             "room": ROOM_CHAT,
         },
         "sessions_list": sessions_list,
@@ -396,6 +412,11 @@ async def test_ask_state_payload_contract(tmp_path: Path, monkeypatch: pytest.Mo
         ("expired", "archived"),
         ("expired", "superseded"),
     }
+    # One entry per call id in every blob (a reused id keeps its latest ask).
+    for blob in payload["webui_thread"].values():
+        ids = [item["call_id"] for item in blob["asks"]]
+        assert len(ids) == len(set(ids))
+    assert payload["webui_thread"][CHAT_REUSED_ID]["waiting"]["turn_id"] == "turn-53"
     assert payload["frames"]["room_guest_ask_state"] == []
     assert all("ask_state" not in body for body in payload["frames"]["room_guest_turn_end"])
 

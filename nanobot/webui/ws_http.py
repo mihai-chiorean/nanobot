@@ -1485,11 +1485,12 @@ class GatewayHTTPHandler:
         manager = self.session_manager
         if session_metadata is None:
             return None
+        cached = manager.get_cached(session_key)
         ledger = ask_ledger_for_read(
-            session_metadata.get("ask_ledger"),
-            lambda: manager.read_session_snapshot(session_key),
+            manager.current_ask_ledger(session_key, session_metadata),
+            lambda: cached if cached is not None else manager.read_session_snapshot(session_key),
         )
-        return ask_state(ledger, session_key=session_key) if ledger is not None else None
+        return ask_state(ledger, session_key=session_key)
 
     def _handle_webui_trace_detail_get(self, request: WsRequest, key: str) -> Response:
         if not self.check_api_token(request):

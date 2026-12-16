@@ -498,3 +498,55 @@ async def test_chat_without_asks_gets_no_turn_end_copy_or_hydration(manager: Ses
     assert message.event.ask_state is None
     events = WebUISessionProjection(manager).hydration_events(KEY, CHAT)
     assert not any(event["event"] == "ask_state" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_reads_report_nothing_when_the_ledger_cannot_be_computed(
+    channel: WebSocketChannel, manager: SessionManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """History read without ``ask_state``, list row without ``pending_ask``, no hydration."""
+    _seed(manager, KEY, asked_hours_ago=1)
+    _seed_transcript()
+
+    def explode(*_: Any, **__: Any) -> dict[str, Any]:
+        raise RuntimeError("ledger bug")
+
+    monkeypatch.setattr(ask_ledger, "build_ask_ledger", explode)
+    session = manager.get_or_create(KEY)
+    session.add_message("assistant", "more")
+    manager.save(session)
+    manager.invalidate(KEY)
+
+    thread = await _get(channel, _thread_path())
+    assert thread.status_code == 200
+    assert "ask_state" not in json.loads(bytes(thread.body))
+    listing = json.loads(bytes((await _get(channel, "/api/sessions")).body))
+    assert "pending_ask" not in _list_row(listing)
+    events = WebUISessionProjection(manager).hydration_events(KEY, CHAT)
+    assert not any(event["event"] == "ask_state" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_history_read_sees_an_answer_in_flight(
+    channel: WebSocketChannel, manager: SessionManager
+) -> None:
+    """Accepting an answer writes no file; the read still reports it answered."""
+    _seed(manager, KEY, asked_hours_ago=1)
+    _seed_transcript()
+    session = manager.get_or_create(KEY)
+    file_rev = session.ask_ledger["rev"]
+    ask_ledger.mark_resume_active(KEY, "call_report", "turn-answer")
+    try:
+        manager.refresh_ask_ledger(session)
+        body = json.loads(bytes((await _get(channel, _thread_path())).body))
+        assert body["ask_state"]["waiting"] is None
+        assert body["ask_state"]["asks"][0]["state"] == "answered"
+        assert body["ask_state"]["asks"][0]["answered_turn_id"] == "turn-answer"
+        assert body["ask_state"]["rev"] > file_rev
+        listing = json.loads(bytes((await _get(channel, "/api/sessions")).body))
+        assert "pending_ask" not in _list_row(listing)
+    finally:
+        ask_ledger.clear_resume_active(KEY)
+    manager.refresh_ask_ledger(session)
+    body = json.loads(bytes((await _get(channel, _thread_path())).body))
+    assert body["ask_state"]["waiting"]["call_id"] == "call_report"

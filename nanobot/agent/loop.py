@@ -46,9 +46,11 @@ from nanobot.agent.skills import skill_file_sha
 from nanobot.agent.subagent import SubagentManager
 from nanobot.agent.tools.ask import (
     ask_user_call_id_from_messages,
+    ask_user_call_is_expired,
     ask_user_options_from_messages,
     ask_user_outbound,
     ask_user_tool_result_messages,
+    pending_ask_user_id,
 )
 from nanobot.agent.tools.audit import AuditLogger
 from nanobot.agent.tools.context import (
@@ -134,10 +136,8 @@ from nanobot.session import turn_continuation
 from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_USER_CALL_ID_OUTBOUND_META,
-    build_ask_ledger,
     clear_resume_active,
     mark_resume_active,
-    resumable_ask_user_id,
 )
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
@@ -1508,15 +1508,20 @@ class AgentLoop:
             return None
         if not ctx.msg.content.strip():
             return None
+        parked_id = pending_ask_user_id(ctx.history)
+        if parked_id is None:
+            return None
         assert ctx.session is not None
-        # MIT-2368: the session-level half of the decision (the newest
-        # unanswered call in the replay window, bounded to a freshly parked
-        # question -- MIT-1029: an abandoned question must not be consumed by
-        # an unrelated message much later) is the ask ledger's, the same
-        # facts clients are shown as ``ask_state``.
-        return resumable_ask_user_id(
-            build_ask_ledger(ctx.session.messages, ctx.history),
-        )
+        # Bound the resume to a freshly parked question. An unanswered
+        # ``ask_user`` from an abandoned turn must not be consumed by an
+        # unrelated message that happens to arrive much later (MIT-1029,
+        # "what happens when the user never answers"): such a message starts a
+        # fresh turn and the stale question ages out through compaction.
+        # (MIT-2368: the ask ledger reports this same decision to clients;
+        # ``test_resume_detection_matches_ledger`` holds the two together.)
+        if ask_user_call_is_expired(ctx.session.messages, parked_id):
+            return None
+        return parked_id
 
     def _build_transcript_input(self, ctx: TurnContext) -> TranscriptInput:
         """Capture the persisted history and fresh input as separate transcript parts."""
@@ -3301,9 +3306,14 @@ class AgentLoop:
             await self._run_turn_stage(ctx, "work", self._record_work_outcome)
             return ctx.outbound
         finally:
-            if provenance_token is not None:
-                reset_turn_provenance(provenance_token)
-            self._end_ask_resume(ctx)
+            # MIT-2368: first, and not behind anything that can raise (the
+            # provenance reset raises when a collected task is finalized in
+            # another context).
+            try:
+                self._end_ask_resume(ctx)
+            finally:
+                if provenance_token is not None:
+                    reset_turn_provenance(provenance_token)
 
     def _end_ask_resume(self, ctx: TurnContext) -> None:
         """MIT-2368: the accepted answer is no longer in flight.

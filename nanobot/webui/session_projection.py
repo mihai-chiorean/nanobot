@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 from loguru import logger as default_logger
 
@@ -18,6 +18,13 @@ class SessionMetadataReader(Protocol):
     """Narrow persisted-session dependency used by WebUI projections."""
 
     def read_session_metadata(self, key: str) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class AskLedgerReader(Protocol):
+    """Readers that can serve a cached session's in-memory ask ledger (MIT-2368)."""
+
+    def current_ask_ledger(self, key: str) -> object: ...
 
 
 class WebUISessionProjection:
@@ -95,8 +102,13 @@ class WebUISessionProjection:
         """
         if self._sessions is None:
             return None
-        snapshot = self._sessions.read_session_metadata(session_key)
-        ledger = stored_ask_ledger(snapshot.get("ask_ledger") if snapshot is not None else None)
+        sessions = self._sessions
+        if isinstance(sessions, AskLedgerReader):
+            stored: object = sessions.current_ask_ledger(session_key)
+        else:
+            snapshot = sessions.read_session_metadata(session_key)
+            stored = snapshot.get("ask_ledger") if snapshot is not None else None
+        ledger = stored_ask_ledger(stored)
         if ledger is None:
             return None
         return ask_state(ledger, session_key=session_key)
