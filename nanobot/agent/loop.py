@@ -4106,14 +4106,6 @@ class AgentLoop:
         if ctx.suppress_response:
             ctx.outbound = None
             return
-        if ctx.kind is TurnKind.SYSTEM:
-            ctx.outbound = ctx.delivery.background_response(
-                ctx.final_content,
-                stop_reason=ctx.stop_reason,
-                streamed=ctx.streamed_content,
-                latency_ms=ctx.turn_latency_ms,
-            )
-            return
         ask_options = (
             ask_user_options_from_messages(ctx.all_messages)
             if ctx.stop_reason == "ask_user"
@@ -4124,6 +4116,25 @@ class AgentLoop:
             if ctx.stop_reason == "ask_user"
             else None
         )
+        if ctx.kind is TurnKind.SYSTEM:
+            # MIT-2370: a question asked in a system turn (a subagent
+            # finished, say) gets the same buttons, rendered for the channel
+            # it is delivered to.
+            final_content, ask_buttons = ask_user_outbound(
+                ctx.final_content,
+                ask_options,
+                ctx.delivery.route.channel,
+            )
+            ctx.outbound = ctx.delivery.background_response(
+                final_content,
+                stop_reason=ctx.stop_reason,
+                streamed=ctx.streamed_content,
+                latency_ms=ctx.turn_latency_ms,
+                buttons=ask_buttons,
+            )
+            if ask_call_id is not None:
+                ctx.outbound.metadata[ASK_USER_CALL_ID_OUTBOUND_META] = ask_call_id
+            return
         final_content, ask_buttons = ask_user_outbound(
             cast(str, ctx.final_content),
             ask_options,

@@ -36,6 +36,7 @@ from nanobot.runtime_context import (
     detach_runtime_context,
     reattach_runtime_context,
 )
+from nanobot.session.ask_ledger import ASK_USER_TOOL_NAME, pending_ask_user_id
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
@@ -68,6 +69,9 @@ SNIP_SAFETY_BUFFER = 1024
 # read_file has its own bound; exempt it to avoid persist->read->persist loops.
 TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS = frozenset({"read_file"})
 BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
+# MIT-2370: the result shown for the open ``ask_user`` question (the one the
+# user's next plain reply answers): it is not lost, it has no answer yet.
+ASK_USER_WAITING_CONTENT = "[Waiting for the user's answer: the user has not replied to this question yet.]"
 PLACEHOLDER_TEXTS = frozenset({
     "[Previous assistant message omitted.]",
 })
@@ -959,7 +963,9 @@ class ContextGovernor:
         is the shape of an ``ask_user`` answer that arrived after other turns
         ran (a reminder, a captionless image; MIT-2369); the answer stays the
         newest input the model reads. A call with no result anywhere gets a
-        synthetic error result. The stored transcript is never reordered.
+        synthetic error result, except the open ``ask_user`` question
+        (``pending_ask_user_id``, MIT-2370), which is shown as waiting for
+        the user. The stored transcript is never reordered.
 
         After a move the scan resumes where the moved block was, so every
         message that shifted up into that place is still repaired. Blocks
@@ -969,6 +975,16 @@ class ContextGovernor:
         updated = list(messages)
         changed = False
         moves_left = len(updated) * len(updated) + 1
+        open_call_id = pending_ask_user_id(messages)
+        # The newest message asking it: an older ask reusing the id is not open.
+        open_ask = next(
+            (
+                message
+                for message in reversed(messages)
+                if (open_call_id, ASK_USER_TOOL_NAME) in cls._declared_tool_calls(message)
+            ),
+            None,
+        )
         index = 0
         while index < len(updated):
             calls = cls._declared_tool_calls(updated[index])
@@ -1009,11 +1025,12 @@ class ContextGovernor:
                 # need checking.
                 continue
             for call_id, name in missing:
+                waiting = updated[index] is open_ask and call_id == open_call_id
                 updated.insert(end, {
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": name,
-                    "content": BACKFILL_CONTENT,
+                    "content": ASK_USER_WAITING_CONTENT if waiting else BACKFILL_CONTENT,
                 })
                 end += 1
             index = end

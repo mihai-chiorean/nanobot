@@ -273,6 +273,7 @@ class TurnDelivery:
         stop_reason: str,
         streamed: bool,
         latency_ms: int | None,
+        buttons: list[list[str]] | None = None,
     ) -> OutboundMessage:
         metadata = dict(self.route.metadata)
         if self.route.publish_lifecycle and latency_ms is not None:
@@ -290,6 +291,7 @@ class TurnDelivery:
             content=content or "Background task completed.",
             metadata=metadata,
             event=event,
+            buttons=list(buttons or []),
         )
 
     async def complete(

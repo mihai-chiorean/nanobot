@@ -3,7 +3,8 @@ import random
 
 import pytest
 
-from nanobot.agent.context_governance import ContextGovernor
+from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, ContextGovernor
+from nanobot.session.ask_ledger import pending_ask_user_id
 
 
 def _assistant_tool_call(call_id: str) -> dict:
@@ -141,7 +142,7 @@ def test_the_real_answer_is_carried_in_later_turns(shape: str) -> None:
 
 
 def test_an_open_call_still_gets_the_filler_once() -> None:
-    from nanobot.agent.context_governance import BACKFILL_CONTENT
+    from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT
 
     request = model_request_copy([
         {"role": "user", "content": "go"},
@@ -149,7 +150,49 @@ def test_an_open_call_still_gets_the_filler_once() -> None:
         {"role": "user", "content": "Scheduled cron job triggered: invented reminder"},
     ])
     assert_strict_tool_pairing(request)
-    assert [m.get("content") for m in request if m.get("role") == "tool"] == [BACKFILL_CONTENT]
+    assert [m.get("content") for m in request if m.get("role") == "tool"] == [ASK_USER_WAITING_CONTENT]
+
+
+def test_the_open_question_is_shown_as_waiting_for_the_user() -> None:
+    """MIT-2370 bug 3: not as lost; the next plain reply answers it."""
+    from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, BACKFILL_CONTENT
+
+    exec_call = {"id": "call_exec", "type": "function", "function": {"name": "exec", "arguments": "{}"}}
+    request = model_request_copy([
+        {"role": "user", "content": "go"},
+        _ask_call("call_old"),
+        {"role": "user", "content": "something else"},
+        {"role": "assistant", "content": "", "tool_calls": [exec_call, *_ask_call("call_a")["tool_calls"]]},
+        {"role": "user", "content": "Scheduled cron job triggered: invented reminder"},
+    ])
+    assert_strict_tool_pairing(request)
+    results = {m["tool_call_id"]: m["content"] for m in request if m.get("role") == "tool"}
+    # Only the question a reply would answer is waiting; the superseded ask
+    # and the other tool call in its batch keep the lost-result filler.
+    assert results == {
+        "call_old": BACKFILL_CONTENT,
+        "call_exec": BACKFILL_CONTENT,
+        "call_a": ASK_USER_WAITING_CONTENT,
+    }
+    wording = ASK_USER_WAITING_CONTENT.lower()
+    assert "waiting for the user" in wording and "not replied" in wording
+    assert "lost" not in wording and "interrupted" not in wording
+
+
+def test_only_the_newest_ask_reusing_an_open_id_is_waiting() -> None:
+    from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, BACKFILL_CONTENT
+
+    request = model_request_copy([
+        {"role": "user", "content": "go"},
+        _ask_call("call_q"),
+        {"role": "user", "content": "more"},
+        _ask_call("call_q"),
+    ])
+    assert_strict_tool_pairing(request)
+    assert [m.get("content") for m in request if m.get("role") == "tool"] == [
+        BACKFILL_CONTENT,
+        ASK_USER_WAITING_CONTENT,
+    ]
 
 
 def test_a_reused_call_id_pairs_each_call_with_its_own_result() -> None:
@@ -307,6 +350,7 @@ def test_generated_histories_are_well_formed_and_unchanged_without_late_results(
     rng = random.Random(2369)
     checked_same = 0
     checked_late = 0
+    checked_open = 0
     base_invalid = 0
     for _ in range(3000):
         stored, has_late, late_contents = _generated_history(rng)
@@ -325,10 +369,20 @@ def test_generated_histories_are_well_formed_and_unchanged_without_late_results(
             # counted the older call's result for it). Only that case differs.
             base_invalid += 1
             continue
+        # MIT-2370: the open question's filler says it waits for the user;
+        # every other filler is the base's.
+        open_call_id = pending_ask_user_id(stored)
+        waiting = [m["tool_call_id"] for m in request if m.get("content") == ASK_USER_WAITING_CONTENT]
+        assert waiting == ([open_call_id] if open_call_id is not None else [])
+        checked_open += bool(waiting)
+        request = [
+            {**m, "content": _BASE_BACKFILL_CONTENT} if m.get("content") == ASK_USER_WAITING_CONTENT else m
+            for m in request
+        ]
         # Prompt-cache stability: what the base already sent well formed is
         # sent byte for byte the same.
         assert json.dumps(request, sort_keys=True, ensure_ascii=False) == json.dumps(
             base, sort_keys=True, ensure_ascii=False
         )
         checked_same += 1
-    assert checked_same > 500 and checked_late > 500 and base_invalid > 0
+    assert checked_same > 500 and checked_late > 500 and base_invalid > 0 and checked_open > 100

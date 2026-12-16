@@ -18,6 +18,7 @@ import pytest
 from agent.test_context_governance import assert_strict_tool_pairing, model_request_copy
 from loguru import logger
 
+from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.base import Tool
 from nanobot.bus.events import InboundMessage
@@ -28,6 +29,7 @@ from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_LEDGER_MAX_ASKS,
     ASK_LEDGER_RECORD_FIELD,
+    ASK_USER_CALL_ID_OUTBOUND_META,
     ask_state,
     build_ask_ledger,
     compute_ask_facts,
@@ -1803,7 +1805,6 @@ async def test_a_reply_queued_behind_a_held_turn_is_no_answer_when_it_runs(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="MIT-2368 B4: a question asked in a system turn has no buttons")
 async def test_b4_system_turn_question_carries_its_options(tmp_path: Path) -> None:
     loop = _loop(tmp_path, [_ask("call_a"), _ask("call_b")])
     await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id="b4", content="go"))
@@ -1812,6 +1813,43 @@ async def test_b4_system_turn_question_carries_its_options(tmp_path: Path) -> No
     )
     assert out is not None
     assert out.buttons == [["Blue", "Green"]]
+    assert out.metadata[ASK_USER_CALL_ID_OUTBOUND_META] == "call_b"
+
+
+@pytest.mark.asyncio
+async def test_b4_system_turn_question_lists_its_options_off_button_channels(tmp_path: Path) -> None:
+    """MIT-2370: the system-turn path renders for its channel, as the user path does."""
+    loop = _loop(tmp_path, [_ask("call_a"), _ask("call_b")])
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="b4", content="go"))
+    out = await loop._process_message(
+        InboundMessage(channel="system", sender_id="subagent", chat_id="cli:b4", content="subagent done")
+    )
+    assert out is not None
+    assert out.buttons == []
+    assert out.content == f"{QUESTION}\n\n1. Blue\n2. Green"
+
+
+@pytest.mark.asyncio
+async def test_b3_a_turn_run_while_the_question_is_open_shows_it_waiting(tmp_path: Path) -> None:
+    """MIT-2370 bug 3: the model request says the open question waits for the user."""
+    model = _Model([_ask("call_a"), LLMResponse(content="reminded", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "b3")
+    await loop._process_message(
+        InboundMessage(
+            channel="cli",
+            sender_id="cron",
+            chat_id="b3",
+            content="Reminder: invented plants",
+            metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+        )
+    )
+    request = model.requests[-1]
+    assert_strict_tool_pairing(request[1:])
+    assert [m.get("content") for m in request if m.get("tool_call_id") == "call_a"] == [ASK_USER_WAITING_CONTENT]
+    session = loop.sessions.get_or_create("cli:b3")
+    assert _ask_results(session, "call_a") == []  # nothing stored: the reply still answers it
+    assert ask_state(session.ask_ledger, session_key=session.key)["waiting"]["call_id"] == "call_a"
 
 
 def test_clearing_a_chat_empties_the_ledger_at_a_higher_rev(tmp_path: Path) -> None:
