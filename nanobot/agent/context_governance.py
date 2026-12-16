@@ -69,6 +69,9 @@ SNIP_SAFETY_BUFFER = 1024
 # read_file has its own bound; exempt it to avoid persist->read->persist loops.
 TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS = frozenset({"read_file"})
 BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
+# MIT-2370: the result shown for the open ``ask_user`` question (the one the
+# user's next plain reply answers): it is not lost, it has no answer yet.
+ASK_USER_WAITING_CONTENT = "[Waiting for the user's answer: the user has not replied to this question yet.]"
 PLACEHOLDER_TEXTS = frozenset({
     "[Previous assistant message omitted.]",
 })
@@ -130,6 +133,9 @@ class ContextGovernanceConfig:
     max_tool_result_chars: int
     context_window_tokens: int | None = None
     max_tokens: int | None = None
+    # MIT-2370: the open ``ask_user`` call (``ask_ledger.open_ask_call``),
+    # decided from the stored session where its timestamps are known.
+    open_ask_call_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -341,7 +347,10 @@ class ContextGovernor:
         updated = self.strip_placeholder_assistant_messages(messages)
         updated = self.strip_malformed_tool_calls(updated)
         updated = self.drop_orphan_tool_results(updated)
-        updated = self.backfill_missing_tool_results(updated)
+        updated = self.backfill_missing_tool_results(
+            updated,
+            open_ask_call_id=config.open_ask_call_id,
+        )
         return self.apply_tool_result_budget(config, updated)
 
     def fit_to_budget(
@@ -359,7 +368,10 @@ class ContextGovernor:
             force=True,
         )
         updated = self.drop_orphan_tool_results(updated)
-        updated = self.backfill_missing_tool_results(updated)
+        updated = self.backfill_missing_tool_results(
+            updated,
+            open_ask_call_id=config.open_ask_call_id,
+        )
         return self.ensure_request_fits(
             config,
             updated,
@@ -951,6 +963,8 @@ class ContextGovernor:
     def backfill_missing_tool_results(
         cls,
         messages: list[dict[str, Any]],
+        *,
+        open_ask_call_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Give every assistant tool call one result directly after it.
 
@@ -960,7 +974,10 @@ class ContextGovernor:
         is the shape of an ``ask_user`` answer that arrived after other turns
         ran (a reminder, a captionless image; MIT-2369); the answer stays the
         newest input the model reads. A call with no result anywhere gets a
-        synthetic error result. The stored transcript is never reordered.
+        synthetic error result, except the open ``ask_user`` question
+        (``open_ask_call_id``: ``ask_ledger.open_ask_call``, the rule reply
+        routing and the ask ledger use; MIT-2370), shown as waiting for the
+        user at its newest ask. The stored transcript is never reordered.
 
         After a move the scan resumes where the moved block was, so every
         message that shifted up into that place is still repaired. Blocks
@@ -970,6 +987,15 @@ class ContextGovernor:
         updated = list(messages)
         changed = False
         moves_left = len(updated) * len(updated) + 1
+        # The newest message asking it: an older ask reusing the id is not open.
+        open_ask = next(
+            (
+                message
+                for message in reversed(messages)
+                if (open_ask_call_id, ASK_USER_TOOL_NAME) in cls._declared_tool_calls(message)
+            ),
+            None,
+        ) if open_ask_call_id is not None else None
         index = 0
         while index < len(updated):
             calls = cls._declared_tool_calls(updated[index])
@@ -1010,11 +1036,12 @@ class ContextGovernor:
                 # need checking.
                 continue
             for call_id, name in missing:
+                waiting = open_ask is not None and updated[index] is open_ask and call_id == open_ask_call_id
                 updated.insert(end, {
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": name,
-                    "content": BACKFILL_CONTENT,
+                    "content": ASK_USER_WAITING_CONTENT if waiting else BACKFILL_CONTENT,
                 })
                 end += 1
             index = end

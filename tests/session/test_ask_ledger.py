@@ -18,6 +18,7 @@ import pytest
 from agent.test_context_governance import assert_strict_tool_pairing, model_request_copy
 from loguru import logger
 
+from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.base import Tool
 from nanobot.bus.events import InboundMessage
@@ -28,9 +29,12 @@ from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_LEDGER_MAX_ASKS,
     ASK_LEDGER_RECORD_FIELD,
+    ASK_USER_CALL_ID_OUTBOUND_META,
+    ask_answer_target,
     ask_state,
     build_ask_ledger,
     compute_ask_facts,
+    open_ask_call,
     stored_ask_ledger,
 )
 from nanobot.session.manager import Session, SessionManager
@@ -1803,7 +1807,6 @@ async def test_a_reply_queued_behind_a_held_turn_is_no_answer_when_it_runs(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="MIT-2368 B4: a question asked in a system turn has no buttons")
 async def test_b4_system_turn_question_carries_its_options(tmp_path: Path) -> None:
     loop = _loop(tmp_path, [_ask("call_a"), _ask("call_b")])
     await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id="b4", content="go"))
@@ -1812,6 +1815,160 @@ async def test_b4_system_turn_question_carries_its_options(tmp_path: Path) -> No
     )
     assert out is not None
     assert out.buttons == [["Blue", "Green"]]
+    assert out.metadata[ASK_USER_CALL_ID_OUTBOUND_META] == "call_b"
+
+
+@pytest.mark.asyncio
+async def test_b4_system_turn_question_lists_its_options_off_button_channels(tmp_path: Path) -> None:
+    """MIT-2370: the system-turn path renders for its channel, as the user path does."""
+    loop = _loop(tmp_path, [_ask("call_a"), _ask("call_b")])
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="b4", content="go"))
+    out = await loop._process_message(
+        InboundMessage(channel="system", sender_id="subagent", chat_id="cli:b4", content="subagent done")
+    )
+    assert out is not None
+    assert out.buttons == []
+    assert out.content == f"{QUESTION}\n\n1. Blue\n2. Green"
+
+
+def _ask_without_options(call_id: str, question: str = "Which invented hostname should I use?") -> LLMResponse:
+    return LLMResponse(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=[ToolCallRequest(id=call_id, name="ask_user", arguments={"question": question})],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["system", "user"])
+async def test_a_question_without_options_never_inherits_an_earlier_questions_options(
+    tmp_path: Path, kind: str
+) -> None:
+    """MIT-2370 review: B (no options) asked after A (Blue/Green) goes out without A's buttons."""
+    loop = _loop(tmp_path, [_ask("call_a"), _ask_without_options("call_b")])
+    await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id="inherit", content="go"))
+    second = (
+        InboundMessage(channel="system", sender_id="subagent", chat_id="websocket:inherit", content="subagent done")
+        if kind == "system"
+        # The user answers A with a button; the answering turn asks B.
+        else InboundMessage(channel="websocket", sender_id="user", chat_id="inherit", content="Blue")
+    )
+    out = await loop._process_message(second)
+    assert out is not None
+    assert out.metadata[ASK_USER_CALL_ID_OUTBOUND_META] == "call_b"
+    assert out.buttons == []
+    session = loop.sessions.get_or_create("websocket:inherit")
+    waiting = ask_state(session.ask_ledger, session_key=session.key)["waiting"]
+    assert waiting["call_id"] == "call_b" and waiting["options"] == []
+
+
+@pytest.mark.asyncio
+async def test_b3_a_turn_run_while_the_question_is_open_shows_it_waiting(tmp_path: Path) -> None:
+    """MIT-2370 bug 3: the model request says the open question waits for the user."""
+    model = _Model([_ask("call_a"), LLMResponse(content="reminded", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "b3")
+    await loop._process_message(
+        InboundMessage(
+            channel="cli",
+            sender_id="cron",
+            chat_id="b3",
+            content="Reminder: invented plants",
+            metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+        )
+    )
+    request = model.requests[-1]
+    assert_strict_tool_pairing(request[1:])
+    assert [m.get("content") for m in request if m.get("tool_call_id") == "call_a"] == [ASK_USER_WAITING_CONTENT]
+    session = loop.sessions.get_or_create("cli:b3")
+    assert _ask_results(session, "call_a") == []  # nothing stored: the reply still answers it
+    assert ask_state(session.ask_ledger, session_key=session.key)["waiting"]["call_id"] == "call_a"
+
+
+def _local_ago(hours: float) -> str:
+    # The session writer stamps naive local time; the loop reads the real clock.
+    return (datetime.now() - timedelta(hours=hours)).isoformat()
+
+
+def _stamped(message: dict[str, Any], hours_ago: float) -> dict[str, Any]:
+    return {**message, "timestamp": _local_ago(hours_ago)}
+
+
+_AGREEMENT_CASES: dict[str, tuple[list[dict[str, Any]], str | None]] = {
+    "open": (
+        [_stamped(_user("go", 0), 2), _stamped(_asked("call_a", None), 1)],
+        "call_a",
+    ),
+    "answered": (
+        [
+            _stamped(_user("go", 0), 2),
+            _stamped(_asked("call_a", None), 1),
+            _stamped(_tool("call_a", "Blue", 0, **{ASK_ANSWER_TURN_ID_KEY: "turn-1"}), 1),
+            _stamped({"role": "assistant", "content": "Blue it is."}, 1),
+        ],
+        None,
+    ),
+    "superseded": (
+        [
+            _stamped(_user("go", 0), 3),
+            _stamped(_asked("call_old", None), 3),
+            _stamped(_user("something else", 0), 2),
+            _stamped(_asked("call_a", None), 1),
+        ],
+        "call_a",
+    ),
+    "expired": (
+        [_stamped(_user("go", 0), 30), _stamped(_asked("call_a", None), 25)],
+        None,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_AGREEMENT_CASES))
+async def test_routing_ask_state_and_the_placeholder_agree(tmp_path: Path, case: str) -> None:
+    """MIT-2370 review: one rule (``open_ask_call``), three consumers.
+
+    Reply routing, the ``waiting`` clients are told, and the call the model
+    is shown as waiting for the user name the same question, or none.
+    """
+    rows, expected = _AGREEMENT_CASES[case]
+    model = _Model([LLMResponse(content="reminded", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    key = f"cli:{case}"
+    session = loop.sessions.get_or_create(key)
+    session.messages.extend(dict(m) for m in rows)
+    loop.sessions.save(session)
+
+    await loop._process_message(
+        InboundMessage(
+            channel="cli",
+            sender_id="cron",
+            chat_id=case,
+            content="Reminder: invented plants",
+            metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+        )
+    )
+
+    request = model.requests[-1]
+    assert_strict_tool_pairing(request[1:])
+    shown_waiting = [m["tool_call_id"] for m in request if m.get("content") == ASK_USER_WAITING_CONTENT]
+    session = loop.sessions.get_or_create(key)
+    routed = ask_answer_target(session.messages, session.get_history(), session.metadata)
+    waiting = (ask_state(session.ask_ledger, session_key=key) or {}).get("waiting")
+    assert routed == expected
+    assert (waiting or {}).get("call_id") == expected
+    assert shown_waiting == ([expected] if expected is not None else [])
+
+
+def test_a_shared_room_has_no_open_question() -> None:
+    """Room turns never answer a parked call, so none is shown as waiting there."""
+    rows, expected = _AGREEMENT_CASES["superseded"]
+    session = Session(key="websocket:room")
+    session.messages.extend(dict(m) for m in rows)
+
+    assert open_ask_call(session.messages, session.get_history(), {}) == expected
+    assert open_ask_call(session.messages, session.get_history(), {"shared_room": True}) is None
 
 
 def test_clearing_a_chat_empties_the_ledger_at_a_higher_rev(tmp_path: Path) -> None:

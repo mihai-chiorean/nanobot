@@ -239,7 +239,27 @@ def ask_answer_target(
     room, while :func:`answer_held`, when no ``ask_user`` call is open in
     ``history``, and when the newest open one is older than 24 hours.
     """
-    if not _session_answerable(metadata) or answer_held(metadata):
+    if answer_held(metadata):
+        return None
+    return open_ask_call(messages, history, metadata, now=now)
+
+
+def open_ask_call(
+    messages: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    metadata: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """The open question: the call a typed reply answers once no turn holds it.
+
+    :func:`ask_answer_target` without the :func:`answer_held` part, so it is
+    the same call while a turn runs (the ledger reports it ``held``, then
+    ``waiting``). ``None`` in a shared room, when no ``ask_user`` call is open
+    in ``history``, and when the newest open one is older than 24 hours.
+    The model is shown this call as waiting for the user (MIT-2370).
+    """
+    if not _session_answerable(metadata):
         return None
     call_id = pending_ask_user_id(history)
     if call_id is None or ask_user_call_is_expired(messages, call_id, now=now):

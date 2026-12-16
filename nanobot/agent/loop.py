@@ -138,6 +138,7 @@ from nanobot.session.ask_ledger import (
     ASK_USER_CALL_ID_OUTBOUND_META,
     answer_held,
     ask_answer_target,
+    open_ask_call,
 )
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
@@ -314,6 +315,9 @@ class TurnContext:
     # of the pending tool call. The answer is stored as that call's tool
     # result before the model runs (MIT-2369), never as a fresh user message.
     ask_user_resume_id: str | None = None
+    # MIT-2370: the question still open when this turn was built
+    # (``ask_ledger.open_ask_call``); the model is shown it as waiting.
+    open_ask_call_id: str | None = None
     # Whether a reply was held back from answering when this message arrived
     # (``ask_ledger.answer_held``: a turn or a recovery decision was pending).
     # Read before this turn closes anything an interruption left behind, so
@@ -2053,6 +2057,7 @@ class AgentLoop:
         initial_messages: list[dict[str, Any]] | None = None,
         injected_messages_sink: list[InboundMessage] | None = None,
         turn_id: str | None = None,
+        open_ask_call_id: str | None = None,
     ) -> AgentRunResult:
         """Run the agent iteration loop.
 
@@ -2443,6 +2448,7 @@ class AgentLoop:
                 reasoning_profile=turn_reasoning_profile,
                 allow_reasoning_escalation=turn_allow_escalation,
                 turn_id=turn_id,
+                open_ask_call_id=open_ask_call_id,
                 max_iterations=self.max_iterations,
                 max_tool_result_chars=self.max_tool_result_chars,
                 transcript_input=None if initial_messages is not None else transcript_input,
@@ -3721,6 +3727,9 @@ class AgentLoop:
             self._accept_ask_user_answer(ctx, session, ctx.ask_user_resume_id)
             # The model reads the answer from history, at its call.
             ctx.history = session.get_history(extend_to_user=is_subagent)
+        # MIT-2370: decided here, where the rows still carry their
+        # timestamps; the replayed history the model reads has none.
+        ctx.open_ask_call_id = open_ask_call(session.messages, ctx.history, session.metadata)
         stored_state = session.provider_state
         subagent_followup_persisted = False
         if is_subagent:
@@ -4007,6 +4016,7 @@ class AgentLoop:
                 publish_file_turn=ctx.publish_file_turn,
                 injected_messages_sink=ctx.injected_messages,
                 turn_id=ctx.effective_turn_id or ctx.turn_id,
+                open_ask_call_id=ctx.open_ask_call_id,
             )
         ctx.final_content = result.final_content
         ctx.all_messages = result.messages
@@ -4141,14 +4151,6 @@ class AgentLoop:
         if ctx.suppress_response:
             ctx.outbound = None
             return
-        if ctx.kind is TurnKind.SYSTEM:
-            ctx.outbound = ctx.delivery.background_response(
-                ctx.final_content,
-                stop_reason=ctx.stop_reason,
-                streamed=ctx.streamed_content,
-                latency_ms=ctx.turn_latency_ms,
-            )
-            return
         ask_options = (
             ask_user_options_from_messages(ctx.all_messages)
             if ctx.stop_reason == "ask_user"
@@ -4159,6 +4161,25 @@ class AgentLoop:
             if ctx.stop_reason == "ask_user"
             else None
         )
+        if ctx.kind is TurnKind.SYSTEM:
+            # MIT-2370: a question asked in a system turn (a subagent
+            # finished, say) gets the same buttons, rendered for the channel
+            # it is delivered to.
+            final_content, ask_buttons = ask_user_outbound(
+                ctx.final_content,
+                ask_options,
+                ctx.delivery.route.channel,
+            )
+            ctx.outbound = ctx.delivery.background_response(
+                final_content,
+                stop_reason=ctx.stop_reason,
+                streamed=ctx.streamed_content,
+                latency_ms=ctx.turn_latency_ms,
+                buttons=ask_buttons,
+            )
+            if ask_call_id is not None:
+                ctx.outbound.metadata[ASK_USER_CALL_ID_OUTBOUND_META] = ask_call_id
+            return
         final_content, ask_buttons = ask_user_outbound(
             cast(str, ctx.final_content),
             ask_options,

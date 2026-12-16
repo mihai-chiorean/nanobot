@@ -125,7 +125,11 @@ class AskUserTool(Tool):
 
 
 def ask_user_options_from_messages(messages: list[dict[str, Any]]) -> list[str]:
-    """Recover the option labels from the trailing ``ask_user`` tool call."""
+    """Recover the option labels from the trailing ``ask_user`` tool call.
+
+    Only that call: one asked without options has none, whatever an earlier
+    question offered (the same call ``ask_user_call_id_from_messages`` names).
+    """
     for message in reversed(messages):
         if message.get("role") != "assistant":
             continue
@@ -133,12 +137,13 @@ def ask_user_options_from_messages(messages: list[dict[str, Any]]) -> list[str]:
             if _tool_call_name(tool_call) != "ask_user":
                 continue
             options = _tool_call_arguments(tool_call).get("options")
-            if isinstance(options, list):
-                return [
-                    option
-                    for option in cast(list[object], options)
-                    if isinstance(option, str)
-                ]
+            if not isinstance(options, list):
+                return []
+            return [
+                option
+                for option in cast(list[object], options)
+                if isinstance(option, str)
+            ]
     return []
 
 
