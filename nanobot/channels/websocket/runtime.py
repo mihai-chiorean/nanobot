@@ -44,6 +44,7 @@ from nanobot.channels.websocket.rooms import (
 )
 from nanobot.channels.websocket.work_stream import WorkStreamHub
 from nanobot.config.schema import Base
+from nanobot.session.ask_ledger import ASK_USER_CALL_ID_OUTBOUND_META
 from nanobot.session.webui_turns import (
     clear_websocket_turn_if_current,
     mark_websocket_turn_transcript_persistence_failed,
@@ -1728,6 +1729,11 @@ class WebSocketChannel(BaseChannel):
         if msg.buttons:
             payload["buttons"] = [list(row) for row in msg.buttons if row]
             payload["button_prompt"] = msg.content
+        ask_call_id = msg.metadata.get(ASK_USER_CALL_ID_OUTBOUND_META)
+        if isinstance(ask_call_id, str) and ask_call_id:
+            # MIT-2368: this message is the question of that parked call; its
+            # buttons (if any) are that call's options.
+            payload["ask_call_id"] = ask_call_id
         turn_id = msg.metadata.get(WEBUI_TURN_METADATA_KEY)
         if isinstance(turn_id, str) and turn_id:
             payload["turn_id"] = turn_id
@@ -1952,6 +1958,10 @@ class WebSocketChannel(BaseChannel):
         """Persist as requested, frame, and fan out one encoded WebUI payload."""
         conns = list(self._subs.get(chat_id, ()))
         body: dict[str, Any] = dict(payload)
+        # MIT-2368: ``ask_state`` on ``turn_end`` is a live snapshot for the
+        # owner. It is never journaled (a replayed snapshot would be stale)
+        # and never sent to a room guest.
+        owner_ask_state = body.pop("ask_state", None)
         if persistence == "turn_activity":
             self._persist_turn_transcript_event(
                 chat_id,
@@ -1985,8 +1995,36 @@ class WebSocketChannel(BaseChannel):
         raw = json.dumps(body, ensure_ascii=False)
         if not conns:
             return
+        owner_raw = (
+            json.dumps({**body, "ask_state": owner_ask_state}, ensure_ascii=False)
+            if owner_ask_state is not None
+            else raw
+        )
         for connection in conns:
-            await self._safe_send_to(connection, raw, label=f" {body['event']} ")
+            await self._safe_send_to(
+                connection,
+                raw if self._is_room_guest(connection) else owner_raw,
+                label=f" {body['event']} ",
+            )
+
+    def _is_room_guest(self, connection: Any) -> bool:
+        """Whether *connection* is a shared-room guest (or a revoked one)."""
+        if self.rooms is None:
+            return False
+        return (
+            self.rooms.connection_credential(connection) is not None
+            or self.rooms.is_revoked(connection)
+        )
+
+    async def send_ask_state(self, chat_id: str, blob: dict[str, Any]) -> None:
+        """MIT-2368: push the session's ``ask_state`` to the owner's connections only."""
+        conns = [c for c in self._subs.get(chat_id, ()) if not self._is_room_guest(c)]
+        if not conns:
+            return
+        body = {"event": "ask_state", "chat_id": chat_id, "ask_state": blob}
+        raw = json.dumps(body, ensure_ascii=False)
+        for connection in conns:
+            await self._safe_send_to(connection, raw, label=" ask_state ")
 
     async def send_goal_state(self, chat_id: str, blob: dict[str, Any]) -> None:
         """Push persisted goal-state snapshot for *chat_id* (multi-chat isolation)."""

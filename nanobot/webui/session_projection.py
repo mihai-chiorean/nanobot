@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 from loguru import logger as default_logger
 
 from nanobot.providers.base import LLMUsage
+from nanobot.session.ask_ledger import ask_state, stored_ask_ledger
 from nanobot.session.goal_state import goal_state_ws_blob
 from nanobot.session.model_selection import model_preset_from_metadata
 from nanobot.session.recovery import recovery_state_from_metadata
@@ -17,6 +18,13 @@ class SessionMetadataReader(Protocol):
     """Narrow persisted-session dependency used by WebUI projections."""
 
     def read_session_metadata(self, key: str) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class AskLedgerReader(Protocol):
+    """Readers that can serve a cached session's in-memory ask ledger (MIT-2368)."""
+
+    def current_ask_ledger(self, key: str) -> object: ...
 
 
 class WebUISessionProjection:
@@ -68,6 +76,10 @@ class WebUISessionProjection:
                     "goal_state": goal_state,
                 }
             )
+        blob = self.persisted_ask_state(session_key)
+        # A chat that never asked anything has nothing to restore.
+        if blob is not None and blob.get("asks"):
+            events.append({"event": "ask_state", "chat_id": chat_id, "ask_state": blob})
         active_turn = self.active_turn_status(chat_id)
         if active_turn is not None:
             started_at, turn_id = active_turn
@@ -81,6 +93,25 @@ class WebUISessionProjection:
                 event["turn_id"] = turn_id
             events.append(event)
         return tuple(events)
+
+    def persisted_ask_state(self, session_key: str) -> dict[str, Any] | None:
+        """MIT-2368: the session's ``ask_state`` for reconnect hydration.
+
+        Only sessions whose stored ledger exists (written by this runtime);
+        an older session gets its state from the history read instead.
+        """
+        if self._sessions is None:
+            return None
+        sessions = self._sessions
+        if isinstance(sessions, AskLedgerReader):
+            stored: object = sessions.current_ask_ledger(session_key)
+        else:
+            snapshot = sessions.read_session_metadata(session_key)
+            stored = snapshot.get("ask_ledger") if snapshot is not None else None
+        ledger = stored_ask_ledger(stored)
+        if ledger is None:
+            return None
+        return ask_state(ledger, session_key=session_key)
 
     def persisted_goal_state(self, session_key: str) -> dict[str, Any] | None:
         """Return an actionable persisted goal state for reconnect hydration."""

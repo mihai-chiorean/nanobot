@@ -45,6 +45,7 @@ from nanobot.agent.runner import RUN_INTERNAL_META, AgentRunner, AgentRunResult,
 from nanobot.agent.skills import skill_file_sha
 from nanobot.agent.subagent import SubagentManager
 from nanobot.agent.tools.ask import (
+    ask_user_call_id_from_messages,
     ask_user_call_is_expired,
     ask_user_options_from_messages,
     ask_user_outbound,
@@ -132,6 +133,12 @@ from nanobot.security.workspace_access import (
     reset_workspace_scope,
 )
 from nanobot.session import turn_continuation
+from nanobot.session.ask_ledger import (
+    ASK_ANSWER_TURN_ID_KEY,
+    ASK_USER_CALL_ID_OUTBOUND_META,
+    clear_resume_active,
+    mark_resume_active,
+)
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
@@ -299,6 +306,9 @@ class TurnContext:
     # of the pending tool call plus the transcript that injects the answer as
     # its tool result instead of a fresh user message.
     ask_user_resume_id: str | None = None
+    # MIT-2368: set while this turn's accepted answer is registered as in
+    # flight (``ask_ledger.mark_resume_active``); cleared when the turn ends.
+    ask_resume_marked: bool = False
     initial_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     request_context: RequestContext | None = None
@@ -1507,6 +1517,8 @@ class AgentLoop:
         # unrelated message that happens to arrive much later (MIT-1029,
         # "what happens when the user never answers"): such a message starts a
         # fresh turn and the stale question ages out through compaction.
+        # (MIT-2368: the ask ledger reports this same decision to clients;
+        # ``test_resume_detection_matches_ledger`` holds the two together.)
         if ask_user_call_is_expired(ctx.session.messages, parked_id):
             return None
         return parked_id
@@ -3294,8 +3306,36 @@ class AgentLoop:
             await self._run_turn_stage(ctx, "work", self._record_work_outcome)
             return ctx.outbound
         finally:
-            if provenance_token is not None:
-                reset_turn_provenance(provenance_token)
+            # MIT-2368: first, and not behind anything that can raise (the
+            # provenance reset raises when a collected task is finalized in
+            # another context).
+            try:
+                self._end_ask_resume(ctx)
+            finally:
+                if provenance_token is not None:
+                    reset_turn_provenance(provenance_token)
+
+    def _end_ask_resume(self, ctx: TurnContext) -> None:
+        """MIT-2368: the accepted answer is no longer in flight.
+
+        On success the turn's save already wrote the answer row, so the
+        ledger says ``answered`` from the transcript alone. On a stop or an
+        error the answer may not have been written; recomputing without the
+        in-flight entry then reports what the runtime will really do next.
+        """
+        if not ctx.ask_resume_marked or ctx.session is None:
+            return
+        ctx.ask_resume_marked = False
+        clear_resume_active(ctx.session.key)
+        try:
+            self.sessions.refresh_ask_ledger(ctx.session)
+        except Exception as exc:
+            # No traceback: its locals would include the user's text.
+            logger.warning(
+                "Could not refresh the ask ledger for {}: {}",
+                ctx.session_key,
+                type(exc).__name__,
+            )
 
     async def _run_turn_stage(
         self,
@@ -3530,6 +3570,26 @@ class AgentLoop:
 
         ctx.history = session.get_history(extend_to_user=is_subagent)
         ctx.ask_user_resume_id = self._detect_ask_user_resume(ctx)
+        if ctx.ask_user_resume_id is not None:
+            # MIT-2368: the reply is accepted as this call's answer now; its
+            # tool row is written when the turn saves. Clients are told at
+            # once (the ledger refresh notifies them), not at turn end.
+            mark_resume_active(
+                session.key,
+                ctx.ask_user_resume_id,
+                ctx.effective_turn_id or ctx.turn_id,
+            )
+            ctx.ask_resume_marked = True
+            try:
+                self.sessions.refresh_ask_ledger(session)
+            except Exception as exc:
+                # A derived write: it must never fail the user's turn. The
+                # turn's own save recomputes the ledger.
+                logger.warning(
+                    "Could not refresh the ask ledger for {}: {}",
+                    session.key,
+                    type(exc).__name__,
+                )
         stored_state = session.provider_state
         subagent_followup_persisted = False
         if is_subagent:
@@ -3794,6 +3854,16 @@ class AgentLoop:
             used=turn_record.used if turn_record is not None else None,
             other_steps=turn_record.other_steps if turn_record is not None else 0,
         )
+        if ctx.ask_user_resume_id is not None:
+            # MIT-2368: say which turn answered the parked call, so the ask
+            # ledger can report it (``ask_state`` answered_turn_id).
+            for entry in persisted:
+                if (
+                    entry.get("role") == "tool"
+                    and entry.get("tool_call_id") == ctx.ask_user_resume_id
+                ):
+                    entry[ASK_ANSWER_TURN_ID_KEY] = effective_turn_id
+                    break
         if ctx.publish_file_turn is not None and not ctx.ephemeral:
             # Grants attach only to publications whose canonical link was
             # actually rendered in a final visible assistant message of *this*
@@ -3851,6 +3921,11 @@ class AgentLoop:
             if ctx.stop_reason == "ask_user"
             else []
         )
+        ask_call_id = (
+            ask_user_call_id_from_messages(ctx.all_messages)
+            if ctx.stop_reason == "ask_user"
+            else None
+        )
         final_content, ask_buttons = ask_user_outbound(
             cast(str, ctx.final_content),
             ask_options,
@@ -3865,6 +3940,10 @@ class AgentLoop:
             turn_latency_ms=ctx.turn_latency_ms,
             buttons=ask_buttons,
         )
+        if ask_call_id is not None and ctx.outbound is not None:
+            # MIT-2368: name the parked call this question belongs to, so a
+            # client can tell its buttons from ``message``-tool buttons.
+            ctx.outbound.metadata[ASK_USER_CALL_ID_OUTBOUND_META] = ask_call_id
         if ctx.ephemeral and ctx.outbound is not None:
             ctx.outbound.metadata["_stop_reason"] = ctx.stop_reason
 

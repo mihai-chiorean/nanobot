@@ -20,6 +20,7 @@ from loguru import logger
 
 from nanobot.config.paths import get_webui_dir
 from nanobot.security.workspace_access import WORKSPACE_SCOPE_METADATA_KEY
+from nanobot.session.ask_ledger import ask_ledger_for_read, pending_only_ledger
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import (
     _PROVIDER_STATE_RECORD_TYPE,  # pyright: ignore[reportPrivateUsage]
@@ -40,7 +41,7 @@ from nanobot.webui.session_identity import (
     webui_session_key,
 )
 
-_INDEX_VERSION = 9
+_INDEX_VERSION = 10
 _INDEX_FILENAME = ".webui_session_index.json"
 _MODEL_PRESET_FIELD = "model_preset"
 _ROW_SOURCE_FIELD = "_source"
@@ -48,8 +49,11 @@ _SESSION_SOURCE = "session"
 _TRANSCRIPT_SOURCE = "webui_transcript"
 _WORKSPACE_SCOPE_PRESENT_FIELD = "_workspace_scope_present"
 _WORKSPACE_SCOPE_VALUE_FIELD = "_workspace_scope_value"
+# MIT-2368: the part of the session's ask ledger that decides whether a
+# question is waiting; the list route turns it into ``pending_ask``.
+ASK_PENDING_INDEX_FIELD = "_ask_pending"
 WEBUI_SESSION_INDEX_INTERNAL_FIELDS = frozenset(
-    {_WORKSPACE_SCOPE_PRESENT_FIELD, _WORKSPACE_SCOPE_VALUE_FIELD}
+    {_WORKSPACE_SCOPE_PRESENT_FIELD, _WORKSPACE_SCOPE_VALUE_FIELD, ASK_PENDING_INDEX_FIELD}
 )
 _INDEXED_WORKSPACE_SCOPE_KEYS = ("project_path", "path", "access_mode")
 _MAX_INDEXED_WORKSPACE_SCOPE_BYTES = 4096
@@ -256,6 +260,7 @@ def _public_row(sessions_dir: Path, webui_dir: Path, row: dict[str, Any]) -> dic
         "recovery_state": row.get("recovery_state"),
         _WORKSPACE_SCOPE_PRESENT_FIELD: row.get(_WORKSPACE_SCOPE_PRESENT_FIELD, False),
         _WORKSPACE_SCOPE_VALUE_FIELD: row.get(_WORKSPACE_SCOPE_VALUE_FIELD),
+        ASK_PENDING_INDEX_FIELD: row.get(ASK_PENDING_INDEX_FIELD),
         "path": str(path),
     }
 
@@ -528,6 +533,9 @@ def _indexed_row_for_session(session: Session, path: Path, webui_dir: Path) -> d
         _MODEL_PRESET_FIELD: model_preset_from_metadata(session.metadata),
         "recovery_state": recovery_state_from_metadata(session.metadata),
         **_indexed_workspace_scope_fields(session.metadata),
+        ASK_PENDING_INDEX_FIELD: pending_only_ledger(
+            ask_ledger_for_read(session.ask_ledger, lambda: session)
+        ),
         _ROW_SOURCE_FIELD: _SESSION_SOURCE,
         "file": path.name,
         "mtime_ns": signature["mtime_ns"],
@@ -674,6 +682,10 @@ def _scan_session_row(
             fallback_preview = ""
             visible_message_at = None
             preview_done = False
+            # MIT-2368: a session written before the ask ledger existed has
+            # none stored; only one that ever called ``ask_user`` is loaded
+            # (once: the index then caches the row) to compute it.
+            may_have_ask = False
             scanned_records = 0
             scanned_chars = 0
             for line in f:
@@ -681,6 +693,8 @@ def _scan_session_row(
                     continue
                 if _is_provider_state_record_line(line):
                     continue
+                if not may_have_ask and '"ask_user"' in line:
+                    may_have_ask = True
                 item = json.loads(line)
                 if item.get("_type") == _PROVIDER_STATE_RECORD_TYPE:
                     continue
@@ -732,6 +746,16 @@ def _scan_session_row(
                 _MODEL_PRESET_FIELD: model_preset_from_metadata(metadata),
                 "recovery_state": recovery_state_from_metadata(metadata),
                 **_indexed_workspace_scope_fields(metadata),
+                ASK_PENDING_INDEX_FIELD: pending_only_ledger(
+                    ask_ledger_for_read(
+                        data.get("ask_ledger"),
+                        lambda: (
+                            session_manager.read_session_snapshot(key)
+                            if may_have_ask
+                            else None
+                        ),
+                    )
+                ),
                 _ROW_SOURCE_FIELD: _SESSION_SOURCE,
                 "file": path.name,
                 "mtime_ns": signature["mtime_ns"],

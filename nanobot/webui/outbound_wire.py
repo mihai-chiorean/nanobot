@@ -106,6 +106,8 @@ class TurnEndWirePayload(_ChatWirePayload):
     # TP-09 (MIT-1870): only present when the turn ran at least one tool.
     used: NotRequired[list[TurnEndUsedEntry]]
     other_steps: NotRequired[int]
+    # MIT-2368: owner connections only; stripped before the transcript write.
+    ask_state: NotRequired[dict[str, Any]]
 
 
 class ContextCompactionWirePayload(_ChatWirePayload):
@@ -254,4 +256,6 @@ def encode_turn_end(
         ]
     if event.other_steps:
         payload["other_steps"] = int(event.other_steps)
+    if event.ask_state is not None:
+        payload["ask_state"] = event.ask_state
     return payload

@@ -31,6 +31,7 @@ from nanobot.command.builtin import builtin_command_palette
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
 from nanobot.security.workspace_access import WorkspaceScope
+from nanobot.session.ask_ledger import ask_ledger_for_read, ask_state, pending_ask_summary
 from nanobot.session.manager import (
     _PUBLISHED_GRANTS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLISHED_MESSAGE_ID_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -115,6 +116,7 @@ from nanobot.webui.session_automations import (
 from nanobot.webui.session_context import session_context_payload
 from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
 from nanobot.webui.session_list_index import (
+    ASK_PENDING_INDEX_FIELD,
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
     indexed_workspace_scope,
     list_webui_sessions,
@@ -1053,6 +1055,15 @@ class GatewayHTTPHandler:
             # older clients and compact list responses stay unchanged.
             if row.get("recovery_state") is None:
                 row.pop("recovery_state", None)
+            # MIT-2368: present only while a plain reply would answer a
+            # parked ask_user question right now.
+            raw_pending = s.get(ASK_PENDING_INDEX_FIELD)
+            pending_ask = pending_ask_summary(
+                cast(dict[str, Any], raw_pending) if isinstance(raw_pending, dict) else None,
+                session_key=key,
+            )
+            if pending_ask is not None:
+                row["pending_ask"] = pending_ask
             chat_id = key.split(":", 1)[1]
             started_at = websocket_turn_wall_started_at(chat_id)
             if started_at is not None:
@@ -1340,7 +1351,12 @@ class GatewayHTTPHandler:
             if self.session_manager is not None
             else None
         )
+        # MIT-2368: which ask_user call a plain reply answers now. It depends
+        # on the clock (expiry), so it is part of the ETag variant: a 304 must
+        # never keep serving "waiting" past ``expires_at``.
+        thread_ask_state = self._thread_ask_state(decoded_key, session_metadata)
         revision_variant = {
+            "ask_state": _ask_state_variant(thread_ask_state),
             "active_turn_id": active_turn_id,
             "active_turn_started_at": active_turn_started_at,
             "active_turn_transcript_persistence_failed": (
@@ -1393,6 +1409,8 @@ class GatewayHTTPHandler:
         if data is None:
             return _http_error(404, "webui thread not found")
         data["workspace_scope"] = scope.payload()
+        if thread_ask_state is not None:
+            data["ask_state"] = thread_ask_state
         latest_session_metadata = (
             self.session_manager.read_session_metadata(decoded_key)
             if self.session_manager is not None
@@ -1455,6 +1473,24 @@ class GatewayHTTPHandler:
             extra_headers=response_headers,
             metrics=diagnostics.response if diagnostics is not None else None,
         )
+
+    def _thread_ask_state(
+        self,
+        session_key: str,
+        session_metadata: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """MIT-2368: the ``ask_state`` served with an owner history read."""
+        if self.session_manager is None:
+            return None
+        manager = self.session_manager
+        if session_metadata is None:
+            return None
+        cached = manager.get_cached(session_key)
+        ledger = ask_ledger_for_read(
+            manager.current_ask_ledger(session_key, session_metadata),
+            lambda: cached if cached is not None else manager.read_session_snapshot(session_key),
+        )
+        return ask_state(ledger, session_key=session_key)
 
     def _handle_webui_trace_detail_get(self, request: WsRequest, key: str) -> Response:
         if not self.check_api_token(request):
@@ -2747,6 +2783,15 @@ def _published_file_matches(
         if len(matches) >= remaining:
             break
     return matches
+
+
+def _ask_state_variant(blob: dict[str, Any] | None) -> str | None:
+    """A digest of everything in an ``ask_state`` except its ``as_of`` stamp."""
+    if blob is None:
+        return None
+    stable = {key: value for key, value in blob.items() if key != "as_of"}
+    raw = json.dumps(stable, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 # -- Tester activity feed (MIT-1450) -------------------------------------------
