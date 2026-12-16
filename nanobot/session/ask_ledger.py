@@ -248,7 +248,7 @@ def ask_answer_target(
 
 
 def _past_age(asked_at: datetime, *, now: datetime | None, max_age_s: float) -> bool:
-    base = now if now is not None else datetime.now(timezone.utc)
+    base = now if now is not None else _utcnow()
     return (base - asked_at).total_seconds() > max_age_s
 
 

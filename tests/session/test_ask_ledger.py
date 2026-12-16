@@ -169,7 +169,7 @@ def test_naive_timestamps_are_local_time() -> None:
         {"role": "user", "content": "go", "timestamp": (local_now - timedelta(hours=2)).isoformat()},
         {**_asked("call_a", None), "timestamp": (local_now - timedelta(hours=23)).isoformat()},
     ]
-    blob = ask_state(compute_ask_facts(session), session_key=session.key)
+    blob = ask_state(compute_ask_facts(session), session_key=session.key, now=local_now.astimezone(timezone.utc))
     assert blob["waiting"]["call_id"] == "call_a"
     # Emitted with an offset, never naive.
     assert datetime.fromisoformat(blob["waiting"]["asked_at"]).tzinfo is not None
@@ -211,6 +211,7 @@ def test_resume_detection_matches_ledger() -> None:
         _context,
         detect,
         local_timezone,
+        table_clock,
     )
 
     gated = {
@@ -237,7 +238,7 @@ def test_resume_detection_matches_ledger() -> None:
             # RAISES rows: the runtime itself fails on the reply (MIT-2368 B5,
             # test_b5_naive_edge_of_range_timestamp_is_answerable).
             continue
-        with local_timezone(row.tz):
+        with table_clock(), local_timezone(row.tz):
             ctx = _context(row)
             facts = build_ask_ledger(
                 ctx.session.messages,
@@ -1600,6 +1601,53 @@ async def test_a_client_resend_of_an_accepted_answer_is_dropped(tmp_path: Path) 
     # A different message still answers the older question.
     await loop._dispatch_one(_answer("resend", "Green-invented-reply"), asyncio.Queue())
     assert _ask_results(loop.sessions.get_or_create(key), "call_b") == ["Green-invented-reply"]
+
+
+@pytest.mark.asyncio
+async def test_the_same_client_message_id_from_another_chat_in_a_shared_session_is_not_dropped(
+    tmp_path: Path,
+) -> None:
+    """A unified session holds several chats; inbox receipts are per chat.
+
+    ``ChatInboxStore`` keys a receipt by (chat_id, client_message_id), so a
+    second chat may reuse an id the first one already used. Only a message
+    from the chat that sent the stored answer is a redelivery.
+    """
+    from nanobot.session.keys import UNIFIED_SESSION_KEY
+
+    model = _Model(_fail_then_thanks())
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.chat_stream_with_retry = model.chat
+    loop = AgentLoop(
+        bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model", unified_session=True
+    )
+    def _in(chat_id: str, content: str, **metadata: Any) -> InboundMessage:
+        # The session worker stamps the unified key on every message
+        # (``_enqueue_session_message``); do the same here.
+        return InboundMessage(
+            channel="websocket", sender_id="user", chat_id=chat_id, content=content,
+            metadata=dict(metadata), session_key_override=UNIFIED_SESSION_KEY,
+        )
+
+    await loop._process_message(_in("shared-one", "go"))
+    session = loop.sessions.get_or_create(UNIFIED_SESSION_KEY)
+    session.messages.append(_now_asked("call_a"))
+    loop.sessions.save(session)
+    await loop._dispatch_one(_in("shared-one", ANSWER, client_message_id="cm-invented-shared"), asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(UNIFIED_SESSION_KEY), "call_a") == [ANSWER]
+    # The first chat's resend is a redelivery: dropped.
+    requests_before = len(model.requests)
+    await loop._dispatch_one(_in("shared-one", ANSWER, client_message_id="cm-invented-shared"), asyncio.Queue())
+    assert len(model.requests) == requests_before
+    # The other chat's message with the same id is a new message: it runs
+    # and answers the older question.
+    await loop._dispatch_one(
+        _in("shared-two", "Green-invented-reply", client_message_id="cm-invented-shared"), asyncio.Queue()
+    )
+    assert len(model.requests) == requests_before + 1
+    assert _ask_results(loop.sessions.get_or_create(UNIFIED_SESSION_KEY), "call_b") == ["Green-invented-reply"]
 
 
 @pytest.mark.asyncio

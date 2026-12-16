@@ -28,7 +28,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -40,10 +40,29 @@ from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import Session, SessionPolicy
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
 
+# One instant for the whole table. Row timestamps are built from it at
+# import, and ``detect`` (and the ledger parity test) read the clock frozen
+# at it, so a row's age never depends on how long the run takes.
+TABLE_NOW = datetime.now()
+TABLE_NOW_UTC = TABLE_NOW.astimezone(timezone.utc)
+
 
 def _ts(hours_ago: float) -> str:
     # The session writer stamps naive local time (``Session.add_message``).
-    return (datetime.now() - timedelta(hours=hours_ago)).isoformat()
+    return (TABLE_NOW - timedelta(hours=hours_ago)).isoformat()
+
+
+@contextmanager
+def table_clock() -> Iterator[None]:
+    """Freeze the ask-expiry clock (``ask_ledger._utcnow``) at ``TABLE_NOW``."""
+    from nanobot.session import ask_ledger
+
+    before = ask_ledger._utcnow
+    ask_ledger._utcnow = lambda: TABLE_NOW_UTC  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        ask_ledger._utcnow = before  # type: ignore[assignment]
 
 
 def _user(text: str, hours_ago: float, **extra: Any) -> dict[str, Any]:
@@ -545,7 +564,7 @@ def local_timezone(tz: str | None) -> Iterator[None]:
 
 
 def detect(row: Row) -> str | None:
-    with local_timezone(row.tz):
+    with table_clock(), local_timezone(row.tz):
         try:
             return AgentLoop._detect_ask_user_resume(_LoopStub(), _context(row))  # type: ignore[arg-type]
         except ValueError:
