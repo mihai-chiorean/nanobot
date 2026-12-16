@@ -180,6 +180,25 @@ def test_allows_public_ipv6():
         assert ok, f"Should allow public IPv6, got: {err}"
 
 
+def test_blocks_special_and_translated_ip_targets():
+    """Multicast, reserved, and transition-range targets must fail closed."""
+    special_ip_urls = (
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::10.0.0.1]/",
+        "http://[::ffff:0:127.0.0.1]/",
+        "http://[2002:7f00:0001::]/",
+        "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+        "http://[::127.0.0.1]/",
+        "http://224.0.0.1/",
+        "http://240.0.0.1/",
+        "http://[ff02::1]/",
+    )
+    for url in special_ip_urls:
+        ok, err, resolved_ips = resolve_url_target(url)
+        assert not ok, f"Should block special/translated IP {url}, got ok=True ips={resolved_ips}"
+        assert resolved_ips == ()
+
+
 # ---------------------------------------------------------------------------
 # validate_url_target — allows public IPs
 # ---------------------------------------------------------------------------
@@ -196,6 +215,17 @@ def test_resolve_url_target_returns_validated_public_ips():
 
     assert ok, err
     assert resolved_ips == ("93.184.216.34",)
+
+
+@pytest.mark.parametrize("character", ["\x00", "\t", " ", "\x7f"], ids=["nul", "tab", "space", "del"])
+def test_resolve_url_target_rejects_invalid_hostname_before_dns(character: str) -> None:
+    with patch("nanobot.security.network.socket.getaddrinfo") as getaddrinfo:
+        ok, error, resolved_ips = resolve_url_target(f"https://mail{character}host.invalid/")
+
+    assert not ok
+    assert error.startswith(("Invalid URL:", "Invalid hostname:"))
+    assert resolved_ips == ()
+    getaddrinfo.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -227,6 +257,11 @@ def test_resolve_url_target_only_delegates_dns_to_trusted_proxy(
         "http://127.0.0.1/secret",
         "http://169.254.169.254/latest",
         "http://[::1]/secret",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+        "http://127.1/",
+        "http://0x7f000001/",
+        "http://0/",
     ],
 )
 def test_resolve_url_target_does_not_delegate_local_targets(url: str):
@@ -237,6 +272,18 @@ def test_resolve_url_target_does_not_delegate_local_targets(url: str):
         ok, _, _ = resolve_url_target(url, trust_remote_dns=True)
 
     assert not ok
+
+
+def test_resolve_url_target_fails_closed_on_empty_or_unparseable_dns_results():
+    for empty_infos in (
+        [],
+        [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 0))],
+    ):
+        with patch("nanobot.security.network.socket.getaddrinfo", return_value=empty_infos):
+            ok, err, resolved_ips = resolve_url_target("http://empty.example/")
+        assert not ok, f"Should fail closed for empty/unparseable DNS results: {empty_infos}"
+        assert err
+        assert resolved_ips == ()
 
 
 def test_allows_normal_https():
