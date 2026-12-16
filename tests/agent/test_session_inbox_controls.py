@@ -493,7 +493,7 @@ async def test_cron_restriction_follows_the_current_turn(loop, tmp_path, start_w
         await asyncio.sleep(0)
         release.set()
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
-        assert [result.startswith("Created job") for result in attempts] == (
+        assert [result.startswith("Created reminder") for result in attempts] == (
             [False, True] if start_with_cron else [True, False, True]
         )
         blocked = attempts[0 if start_with_cron else 1]

@@ -256,7 +256,15 @@ class CronTool(Tool):
             origin_chat_id=origin_chat_id,
             origin_metadata=origin_metadata,
         )
-        return f"Created job '{job.name}' (id: {job.id})"
+        if job.payload.channel:
+            delivery = f"It will be posted in {job.payload.channel}."
+        else:
+            delivery = "It will be posted in this chat."
+        return (
+            f"Created reminder '{job.name}' (id: {job.id}), "
+            f"{self._format_timing(job.schedule)}. {delivery} "
+            "It is listed under Reminders in Automations."
+        )
 
     def _format_timing(self, schedule: CronSchedule) -> str:
         """Format schedule as a human-readable timing string."""

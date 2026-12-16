@@ -659,7 +659,7 @@ async def test_cron_reminders_still_work(tmp_path: Path) -> None:
             every_seconds=3600,
         )
 
-    assert "Created job" in str(result)
+    assert "Created reminder" in str(result)
     (job,) = tool._cron.list_jobs()
     assert job.payload.kind == "agent_turn"
 

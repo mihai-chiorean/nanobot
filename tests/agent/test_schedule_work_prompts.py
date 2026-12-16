@@ -221,6 +221,26 @@ def test_gateway_owner_prompt_steers_scheduling_to_schedule_work(tmp_path: Path)
             assert match.group(1) in registered, f"scheduling prompt names unknown tool `{token}`"
 
 
+def test_scheduling_prompts_say_where_deliveries_land(tmp_path: Path) -> None:
+    """MIT-2289: the scheduling texts tell the model to say where a job delivers.
+
+    Reminders are posted in this chat and listed under Reminders in Automations;
+    Scheduled Work posts each run's result in the Inbox and Automations. The
+    rule names only registered tools: ``work_schedule_update`` does not exist
+    (MIT-2275), so nothing may tell the model to change or move a schedule.
+    """
+    skill = _cron_skill_text()
+    intake = render_template("agent/workflow_intake.md", cron_scheduling=True)
+    contract = render_template("agent/tool_contract.md", cron_scheduling=True)
+    for name, text in (("cron/SKILL.md", skill), ("workflow_intake.md", intake),
+                       ("tool_contract.md", contract)):
+        normalized = _normalized(text)
+        assert "listed under Reminders in Automations" in normalized, name
+        assert "Inbox and Automations" in normalized, name
+        # Negative control: no prompt may name a tool that is not registered.
+        assert "work_schedule_update" not in normalized, name
+
+
 def test_tool_contract_scheduling_lines_are_gated(tmp_path: Path) -> None:
     """Without cron/schedule_work registered, the contract must not name them."""
     workspace = tmp_path / "workspace"

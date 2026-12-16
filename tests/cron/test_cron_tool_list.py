@@ -328,7 +328,7 @@ def test_add_cron_job_defaults_to_tool_timezone(tmp_path) -> None:
     ):
         result = tool._add_job(None, "Morning standup", None, "0 8 * * *", None, None)
 
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
     job = tool._cron.list_jobs()[0]
     assert job.schedule.tz == "Asia/Shanghai"
 
@@ -341,7 +341,7 @@ def test_add_at_job_uses_default_timezone_for_naive_datetime(tmp_path) -> None:
     ):
         result = tool._add_job(None, "Morning reminder", None, None, None, naive.isoformat())
 
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
     job = tool._cron.list_jobs()[0]
     expected = int(naive.replace(tzinfo=ZoneInfo("Asia/Shanghai")).timestamp() * 1000)
     assert job.schedule.at_ms == expected
@@ -378,7 +378,7 @@ def test_add_at_job_accepts_future_datetime(tmp_path) -> None:
     ):
         result = tool._add_job(None, "Future reminder", None, None, None, future)
 
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
     job = tool._cron.list_jobs()[0]
     assert job.schedule.kind == "at"
     assert job.state.next_run_at_ms is not None
@@ -402,7 +402,7 @@ def test_add_job_binds_current_session_key(tmp_path) -> None:
     ):
         result = tool._add_job(None, "Morning standup", 60, None, None, None)
 
-    assert result.startswith("Created job")
+    assert result.startswith("Created reminder")
     job = tool._cron.list_jobs()[0]
     assert job.payload.session_key == "telegram:chat-1"
     assert job.payload.origin_channel == "telegram"
@@ -459,6 +459,43 @@ def test_add_job_empty_message_returns_actionable_error(tmp_path) -> None:
     assert "Retry including message=" in result
 
 
+def test_add_job_reply_says_where_reminder_is_delivered_and_listed(tmp_path) -> None:
+    """MIT-2289: the confirmation names the schedule, the delivery chat and Automations."""
+    tool = _make_tool(tmp_path)
+    with request_context(
+        RequestContext(channel="websocket", chat_id="chat-1", session_key="websocket:chat-1")
+    ):
+        result = tool._add_job("Meeting reminder", "Remind me about the meeting", None, None, None,
+                               "2030-01-01T10:30:00")
+
+    assert result.startswith("Created reminder 'Meeting reminder' (id: ")
+    assert result.count(", at 2030-01-01") == 1  # schedule description from _format_timing
+    assert "It will be posted in this chat." in result
+    assert "It is listed under Reminders in Automations." in result
+
+
+def test_add_job_reply_names_channel_when_delivery_target_differs(tmp_path) -> None:
+    """A job whose payload keeps a channel target says that channel, not this chat."""
+    tool = _make_tool(tmp_path)
+    service = tool._cron
+    original_add = service.add_job
+
+    def add_job(*args, **kwargs):
+        job = original_add(*args, **kwargs)
+        job.payload.channel = "telegram"
+        return job
+
+    service.add_job = add_job  # pyright: ignore[reportAttributeAccessIssue, reportAssignmentType]
+    with request_context(
+        RequestContext(channel="websocket", chat_id="chat-1", session_key="websocket:chat-1")
+    ):
+        result = tool._add_job("Cross-post", "say hi", 60, None, None, None)
+
+    assert "It will be posted in telegram." in result
+    assert "It will be posted in this chat." not in result
+    assert "It is listed under Reminders in Automations." in result
+
+
 def test_add_job_captures_owner_and_origin_without_legacy_delivery_fields(tmp_path) -> None:
     """CronTool stores owner/session identity separately from origin delivery context."""
     tool = _make_tool(tmp_path)
@@ -472,7 +509,7 @@ def test_add_job_captures_owner_and_origin_without_legacy_delivery_fields(tmp_pa
         )
     ):
         result = tool._add_job("test", "say hi", 60, None, None, None)
-    assert "Created job" in result
+    assert "Created reminder" in result
 
     jobs = tool._cron.list_jobs()
     assert len(jobs) == 1
