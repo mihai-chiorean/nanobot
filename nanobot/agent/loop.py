@@ -49,7 +49,6 @@ from nanobot.agent.tools.ask import (
     ask_user_call_is_expired,
     ask_user_options_from_messages,
     ask_user_outbound,
-    ask_user_tool_result_messages,
     ask_user_unanswerable,
     pending_ask_user_id,
 )
@@ -137,8 +136,6 @@ from nanobot.session import turn_continuation
 from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_USER_CALL_ID_OUTBOUND_META,
-    clear_resume_active,
-    mark_resume_active,
 )
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
@@ -193,6 +190,14 @@ _SUBAGENT_PROVIDER_TASK_META = "subagent_provider_task_id"
 _SUBAGENT_TERMINAL_WAIT_SECONDS = 300.0
 # MIT-1811: cadence of AgentLoop.wait_idle during the gateway shutdown drain.
 _SHUTDOWN_IDLE_POLL_SECONDS = 0.5
+
+
+class AskAnswerNotSavedError(RuntimeError):
+    """MIT-2369: an accepted ``ask_user`` answer could not be stored.
+
+    The turn fails before the model runs and the question stays waiting.
+    Carries only the session key: never the answer.
+    """
 
 
 class TurnKind(Enum):
@@ -304,12 +309,9 @@ class TurnContext:
     history: list[dict[str, Any]] = field(default_factory=list)
     transcript_input: TranscriptInput | None = None
     # Set when this user turn answers a parked ``ask_user`` question: the id
-    # of the pending tool call plus the transcript that injects the answer as
-    # its tool result instead of a fresh user message.
+    # of the pending tool call. The answer is stored as that call's tool
+    # result before the model runs (MIT-2369), never as a fresh user message.
     ask_user_resume_id: str | None = None
-    # MIT-2368: set while this turn's accepted answer is registered as in
-    # flight (``ask_ledger.mark_resume_active``); cleared when the turn ends.
-    ask_resume_marked: bool = False
     initial_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     request_context: RequestContext | None = None
@@ -2962,7 +2964,12 @@ class AgentLoop:
                         )
                     raise
                 except Exception as exc:
-                    logger.exception("Error processing message for session {}", session_key)
+                    if isinstance(exc, AskAnswerNotSavedError):
+                        # Already logged without a traceback: the frames hold
+                        # the user's answer.
+                        logger.warning("Turn failed for session {}: answer not stored", session_key)
+                    else:
+                        logger.exception("Error processing message for session {}", session_key)
                     with suppress(Exception):
                         await self.record_work_status(
                             msg,
@@ -3335,36 +3342,8 @@ class AgentLoop:
             await self._run_turn_stage(ctx, "work", self._record_work_outcome)
             return ctx.outbound
         finally:
-            # MIT-2368: first, and not behind anything that can raise (the
-            # provenance reset raises when a collected task is finalized in
-            # another context).
-            try:
-                self._end_ask_resume(ctx)
-            finally:
-                if provenance_token is not None:
-                    reset_turn_provenance(provenance_token)
-
-    def _end_ask_resume(self, ctx: TurnContext) -> None:
-        """MIT-2368: the accepted answer is no longer in flight.
-
-        On success the turn's save already wrote the answer row, so the
-        ledger says ``answered`` from the transcript alone. On a stop or an
-        error the answer may not have been written; recomputing without the
-        in-flight entry then reports what the runtime will really do next.
-        """
-        if not ctx.ask_resume_marked or ctx.session is None:
-            return
-        ctx.ask_resume_marked = False
-        clear_resume_active(ctx.session.key)
-        try:
-            self.sessions.refresh_ask_ledger(ctx.session)
-        except Exception as exc:
-            # No traceback: its locals would include the user's text.
-            logger.warning(
-                "Could not refresh the ask ledger for {}: {}",
-                ctx.session_key,
-                type(exc).__name__,
-            )
+            if provenance_token is not None:
+                reset_turn_provenance(provenance_token)
 
     async def _run_turn_stage(
         self,
@@ -3600,25 +3579,9 @@ class AgentLoop:
         ctx.history = session.get_history(extend_to_user=is_subagent)
         ctx.ask_user_resume_id = self._detect_ask_user_resume(ctx)
         if ctx.ask_user_resume_id is not None:
-            # MIT-2368: the reply is accepted as this call's answer now; its
-            # tool row is written when the turn saves. Clients are told at
-            # once (the ledger refresh notifies them), not at turn end.
-            mark_resume_active(
-                session.key,
-                ctx.ask_user_resume_id,
-                ctx.effective_turn_id or ctx.turn_id,
-            )
-            ctx.ask_resume_marked = True
-            try:
-                self.sessions.refresh_ask_ledger(session)
-            except Exception as exc:
-                # A derived write: it must never fail the user's turn. The
-                # turn's own save recomputes the ledger.
-                logger.warning(
-                    "Could not refresh the ask ledger for {}: {}",
-                    session.key,
-                    type(exc).__name__,
-                )
+            self._accept_ask_user_answer(ctx, session, ctx.ask_user_resume_id)
+            # The model reads the answer from history, at its call.
+            ctx.history = session.get_history(extend_to_user=is_subagent)
         stored_state = session.provider_state
         subagent_followup_persisted = False
         if is_subagent:
@@ -3705,8 +3668,8 @@ class AgentLoop:
                 )
                 if staged_provider_state and not ctx.input_persisted_early:
                     session.provider_state = stored_state
-            # else: the answer becomes the parked call's tool result and is
-            # persisted by the save stage, never as a raw user message.
+            # else: the answer is already stored as the parked call's tool
+            # result (``_accept_ask_user_answer``), never as a user message.
         elif subagent_followup_persisted and staged_provider_state:
             # Upgrade the replay-safe baseline to the resumable state before
             # prompt assembly and the first model checkpoint.
@@ -3735,14 +3698,52 @@ class AgentLoop:
                 shared_room=False,
                 skill_reference_text=ctx.msg.content,
             )
-            ctx.initial_messages = ask_user_tool_result_messages(
-                system_prompt,
-                ctx.history,
-                ctx.ask_user_resume_id,
-                ctx.msg.content,
-            )
+            ctx.initial_messages = [{"role": "system", "content": system_prompt}, *ctx.history]
         ctx.transcript_input = self._build_transcript_input(ctx)
 
+
+    def _accept_ask_user_answer(self, ctx: TurnContext, session: Session, call_id: str) -> None:
+        """MIT-2369: store the reply as the parked call's result before the model runs.
+
+        One full save writes the tool row, stamped with the answering turn,
+        and the pending-turn marker, before the turn's first recovery
+        checkpoint (whose sidecar is based on this record). A Stop, a crash
+        or a failed model call after this keeps the answer, and the ledger
+        reports the question ``answered`` from the transcript alone. The save
+        stage appends only what the run produced after it.
+
+        A failed save leaves nothing behind: the row and marker are taken
+        back, the cached session is dropped so the next turn reads the
+        record on disk, and the turn fails with the question still waiting.
+        """
+        had_marker = self._PENDING_USER_TURN_KEY in session.metadata
+        ledger_before = session.ask_ledger
+        session.messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "ask_user",
+                "content": ctx.msg.content,
+                ASK_ANSWER_TURN_ID_KEY: ctx.effective_turn_id or ctx.turn_id,
+                "timestamp": datetime.now().isoformat(),
+            }
+        )
+        self._mark_pending_user_turn(session)
+        try:
+            self.sessions.save(session)
+        except Exception as exc:
+            session.messages.pop()
+            if not had_marker:
+                self._clear_pending_user_turn(session)
+            session.ask_ledger = ledger_before
+            self.sessions.invalidate(session.key)
+            # No traceback: its locals would include the user's text.
+            logger.warning(
+                "Could not store the answer for {}: {}",
+                session.key,
+                type(exc).__name__,
+            )
+            raise AskAnswerNotSavedError(session.key) from None
 
     def _publish_file_turn_for_turn(self, ctx: TurnContext) -> PublishFileTurn | None:
         """Mint the server-owned publication capability for this turn, if any.
@@ -3883,16 +3884,6 @@ class AgentLoop:
             used=turn_record.used if turn_record is not None else None,
             other_steps=turn_record.other_steps if turn_record is not None else 0,
         )
-        if ctx.ask_user_resume_id is not None:
-            # MIT-2368: say which turn answered the parked call, so the ask
-            # ledger can report it (``ask_state`` answered_turn_id).
-            for entry in persisted:
-                if (
-                    entry.get("role") == "tool"
-                    and entry.get("tool_call_id") == ctx.ask_user_resume_id
-                ):
-                    entry[ASK_ANSWER_TURN_ID_KEY] = effective_turn_id
-                    break
         if ctx.publish_file_turn is not None and not ctx.ephemeral:
             # Grants attach only to publications whose canonical link was
             # actually rendered in a final visible assistant message of *this*

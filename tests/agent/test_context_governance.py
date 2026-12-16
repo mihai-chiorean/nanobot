@@ -82,7 +82,7 @@ def _answer(call_id: str, text: str) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "name": "ask_user", "content": text}
 
 
-def _request_copy(messages: list[dict]) -> list[dict]:
+def model_request_copy(messages: list[dict]) -> list[dict]:
     # The two repairs ``prepare_for_model`` applies, in its order.
     return ContextGovernor.backfill_missing_tool_results(
         ContextGovernor.drop_orphan_tool_results(messages)
@@ -113,7 +113,7 @@ def test_the_real_answer_is_carried_at_its_call(shape: str) -> None:
         _answer("call_a", "Blue"),
     ]
     snapshot = [dict(m) for m in stored]
-    request = _request_copy(stored)
+    request = model_request_copy(stored)
     assert_strict_tool_pairing(request)
     results = [m for m in request if m.get("role") == "tool"]
     assert results == [_answer("call_a", "Blue")]
@@ -131,7 +131,7 @@ def test_the_real_answer_is_carried_in_later_turns(shape: str) -> None:
         {"role": "assistant", "content": "Blue it is."},
         {"role": "user", "content": "thanks"},
     ]
-    request = _request_copy(stored)
+    request = model_request_copy(stored)
     assert_strict_tool_pairing(request)
     assert [m.get("content") for m in request if m.get("role") == "tool"] == ["Blue"]
     assert request[-1] == {"role": "user", "content": "thanks"}
@@ -140,7 +140,7 @@ def test_the_real_answer_is_carried_in_later_turns(shape: str) -> None:
 def test_an_open_call_still_gets_the_filler_once() -> None:
     from nanobot.agent.context_governance import BACKFILL_CONTENT
 
-    request = _request_copy([
+    request = model_request_copy([
         {"role": "user", "content": "go"},
         _ask_call("call_a"),
         {"role": "user", "content": "Scheduled cron job triggered: invented reminder"},
@@ -152,7 +152,7 @@ def test_an_open_call_still_gets_the_filler_once() -> None:
 def test_a_reused_call_id_pairs_each_call_with_its_own_result() -> None:
     from nanobot.agent.context_governance import BACKFILL_CONTENT
 
-    request = _request_copy([
+    request = model_request_copy([
         {"role": "user", "content": "go"},
         _ask_call("call_q"),
         {"role": "user", "content": "[captionless image]"},
@@ -174,7 +174,7 @@ def test_a_batch_with_an_answered_exec_moves_as_one() -> None:
         ],
     }
     exec_result = {"role": "tool", "tool_call_id": "call_exec", "name": "exec", "content": "listing"}
-    request = _request_copy([
+    request = model_request_copy([
         {"role": "user", "content": "go"},
         batch,
         exec_result,

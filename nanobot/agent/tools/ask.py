@@ -124,25 +124,6 @@ class AskUserTool(Tool):
         raise AskUserInterrupt(question=question, options=options)
 
 
-def ask_user_tool_result_messages(
-    system_prompt: str,
-    history: list[dict[str, Any]],
-    tool_call_id: str,
-    content: str,
-) -> list[dict[str, Any]]:
-    """Resume a parked turn: the user's next message becomes the tool result."""
-    return [
-        {"role": "system", "content": system_prompt},
-        *history,
-        {
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "name": "ask_user",
-            "content": content,
-        },
-    ]
-
-
 def ask_user_options_from_messages(messages: list[dict[str, Any]]) -> list[str]:
     """Recover the option labels from the trailing ``ask_user`` tool call."""
     for message in reversed(messages):

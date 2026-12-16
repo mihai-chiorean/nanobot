@@ -304,7 +304,18 @@
       "key": "websocket:00000000-0000-4000-8000-0000000000d2"
     },
     {
-      "key": "websocket:00000000-0000-4000-8000-0000000000d3"
+      "key": "websocket:00000000-0000-4000-8000-0000000000d3",
+      "pending_ask": {
+        "asked_at": "2030-01-01T10:30:00+00:00",
+        "call_id": "call_parked_behind",
+        "expires_at": "2030-01-02T10:30:00+00:00",
+        "options": [
+          "Matte",
+          "Gloss"
+        ],
+        "question": "Matte or gloss?",
+        "turn_id": "turn-21"
+      }
     },
     {
       "key": "websocket:00000000-0000-4000-8000-0000000000d4",
@@ -437,7 +448,7 @@
           "asked_at": "2030-01-01T10:30:00+00:00",
           "call_id": "call_parked_behind",
           "expires_at": "2030-01-02T10:30:00+00:00",
-          "state": "parked",
+          "state": "waiting",
           "turn_id": "turn-21"
         },
         {
@@ -451,7 +462,17 @@
       ],
       "rev": 1893499200006,
       "version": 1,
-      "waiting": null
+      "waiting": {
+        "asked_at": "2030-01-01T10:30:00+00:00",
+        "call_id": "call_parked_behind",
+        "expires_at": "2030-01-02T10:30:00+00:00",
+        "options": [
+          "Matte",
+          "Gloss"
+        ],
+        "question": "Matte or gloss?",
+        "turn_id": "turn-21"
+      }
     },
     "00000000-0000-4000-8000-0000000000d4": {
       "as_of": "2030-01-01T12:00:00+00:00",

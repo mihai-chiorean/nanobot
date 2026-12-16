@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from agent.test_context_governance import assert_strict_tool_pairing, model_request_copy
 from loguru import logger
 
 from nanobot.agent.loop import AgentLoop
@@ -27,7 +28,6 @@ from nanobot.session.ask_ledger import (
     ASK_ANSWER_TURN_ID_KEY,
     ASK_LEDGER_MAX_ASKS,
     ASK_LEDGER_RECORD_FIELD,
-    active_resume,
     ask_state,
     build_ask_ledger,
     compute_ask_facts,
@@ -264,8 +264,8 @@ def _assert_in_step(manager: SessionManager, key: str) -> dict[str, Any]:
     loaded = SessionManager(manager.workspace).read_session_snapshot(key)
     assert loaded is not None
     fresh = compute_ask_facts(loaded) or build_ask_ledger([], [])
-    assert {k: stored[k] for k in ("v", "pending_call_id", "resuming", "asks")} == {
-        k: fresh[k] for k in ("v", "pending_call_id", "resuming", "asks")
+    assert {k: stored[k] for k in ("v", "pending_call_id", "asks")} == {
+        k: fresh[k] for k in ("v", "pending_call_id", "asks")
     }
     return stored
 
@@ -402,27 +402,22 @@ async def test_save_paths_keep_the_ledger_in_step(tmp_path: Path) -> None:
         loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="paths", content="Blue"), asyncio.Queue())
     )
     await asyncio.wait_for(held.started.wait(), timeout=5)
-    # Accepting the answer changes the ledger in memory only: the record
-    # header on disk is untouched (a lone header write would outdate the
-    # turn's recovery checkpoint).
-    assert _first_line(loop.sessions, key)[ASK_LEDGER_RECORD_FIELD] == before_answer[ASK_LEDGER_RECORD_FIELD]
-    during = stored_ask_ledger(loop.sessions.current_ask_ledger(key))
-    assert during is not None
-    assert during["resuming"]["call_id"] == "call_q2"
+    # MIT-2369: accepting the answer is a full save (answer row + ledger).
+    during = _assert_in_step(loop.sessions, key)
     assert during["rev"] > before_answer[ASK_LEDGER_RECORD_FIELD]["rev"]
     session = loop.sessions.get_or_create(key)
-    in_flight = ask_state(during, session_key=key)
-    assert in_flight["waiting"] is None
-    assert _by_id(in_flight)["call_q2"]["state"] == "answered"
-    assert _by_id(in_flight)["call_q1"]["state"] == "parked"
+    accepted = ask_state(during, session_key=key)
+    assert _by_id(accepted)["call_q2"]["state"] == "answered"
+    # The older question is now the newest open one.
+    assert accepted["waiting"]["call_id"] == "call_q1"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     held.release.set()
     after_stop = _assert_in_step(loop.sessions, key)  # checkpoint restore + save
-    assert after_stop["resuming"] is None
-    assert active_resume(key) is None
-    assert after_stop["rev"] > during["rev"]
+    assert _by_id(ask_state(after_stop, session_key=key))["call_q2"]["state"] == "answered"
+    # Stop changed no ask: the restore save keeps the rev (no frame is sent).
+    assert after_stop["rev"] == during["rev"]
 
     session.commit_summary_checkpoint("summary")  # compaction / idle archive
     loop.sessions.save(session)
@@ -698,7 +693,6 @@ async def test_a_turn_nobody_typed_leaves_the_question_waiting(tmp_path: Path, p
     session = loop.sessions.get_or_create(key)
     assert ask_state(session.ask_ledger, session_key=key)["waiting"]["call_id"] == "call_a"
     assert _ask_results(session, "call_a") == []
-    assert active_resume(key) is None
     # It ran as an ordinary turn: its own text reached the model as user
     # input, not as the question's tool result (the request builder fills
     # the open call with its usual placeholder, which is never persisted).
@@ -796,7 +790,6 @@ async def test_a_heartbeat_turn_never_answers_an_older_parked_question(tmp_path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="MIT-2368 B2: Stop during a resumed turn loses the answer")
 async def test_b2_stop_during_a_resumed_turn_keeps_the_answer(tmp_path: Path) -> None:
     held = _HeldTool()
     loop = _loop(
@@ -825,6 +818,331 @@ async def test_b2_stop_during_a_resumed_turn_keeps_the_answer(tmp_path: Path) ->
         if m.get("role") == "tool" and m.get("tool_call_id") == "call_a"
     ]
     assert results == ["Blue"]
+
+
+# -- the accepted answer is durable before the model runs (MIT-2369) ------
+
+HOLD = "hold"
+ANSWER = "Blue-invented-answer"
+
+
+class _Model:
+    """Scripted model; a ``HOLD`` step streams a delta (when streaming) and waits."""
+
+    def __init__(self, steps: list[Any]) -> None:
+        self.steps = list(steps)
+        self.requests: list[list[dict[str, Any]]] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.streamed = False
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.requests.append([dict(m) for m in kwargs.get("messages") or []])
+        step = self.steps.pop(0)
+        if step == HOLD:
+            on_delta = kwargs.get("on_content_delta")
+            if on_delta is not None:
+                await on_delta("partial")
+                self.streamed = True
+            self.started.set()
+            await self.release.wait()
+            return LLMResponse(content="late", finish_reason="stop")
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+class _QuickTool(Tool):
+    @property
+    def name(self) -> str:
+        return "quick"
+
+    @property
+    def description(self) -> str:
+        return "returns at once"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    async def execute(self, **_: Any) -> str:
+        return "quick-result"
+
+
+def _model_loop(tmp_path: Path, model: _Model) -> AgentLoop:
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.chat_stream_with_retry = model.chat
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    loop.tools.register(_QuickTool())
+    return loop
+
+
+def _tool_step(call_id: str, name: str) -> LLMResponse:
+    return LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCallRequest(id=call_id, name=name, arguments={})])
+
+
+def _states_seen(loop: AgentLoop, key: str) -> list[dict[str, Any] | None]:
+    seen: list[dict[str, Any] | None] = []
+    loop.sessions.add_ask_state_observer(
+        lambda changed: seen.append(ask_state(loop.sessions.current_ask_ledger(changed), session_key=changed))
+        if changed == key
+        else None
+    )
+    return seen
+
+
+async def _ask_then(loop: AgentLoop, chat_id: str, *, gap: list[dict[str, Any]] | None = None) -> None:
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id=chat_id, content="go"))
+    if gap:
+        session = loop.sessions.get_or_create(f"cli:{chat_id}")
+        session.messages.extend(dict(m) for m in gap)
+        loop.sessions.save(session)
+
+
+async def _answer_and_stop(loop: AgentLoop, model: _Model, chat_id: str, *, metadata: dict[str, Any] | None = None) -> None:
+    held = next((t for t in [loop.tools.get("held")] if t is not None), None)
+    task = asyncio.create_task(
+        loop._dispatch_one(
+            InboundMessage(channel="cli", sender_id="user", chat_id=chat_id, content=ANSWER, metadata=metadata or {}),
+            asyncio.Queue(),
+        )
+    )
+    started = held.started if isinstance(held, _HeldTool) else model.started
+    await asyncio.wait_for(started.wait(), timeout=5)
+    loop._stopping_sessions.add(f"cli:{chat_id}")  # pyright: ignore[reportPrivateUsage]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    loop._stopping_sessions.discard(f"cli:{chat_id}")  # pyright: ignore[reportPrivateUsage]
+    model.release.set()
+    if isinstance(held, _HeldTool):
+        held.release.set()
+
+
+def _own_logs(lines: list[str]) -> list[str]:
+    """Log lines minus the loop's existing per-message preview (``log_content``)."""
+    return [line for line in lines if "Processing message from" not in line]
+
+
+def _assert_answer_kept(loop: AgentLoop, key: str) -> Session:
+    loop.sessions.invalidate(key)
+    session = loop.sessions.get_or_create(key)  # from disk
+    assert _ask_results(session, "call_a") == [ANSWER]
+    blob = ask_state(session.ask_ledger, session_key=key)
+    assert blob["waiting"] is None
+    assert _by_id(blob)["call_a"]["state"] == "answered"
+    assert "pending_user_turn" not in session.metadata
+    # Stored history is never reordered; what a provider receives is well formed.
+    assert_strict_tool_pairing(model_request_copy(session.get_history()))
+    return session
+
+
+@pytest.mark.asyncio
+async def test_stop_before_the_model_answers_keeps_the_answer(tmp_path: Path) -> None:
+    model = _Model([_ask("call_a"), HOLD, LLMResponse(content="next", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    key = "cli:early"
+    seen = _states_seen(loop, key)
+    await _ask_then(loop, "early")
+    await _answer_and_stop(loop, model, "early")
+    session = _assert_answer_kept(loop, key)
+    assert session.messages[-1]["role"] == "tool"  # nothing after the answer
+    # Clients: waiting, then answered at accept; never waiting again.
+    waiting_ids = [(b["waiting"] or {}).get("call_id") if b else None for b in seen]
+    answered = [i for i, b in enumerate(seen) if b and _by_id(b).get("call_a", {}).get("state") == "answered"]
+    assert "call_a" in waiting_ids and answered
+    assert "call_a" not in waiting_ids[answered[0]:]
+    # The model later reads the answer at its call.
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="early", content="and then?"))
+    request = model.requests[-1]
+    assert_strict_tool_pairing(request[1:])
+    assert [m.get("content") for m in request if m.get("tool_call_id") == "call_a"] == [ANSWER]
+
+
+@pytest.mark.asyncio
+async def test_stop_mid_stream_keeps_the_answer(tmp_path: Path) -> None:
+    model = _Model([_ask("call_a"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "stream")
+    await _answer_and_stop(loop, model, "stream", metadata={"_wants_stream": True})
+    assert model.streamed
+    _assert_answer_kept(loop, "cli:stream")
+
+
+@pytest.mark.asyncio
+async def test_stop_after_a_tool_ran_keeps_the_answer_before_the_restored_step(tmp_path: Path) -> None:
+    held = _HeldTool()
+    model = _Model([_ask("call_a"), _tool_step("call_q", "quick"), _tool_step("call_held", "held")])
+    loop = _model_loop(tmp_path, model)
+    loop.tools.register(held)
+    await _ask_then(loop, "tool")
+    await _answer_and_stop(loop, model, "tool")
+    session = _assert_answer_kept(loop, "cli:tool")
+    roles = [(m.get("role"), m.get("tool_call_id")) for m in session.messages]
+    assert roles.index(("tool", "call_a")) < roles.index(("tool", "call_held"))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_model_call_keeps_the_answer(tmp_path: Path) -> None:
+    model = _Model([_ask("call_a"), RuntimeError("invented provider failure")])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "fail")
+    await loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="fail", content=ANSWER), asyncio.Queue())
+    session = loop.sessions.get_or_create("cli:fail")
+    assert _ask_results(session, "call_a") == [ANSWER]
+    assert ask_state(session.ask_ledger, session_key=session.key)["waiting"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_finished_answering_turn_stores_the_answer_once(tmp_path: Path) -> None:
+    model = _Model([_ask("call_a"), _tool_step("call_q", "quick"), LLMResponse(content="done", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "once")
+    out = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="once", content=ANSWER, metadata={"webui_turn_id": "turn-answer"})
+    )
+    assert out is not None and out.content == "done"
+    loop.sessions.invalidate("cli:once")
+    session = loop.sessions.get_or_create("cli:once")
+    rows = [m for m in session.messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_a"]
+    assert [r["content"] for r in rows] == [ANSWER]
+    assert rows[0][ASK_ANSWER_TURN_ID_KEY] == "turn-answer"
+    assert "pending_user_turn" not in session.metadata
+    assert_strict_tool_pairing(model_request_copy(session.get_history()))
+    # The answering request carried the answer once, as the newest input.
+    assert [m.get("content") for m in model.requests[1] if m.get("tool_call_id") == "call_a"] == [ANSWER]
+    assert model.requests[1][-1].get("tool_call_id") == "call_a"
+
+
+@pytest.mark.asyncio
+async def test_a_second_reply_queued_behind_the_answer_is_not_a_second_answer(tmp_path: Path) -> None:
+    model = _Model(
+        [
+            _ask("call_a"),
+            LLMResponse(content="ok", finish_reason="stop"),
+            LLMResponse(content="done", finish_reason="stop"),
+        ]
+    )
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "queued")
+    pending: asyncio.Queue[InboundMessage] = asyncio.Queue()
+    pending.put_nowait(InboundMessage(channel="cli", sender_id="user", chat_id="queued", content="Green-invented-followup"))
+    await loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="queued", content=ANSWER), pending)
+    while not pending.empty():
+        await loop._dispatch_one(pending.get_nowait(), asyncio.Queue())
+    session = loop.sessions.get_or_create("cli:queued")
+    assert _ask_results(session, "call_a") == [ANSWER]
+    followups = [i for i, m in enumerate(session.messages) if m.get("role") == "user" and "Green-invented-followup" in _text(m)]
+    answer_at = next(i for i, m in enumerate(session.messages) if m.get("tool_call_id") == "call_a")
+    assert followups and followups[0] > answer_at
+    assert_strict_tool_pairing(model_request_copy(session.get_history()))
+
+
+_LOOP_GAPS: dict[str, list[dict[str, Any]]] = {
+    "plain_answer": [],
+    "reminder_between": [
+        {"role": "user", "content": "Scheduled cron job triggered: invented reminder", "_automation_turn": {"kind": "cron"}},
+        {"role": "assistant", "content": "Reminder handled."},
+    ],
+    "captionless_image_between": [
+        {"role": "user", "content": "", "media": ["/invented/picture.png"]},
+        {"role": "assistant", "content": "Nice picture."},
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", sorted(_LOOP_GAPS))
+async def test_requests_carry_the_answer_at_its_call(tmp_path: Path, shape: str) -> None:
+    """MIT-2369: well formed for strict providers, answering turn and the next."""
+    model = _Model(
+        [_ask("call_a"), LLMResponse(content="done", finish_reason="stop"), LLMResponse(content="more", finish_reason="stop")]
+    )
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "shape", gap=_LOOP_GAPS[shape])
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="shape", content=ANSWER))
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="shape", content="thanks"))
+    for request in model.requests[1:]:
+        assert_strict_tool_pairing(request[1:])
+        assert [m.get("content") for m in request if m.get("tool_call_id") == "call_a"] == [ANSWER]
+    assert model.requests[1][-1].get("tool_call_id") == "call_a"
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_then_the_answer_then_stop(tmp_path: Path) -> None:
+    held = _HeldTool()
+    model = _Model([_ask("call_a"), LLMResponse(content="reminded", finish_reason="stop"), _tool_step("call_held", "held")])
+    loop = _model_loop(tmp_path, model)
+    loop.tools.register(held)
+    await _ask_then(loop, "rem")
+    await loop._process_message(
+        InboundMessage(
+            channel="cli",
+            sender_id="cron",
+            chat_id="rem",
+            content="Reminder: invented plants",
+            metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+        )
+    )
+    await _answer_and_stop(loop, model, "rem")
+    _assert_answer_kept(loop, "cli:rem")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_answer_save_leaves_the_question_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MIT-2369: disk error at accept: the turn fails, nothing half-applied."""
+    model = _Model([_ask("call_a"), LLMResponse(content="done", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    key = "cli:diskfull"
+    await _ask_then(loop, "diskfull")
+    real_save = loop.sessions.save
+    failures: list[str] = []
+
+    def save(session: Session, **kwargs: Any) -> None:
+        tail = session.messages[-1] if session.messages else {}
+        if tail.get("tool_call_id") == "call_a" and not failures:
+            failures.append(session.key)
+            raise OSError("invented disk full")
+        real_save(session, **kwargs)
+
+    monkeypatch.setattr(loop.sessions, "save", save)
+    logged: list[str] = []
+    sink = logger.add(lambda message: logged.append(str(message)), level="DEBUG")
+    try:
+        await loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="diskfull", content=ANSWER), asyncio.Queue())
+    finally:
+        logger.remove(sink)
+    assert failures == [key]
+    assert len(model.requests) == 1  # the model never ran on the lost answer
+    assert not any(ANSWER in line for line in _own_logs(logged))
+    assert any("answer not stored" in line for line in logged)
+    session = loop.sessions.get_or_create(key)
+    assert _ask_results(session, "call_a") == []
+    assert "pending_user_turn" not in session.metadata
+    assert ask_state(session.ask_ledger, session_key=key)["waiting"]["call_id"] == "call_a"
+    # A second reply answers it.
+    out = await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="diskfull", content="Green"))
+    assert out is not None and out.content == "done"
+    assert _ask_results(loop.sessions.get_or_create(key), "call_a") == ["Green"]
+
+
+@pytest.mark.asyncio
+async def test_the_answer_text_is_never_logged_on_accept_or_stop(tmp_path: Path) -> None:
+    model = _Model([_ask("call_a"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    await _ask_then(loop, "logs")
+    logged: list[str] = []
+    sink = logger.add(lambda message: logged.append(str(message)), level="DEBUG")
+    try:
+        await _answer_and_stop(loop, model, "logs")
+    finally:
+        logger.remove(sink)
+    assert logged
+    assert not any(ANSWER in line for line in _own_logs(logged))
 
 
 @pytest.mark.asyncio
@@ -857,62 +1175,49 @@ def test_clearing_a_chat_empties_the_ledger_at_a_higher_rev(tmp_path: Path) -> N
     assert calls == ["websocket:cleared"]
 
 
-@pytest.mark.asyncio
-async def test_a_failing_ledger_write_does_not_fail_the_answering_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    loop = _loop(tmp_path, [_ask("call_a"), LLMResponse(content="done", finish_reason="stop")])
-    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="fail", content="go"))
-
-    def broken(_session: Any) -> bool:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(loop.sessions, "refresh_ask_ledger", broken)
-    out = await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="fail", content="Blue"))
-    assert out is not None and out.content == "done"
-    assert active_resume("cli:fail") is None
-    session = loop.sessions.get_or_create("cli:fail")
-    assert any(m.get("role") == "tool" and m.get("tool_call_id") == "call_a" for m in session.messages)
-
-
 # -- review fixes (MIT-2368) -------------------------------------------------
 
 
-def test_ending_an_answer_in_flight_keeps_the_recovery_checkpoint(tmp_path: Path) -> None:
-    """A resumed turn checkpoints, then fails before its save: the checkpoint survives.
+@pytest.mark.asyncio
+async def test_no_write_after_the_first_checkpoint_outdates_it(tmp_path: Path) -> None:
+    """An answering turn checkpoints; a restart then still trusts that checkpoint.
 
-    The real store methods, in the loop's order: accept the answer (build),
-    write a recovery checkpoint (run), fail, end the answer in flight
-    (``AgentLoop._end_ask_resume``), then load the session again.
+    The loader discards a sidecar checkpoint once the record is newer than it
+    (a lone header write would do that). The answer is stored by a full save
+    before the turn's first checkpoint, and nothing writes the record between
+    that checkpoint and the turn's end. Read from disk while the tool runs,
+    as a restart would, the checkpoint is accepted and the answer is there.
     """
-    from types import SimpleNamespace
-
-    manager = SessionManager(tmp_path)
-    key = "websocket:checkpoint"
-    session = manager.get_or_create(key)
-    session.add_message("user", "go")
-    session.messages.append(_asked("call_a", 0.1))
-    manager.save(session)
-
-    ask_ledger.mark_resume_active(key, "call_a", "turn-answer")
-    manager.refresh_ask_ledger(session)
-    session.metadata[RUNTIME_CHECKPOINT_KEY] = {
-        "phase": "awaiting_tools",
-        "assistant_message": {"role": "assistant", "content": "", "tool_calls": [_call("call_exec", "exec")]},
-        "completed_tool_results": [],
-        "pending_tool_calls": [_call("call_exec", "exec")],
-    }
-    manager.save_runtime_checkpoint(session)
-    checkpoint_path = manager._get_runtime_checkpoint_path(key)  # pyright: ignore[reportPrivateUsage]
-    assert checkpoint_path.is_file()
-
-    ctx = SimpleNamespace(ask_resume_marked=True, session=session, session_key=key)
-    AgentLoop._end_ask_resume(SimpleNamespace(sessions=manager), ctx)  # type: ignore[arg-type]
-
-    reloaded = SessionManager(tmp_path).get_or_create(key)
-    assert checkpoint_path.is_file()
-    assert isinstance(reloaded.metadata.get(RUNTIME_CHECKPOINT_KEY), dict)
-    assert reloaded.metadata[RUNTIME_CHECKPOINT_KEY]["phase"] == "awaiting_tools"
+    held = _HeldTool()
+    loop = _loop(
+        tmp_path,
+        [
+            _ask("call_a"),
+            LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCallRequest(id="call_held", name="held", arguments={})]),
+        ],
+    )
+    loop.tools.register(held)
+    key = "cli:checkpoint"
+    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="checkpoint", content="go"))
+    task = asyncio.create_task(
+        loop._dispatch_one(InboundMessage(channel="cli", sender_id="user", chat_id="checkpoint", content="Blue"), asyncio.Queue())
+    )
+    try:
+        await asyncio.wait_for(held.started.wait(), timeout=5)
+        restarted = SessionManager(loop.sessions.workspace).get_or_create(key)
+        checkpoint = restarted.metadata.get(RUNTIME_CHECKPOINT_KEY)
+        assert isinstance(checkpoint, dict) and checkpoint["phase"] == "awaiting_tools"
+        assert checkpoint.get("turn_had_write") is not True or checkpoint["pending_tool_calls"]
+        assert _ask_results(restarted, "call_a") == ["Blue"]
+        # What the next turn (or recovery) materializes from it.
+        assert restore_runtime_checkpoint(restarted)
+        assert_strict_tool_pairing(restarted.get_history())
+        assert ask_state(build_ask_ledger(restarted.messages, restarted.get_history()), session_key=None)["waiting"] is None
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        held.release.set()
 
 
 ODD_TIMESTAMPS: list[Any] = [
@@ -1005,83 +1310,6 @@ async def test_a_turn_survives_a_ledger_that_cannot_be_computed(
     assert out is not None and out.content == "done"
     session = loop.sessions.get_or_create("cli:nolg")
     assert [m.get("content") for m in session.messages if m.get("tool_call_id") == "call_a"] == ["Blue"]
-
-
-async def _registered_then(outcome: str, key: str) -> None:
-    ask_ledger.mark_resume_active(key, "call_a", "turn-x")
-    if outcome == "raise":
-        raise RuntimeError("turn failed")
-    await asyncio.Event().wait()  # until cancelled or collected
-
-
-def _waiting_state(key: str) -> str:
-    facts = build_ask_ledger([_user("go", 1), _asked("call_a", 0.5)], [_user("go", 1), _asked("call_a", 0.5)])
-    blob = ask_state(facts, session_key=key)
-    assert blob is not None
-    return _by_id(blob)["call_a"]["state"]
-
-
-@pytest.mark.asyncio
-async def test_in_flight_entry_dies_with_a_cancelled_task() -> None:
-    key = "websocket:cancelled"
-    task = asyncio.create_task(_registered_then("wait", key))
-    await asyncio.sleep(0)
-    assert active_resume(key) is not None
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert active_resume(key) is None
-    assert _waiting_state(key) == "waiting"
-
-
-@pytest.mark.asyncio
-async def test_in_flight_entry_dies_with_a_task_that_raises() -> None:
-    key = "websocket:raised"
-    task = asyncio.create_task(_registered_then("raise", key))
-    with pytest.raises(RuntimeError):
-        await task
-    assert active_resume(key) is None
-    assert _waiting_state(key) == "waiting"
-
-
-@pytest.mark.asyncio
-async def test_in_flight_entry_dies_with_a_collected_task() -> None:
-    import gc
-
-    key = "websocket:collected"
-    task = asyncio.create_task(_registered_then("wait", key))
-    await asyncio.sleep(0)
-    assert active_resume(key) is not None
-    # Nothing references the task any more: it is pending on a future only it
-    # holds, so the garbage collector destroys it without finishing it.
-    del task
-    for _ in range(3):
-        gc.collect()
-        await asyncio.sleep(0)
-    assert active_resume(key) is None
-    assert _waiting_state(key) == "waiting"
-
-
-@pytest.mark.asyncio
-async def test_answer_cleanup_runs_even_when_the_provenance_reset_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The ordering half of the fix: cleanup is not behind the provenance reset.
-
-    The entry is registered without an owner task here, so the liveness check
-    cannot clear it: only the turn's own cleanup can.
-    """
-    loop = _loop(tmp_path, [_ask("call_a"), LLMResponse(content="done", finish_reason="stop")])
-    await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="prov", content="go"))
-
-    def reset_raises(_token: Any) -> None:
-        raise ValueError("token was created in a different Context")
-
-    monkeypatch.setattr("nanobot.agent.loop.reset_turn_provenance", reset_raises)
-    monkeypatch.setattr(ask_ledger, "_current_task", lambda: None, raising=False)
-    with pytest.raises(ValueError):
-        await loop._process_message(InboundMessage(channel="cli", sender_id="user", chat_id="prov", content="Blue"))
-    assert active_resume("cli:prov") is None
 
 
 def test_reused_call_id_reports_the_latest_ask() -> None:

@@ -21,6 +21,7 @@ from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.channels.websocket.transport import TransportRequest
 from nanobot.session import ask_ledger
 from nanobot.session.ask_ledger import (
+    ASK_ANSWER_TURN_ID_KEY,
     ASK_LEDGER_RECORD_FIELD,
     ASK_USER_CALL_ID_OUTBOUND_META,
 )
@@ -451,7 +452,7 @@ async def test_question_text_is_never_logged(
         await _get(channel, _thread_path())
         await _get(channel, "/api/sessions")
         session = manager.get_or_create(KEY)
-        manager.refresh_ask_ledger(session)
+        manager.save(session)
         WebUISessionProjection(manager).hydration_events(KEY, CHAT)
     finally:
         logger.remove(sink)
@@ -527,26 +528,30 @@ async def test_reads_report_nothing_when_the_ledger_cannot_be_computed(
 
 
 @pytest.mark.asyncio
-async def test_history_read_sees_an_answer_in_flight(
+async def test_history_read_sees_an_accepted_answer(
     channel: WebSocketChannel, manager: SessionManager
 ) -> None:
-    """Accepting an answer writes no file; the read still reports it answered."""
+    """MIT-2369: accepting an answer is a full save; reads report it answered."""
     _seed(manager, KEY, asked_hours_ago=1)
     _seed_transcript()
     session = manager.get_or_create(KEY)
     file_rev = session.ask_ledger["rev"]
-    ask_ledger.mark_resume_active(KEY, "call_report", "turn-answer")
-    try:
-        manager.refresh_ask_ledger(session)
-        body = json.loads(bytes((await _get(channel, _thread_path())).body))
-        assert body["ask_state"]["waiting"] is None
-        assert body["ask_state"]["asks"][0]["state"] == "answered"
-        assert body["ask_state"]["asks"][0]["answered_turn_id"] == "turn-answer"
-        assert body["ask_state"]["rev"] > file_rev
-        listing = json.loads(bytes((await _get(channel, "/api/sessions")).body))
-        assert "pending_ask" not in _list_row(listing)
-    finally:
-        ask_ledger.clear_resume_active(KEY)
-    manager.refresh_ask_ledger(session)
+    session.messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_report",
+            "name": "ask_user",
+            "content": "invented answer",
+            ASK_ANSWER_TURN_ID_KEY: "turn-answer",
+            "timestamp": datetime.now().isoformat(),
+        }
+    )
+    manager.save(session)
+    manager.invalidate(KEY)
     body = json.loads(bytes((await _get(channel, _thread_path())).body))
-    assert body["ask_state"]["waiting"]["call_id"] == "call_report"
+    assert body["ask_state"]["waiting"] is None
+    assert body["ask_state"]["asks"][0]["state"] == "answered"
+    assert body["ask_state"]["asks"][0]["answered_turn_id"] == "turn-answer"
+    assert body["ask_state"]["rev"] > file_rev
+    listing = json.loads(bytes((await _get(channel, "/api/sessions")).body))
+    assert "pending_ask" not in _list_row(listing)
