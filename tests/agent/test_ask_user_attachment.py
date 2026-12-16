@@ -220,18 +220,24 @@ async def test_a_failed_answer_save_takes_back_the_image_too(tmp_path: Path, mon
     key = "cli:disk"
     await _ask_then(loop, "disk")
     real_save = loop.sessions.save
-    failures: list[str] = []
+    failed: list[tuple[Session, list[tuple[Any, Any]]]] = []
 
     def save(session: Session, **kwargs: Any) -> None:
-        if any(m.get("tool_call_id") == "call_a" for m in session.messages) and not failures:
-            failures.append(session.key)
+        if any(m.get("tool_call_id") == "call_a" for m in session.messages) and not failed:
+            # The session object the turn holds, and the rows it tried to store.
+            failed.append((session, [(m.get("role"), m.get("tool_call_id") or m.get("media")) for m in session.messages[-2:]]))
             raise OSError("invented disk full")
         real_save(session, **kwargs)
 
     monkeypatch.setattr(loop.sessions, "save", save)
     await loop._dispatch_one(_answer("disk", "This one", [picture]), asyncio.Queue())
 
-    assert failures == [key]
+    assert len(failed) == 1
+    original, tried = failed[0]
+    assert tried == [("tool", "call_a"), ("user", [picture])]
+    # Both rows are taken back from that same object, not only from disk.
+    assert not any(m.get("tool_call_id") == "call_a" or m.get("media") for m in original.messages)
+    assert original.messages[-1]["role"] == "assistant"  # the asking turn's tail
     for session in (loop.sessions.get_or_create(key), _reloaded(loop, key)):
         assert not any(m.get("media") for m in session.messages)
         assert ask_state(session.ask_ledger, session_key=key)["waiting"]["call_id"] == "call_a"
@@ -263,3 +269,133 @@ async def test_an_image_sent_while_the_answering_turn_runs_is_no_second_answer(t
     assert any(_image_paths(m) == [picture] for request in model.requests[1:] for m in request)
     assert not any(m.get("media") for m in session.messages)
     assert_strict_tool_pairing(model_request_copy(session.get_history()))
+
+
+# -- context trimming keeps the answer with its image (MIT-2377 review) ------
+
+_SIZES = {"Earlier invented question": 200, "go": 300, "Do not deploy; use the image": 300}
+_IMAGE_TOKENS = 500
+_CHAIN_SLACK = 150
+
+
+def _tokens(message: dict[str, Any]) -> int:
+    content = message.get("content")
+    if message.get("role") == "system":
+        return 0
+    if isinstance(content, list):
+        return _IMAGE_TOKENS if any(b.get("type") == "image_url" for b in content if isinstance(b, dict)) else 0
+    text = content if isinstance(content, str) else ""
+    return next((size for key, size in _SIZES.items() if text.startswith(key)), 0)
+
+
+def _near_budget(monkeypatch: pytest.MonkeyPatch, budget: int = 1000) -> None:
+    """Budget 1000; per-message estimates run a little higher than the request's.
+
+    The image row and the answer fit the trimming budget, the user message
+    that asked for the work does not; the whole group still fits the request.
+    """
+    from nanobot.agent import context_governance
+
+    monkeypatch.setattr(context_governance.ContextGovernor, "input_budget", staticmethod(lambda _config: budget))
+    monkeypatch.setattr(context_governance, "estimate_message_tokens", _tokens)
+    monkeypatch.setattr(
+        context_governance,
+        "estimate_prompt_tokens_chain",
+        lambda _provider, _model, messages, _tools: (max(0, sum(_tokens(m) for m in messages) - _CHAIN_SLACK), None),
+    )
+
+
+def _asked_and_answered(image: dict[str, Any]) -> list[dict[str, Any]]:
+    ask = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "ask_user", "arguments": "{}"}}],
+    }
+    return [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "Earlier invented question"},
+        {"role": "assistant", "content": "Earlier reply"},
+        {"role": "user", "content": "go"},
+        ask,
+        {"role": "tool", "tool_call_id": "call_a", "name": "ask_user", "content": "Do not deploy; use the image"},
+        image,
+    ]
+
+
+def _image_row() -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}
+
+
+def _config() -> Any:
+    from unittest.mock import MagicMock
+
+    from nanobot.agent.context_governance import ContextGovernanceConfig
+
+    return ContextGovernanceConfig(
+        provider=MagicMock(),
+        model="test-model",
+        tools=MagicMock(),
+        workspace=None,
+        session_key="cli:trim",
+        max_tool_result_chars=1000,
+        context_window_tokens=100_000,
+    )
+
+
+def test_fit_to_budget_keeps_the_answer_with_its_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nanobot.agent.context_governance import ContextGovernor
+
+    _near_budget(monkeypatch)
+    image = _image_row()
+    fitted = ContextGovernor().fit_to_budget(_config(), _asked_and_answered(image), tool_definitions=[])
+
+    # The older turn goes; the question, its answer and the image stay together.
+    assert [m.get("content") if isinstance(m.get("content"), str) else "<image>" for m in fitted] == [
+        "system",
+        "go",
+        "",
+        "Do not deploy; use the image",
+        "<image>",
+    ]
+    assert_strict_tool_pairing(fitted[1:])
+
+
+def test_fit_to_budget_never_sends_the_image_without_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nanobot.agent.context_governance import ContextGovernor, ContextWindowExceededError
+
+    _near_budget(monkeypatch, budget=900)  # the whole group no longer fits
+    with pytest.raises(ContextWindowExceededError):
+        ContextGovernor().fit_to_budget(_config(), _asked_and_answered(_image_row()), tool_definitions=[])
+
+
+@pytest.mark.asyncio
+async def test_a_tight_budget_keeps_the_answer_with_its_image_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _Model(
+        [
+            LLMResponse(content="Earlier reply", finish_reason="stop"),
+            _ask("call_a"),
+            LLMResponse(content="Understood.", finish_reason="stop"),
+        ]
+    )
+    loop = _model_loop(tmp_path, model)
+    picture = _picture(tmp_path, "trim.png")
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="trim", content="Earlier invented question")
+    )
+    await _ask_then(loop, "trim")
+    _near_budget(monkeypatch)
+    assert loop.context_window_tokens  # the default window: trimming is on
+
+    out = await loop._process_message(_answer("trim", "Do not deploy; use the image", [picture]))
+
+    assert out is not None and out.content == "Understood."
+    request = model.requests[-1]
+    texts = [m.get("content") for m in request if isinstance(m.get("content"), str)]
+    assert "Earlier invented question" not in texts  # the request was trimmed
+    assert "go" in texts
+    result, attached = _after_answer(request)
+    assert result["content"].startswith("Do not deploy; use the image")
+    assert _image_paths(attached) == [picture]
+    assert_strict_tool_pairing(request[1:])

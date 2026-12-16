@@ -36,6 +36,7 @@ from nanobot.runtime_context import (
     detach_runtime_context,
     reattach_runtime_context,
 )
+from nanobot.session.ask_ledger import ASK_USER_TOOL_NAME
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
@@ -1096,15 +1097,43 @@ class ContextGovernor:
         non_system: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         fallback = kept if kept else (non_system[-1:] if non_system else [])
-        kept = self._user_tail(kept) or self._user_tail(non_system, last=True) or fallback
+        # ``kept`` is a suffix of ``non_system``: turn starts are judged in
+        # the whole history, where each message's predecessor is known.
+        offset = len(non_system) - len(kept)
+        kept = (
+            self._user_tail(non_system, first=offset)
+            or self._user_tail(non_system, last=True)
+            or fallback
+        )
 
         start = find_legal_message_start(kept)
         return kept[start:] if start else kept
 
     @staticmethod
-    def _user_tail(messages: list[dict[str, Any]], *, last: bool = False) -> list[dict[str, Any]]:
-        indexes = range(len(messages) - 1, -1, -1) if last else range(len(messages))
+    def _user_tail(
+        messages: list[dict[str, Any]],
+        *,
+        first: int = 0,
+        last: bool = False,
+    ) -> list[dict[str, Any]]:
+        """``messages`` from its first (or last) turn start at or after ``first``.
+
+        A turn starts at a user message, except one that directly follows an
+        ``ask_user`` result: that is the answer's attachment (MIT-2377), or
+        input that joined the answering turn, and it belongs with the result
+        and its call the way a tool result belongs with its call. History
+        never starts there, so the answer is kept or dropped as a whole.
+        """
+        indexes = range(len(messages) - 1, first - 1, -1) if last else range(first, len(messages))
         for idx in indexes:
-            if messages[idx].get("role") == "user":
-                return messages[idx:]
+            if messages[idx].get("role") != "user":
+                continue
+            previous = messages[idx - 1] if idx > 0 else None
+            if (
+                previous is not None
+                and previous.get("role") == "tool"
+                and previous.get("name") == ASK_USER_TOOL_NAME
+            ):
+                continue
+            return messages[idx:]
         return []
