@@ -122,6 +122,8 @@ class Row:
     answer_held_at_arrival: bool = False
     # Session metadata at the time the reply is routed (MIT-2369).
     session_metadata: dict[str, Any] = field(default_factory=dict)
+    # Image paths sent with the reply (MIT-2377).
+    media: list[str] = field(default_factory=list)
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
@@ -264,6 +266,15 @@ ROWS: list[Row] = [
         "call_a",
     ),
     Row("blank_reply", [_user("go", 2), _ask_row(1, _call("call_a"))], None, content="   "),
+    Row(
+        # MIT-2377: a photo sent without a caption answers the question
+        # (recorded None on base 3e454634, when only text could answer).
+        "captionless_image_reply",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        content="",
+        media=["/invented/answer.png"],
+    ),
     Row(
         "system_turn",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
@@ -536,6 +547,7 @@ def _context(row: Row) -> SimpleNamespace:
         content=row.content,
         metadata=dict(row.metadata),
         input_role=row.input_role,
+        media=list(row.media),
     )
     return SimpleNamespace(
         kind=row.kind,

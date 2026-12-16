@@ -638,6 +638,22 @@ def _turn_typed_by_user(msg: InboundMessage) -> bool:
     return not ask_user_unanswerable(msg.metadata)
 
 
+def _ask_answer_content(text: str, image_count: int) -> str:
+    """Tool result of an ``ask_user`` answer: the reply, and a note for its images.
+
+    MIT-2377: the images go in the user message right after the result; the
+    note tells the model they belong to the answer.
+    """
+    if not image_count:
+        return text
+    note = (
+        "[The user attached an image to this answer; it is in the next message.]"
+        if image_count == 1
+        else f"[The user attached {image_count} images to this answer; they are in the next message.]"
+    )
+    return f"{text}\n\n{note}" if text.strip() else note
+
+
 def _reasoning_profile_messages(
     transcript_input: TranscriptInput | None,
     initial_messages: list[dict[str, Any]] | None,
@@ -1569,7 +1585,8 @@ class AgentLoop:
             or ctx.answer_held_at_arrival
         ):
             return None
-        if not ctx.msg.content.strip():
+        # MIT-2377: a photo sent without a caption is an answer too.
+        if not ctx.msg.content.strip() and not ctx.msg.media:
             return None
         # The one rule the ask ledger reports as ``waiting`` (MIT-2368/2369;
         # ``test_resume_detection_matches_ledger`` holds the two together).
@@ -3820,7 +3837,15 @@ class AgentLoop:
                 shared_room=False,
                 skill_reference_text=ctx.msg.content,
             )
-            ctx.initial_messages = [{"role": "system", "content": system_prompt}, *ctx.history]
+            history = list(ctx.history)
+            if ctx.msg.media and history and history[-1].get("role") == "user":
+                # MIT-2377: the answer's images, stored as the user message
+                # right after its result (``_accept_ask_user_answer``), go to
+                # the model as images; history replays them as breadcrumbs.
+                content = self.context.build_user_content("", image_paths=list(ctx.msg.media))
+                if isinstance(content, list):
+                    history[-1] = {**history[-1], "content": content}
+            ctx.initial_messages = [{"role": "system", "content": system_prompt}, *history]
         ctx.transcript_input = self._build_transcript_input(ctx)
 
 
@@ -3839,7 +3864,11 @@ class AgentLoop:
           this answer, so a Continue after a crash replays the transcript
           (which does) instead of resuming that state;
         * the requeue journal without this message, when it was a journaled
-          follow-up, so a restart does not deliver it again.
+          follow-up, so a restart does not deliver it again;
+        * the answer's images (MIT-2377), as a user message right after the
+          tool row: a tool result cannot carry images on every provider, and
+          the result must directly follow its call. The tool row says they
+          follow, so an answer that is only a photo is still an answer.
 
         A Stop, a crash or a failed model call after this keeps the answer,
         and the ledger reports the question ``answered`` from the transcript
@@ -3853,12 +3882,14 @@ class AgentLoop:
         ledger_before = session.ask_ledger
         provider_state_before = session.provider_state
         updated_at_before = session.updated_at
+        messages_before = len(session.messages)
         now = datetime.now()
+        images = list(ctx.msg.media or [])
         row: dict[str, Any] = {
             "role": "tool",
             "tool_call_id": call_id,
             "name": "ask_user",
-            "content": ctx.msg.content,
+            "content": _ask_answer_content(ctx.msg.content, len(images)),
             ASK_ANSWER_TURN_ID_KEY: ctx.effective_turn_id or ctx.turn_id,
             "timestamp": now.isoformat(),
         }
@@ -3866,6 +3897,10 @@ class AgentLoop:
         if source:
             row[ASK_ANSWER_SOURCE_KEY] = source
         session.messages.append(row)
+        if images:
+            session.messages.append(
+                {"role": "user", "content": "", "media": images, "timestamp": now.isoformat()}
+            )
         self._mark_pending_user_turn(session)
         followup_id = ctx.msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
         if isinstance(followup_id, str) and followup_id:
@@ -3875,7 +3910,7 @@ class AgentLoop:
         try:
             self.sessions.save(session)
         except Exception as exc:
-            session.messages.pop()
+            del session.messages[messages_before:]
             session.metadata.clear()
             session.metadata.update(metadata_before)
             session.ask_ledger = ledger_before
