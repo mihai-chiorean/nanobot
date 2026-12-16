@@ -611,6 +611,18 @@ class FallbackProvider(LLMProvider):
                 )
                 return fallback_response
 
+            if LLMProvider.is_model_unavailable_response(fallback_response):
+                # Same rule as for the primary: an inference gateway refusal
+                # from any candidate is final and is what the user sees.
+                logger.warning(
+                    "Fallback '{}' refused by the inference gateway; stopping the chain",
+                    fallback_model,
+                )
+                return replace(
+                    fallback_response,
+                    preserve_provider_state_on_error=preserve_primary_state,
+                )
+
             last_response = fallback_response
             logger.warning(
                 "Fallback '{}' also failed: {}",
@@ -676,6 +688,10 @@ class FallbackProvider(LLMProvider):
 
     @staticmethod
     def _should_fallback(response: LLMResponse) -> bool:
+        if LLMProvider.is_model_unavailable_response(response):
+            # The inference gateway already decided what this model id may
+            # route to; another configured model would hide that decision.
+            return False
         if LLMProvider.is_arrearage_response(response):
             return True
         status = response.error_status_code

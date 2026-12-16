@@ -54,6 +54,7 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.providers.conversation_state import ProviderConversationStateController
+from nanobot.providers.inference_gateway import model_unavailable_message
 from nanobot.runtime_release import release_id
 from nanobot.session.summary import SessionSummaryCheckpoint
 from nanobot.utils.helpers import (
@@ -1355,7 +1356,11 @@ class AgentRunner:
                     continue
 
                 if response.finish_reason == "error":
-                    if LLMProvider.is_arrearage_response(response):
+                    if LLMProvider.is_model_unavailable_response(response):
+                        final_content = model_unavailable_message(
+                            response.model_unavailable
+                        )
+                    elif LLMProvider.is_arrearage_response(response):
                         final_content = _ARREARAGE_ERROR_MESSAGE
                     else:
                         final_content = clean or spec.error_message or _DEFAULT_ERROR_MESSAGE

@@ -20,6 +20,7 @@ import json_repair
 from loguru import logger
 
 from nanobot.events import NO_EVENTS, EventSink, RetryStatusEvent, RetryWaitEvent
+from nanobot.providers.inference_gateway import MODEL_UNAVAILABLE, ModelUnavailable
 from nanobot.utils.helpers import sanitize_surrogates_deep
 
 if TYPE_CHECKING:
@@ -601,6 +602,12 @@ class LLMResponse:
     error_should_retry: bool | None = None
     # Set by FallbackProvider on a response that a fallback model produced.
     is_fallback: bool = field(default=False, repr=False)
+    # Inference gateway deployments only (``inferenceGateway`` provider flag):
+    # the backend model the gateway reports in ``X-Ziggy-Routed-Model``.
+    routed_model: str | None = field(default=None, repr=False)
+    # Inference gateway deployments only: details of a ``model_unavailable``
+    # refusal (error_kind == "model_unavailable").
+    model_unavailable: ModelUnavailable | None = field(default=None, repr=False)
 
     @property
     def has_tool_calls(self) -> bool:
@@ -1038,6 +1045,8 @@ class LLMProvider(ABC):
     @classmethod
     def is_transient_response(cls, response: LLMResponse) -> bool:
         """Prefer structured error metadata, fallback to text markers for legacy providers."""
+        if cls.is_model_unavailable_response(response):
+            return False
         if response.error_should_retry is not None:
             return bool(response.error_should_retry)
 
@@ -1053,6 +1062,15 @@ class LLMProvider(ABC):
             return True
 
         return cls._is_transient_error(response.content)
+
+    @staticmethod
+    def is_model_unavailable_response(response: LLMResponse) -> bool:
+        """True when an inference gateway refused because the model is not serving.
+
+        Only providers flagged as talking to an inference gateway set this
+        error kind, so other deployments never take this path.
+        """
+        return response.error_kind == MODEL_UNAVAILABLE
 
     @classmethod
     def is_arrearage_response(cls, response: LLMResponse) -> bool:
@@ -1750,6 +1768,8 @@ class LLMProvider(ABC):
     @classmethod
     def public_error_kind(cls, response: LLMResponse) -> str:
         """Return a stable public category without exposing provider details."""
+        if cls.is_model_unavailable_response(response):
+            return MODEL_UNAVAILABLE
         if cls.is_arrearage_response(response):
             return "billing"
         kind = (response.error_kind or "").strip().lower()
@@ -1838,6 +1858,11 @@ class LLMProvider(ABC):
                 identical_error_count = 1 if error_key else 0
 
             if not self.is_transient_response(response):
+                if self.is_model_unavailable_response(response):
+                    # The gateway named the model as paused or down: another
+                    # attempt, with or without images, cannot succeed.
+                    await _finish_retry_status("cleared", response)
+                    return response
                 stripped = self._strip_image_content(kw["messages"])
                 provider_context = kw.get("provider_context")
                 stripped_context: ProviderCallContext | None = None

@@ -22,20 +22,16 @@ from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
 from nanobot.config.schema import Base
 from nanobot.security.network import validate_resolved_url, validate_url_target
+from nanobot.utils.markdown_text import markdown_inline_literal
 
 DINGTALK_MAX_REMOTE_MEDIA_BYTES = 20 * 1024 * 1024
 DINGTALK_MAX_REMOTE_MEDIA_REDIRECTS = 3
-_DINGTALK_MARKDOWN_INLINE_SPECIALS = frozenset(r"\`*_{}[]()<>#+-.!|~")
 _DINGTALK_SENDER_NAME_MAX_CHARS = 80
 
 
 def _escape_markdown_sender_name(value: str) -> str:
     """Render an untrusted display name as one bounded Markdown-safe line."""
-    normalized = " ".join(value.split())[:_DINGTALK_SENDER_NAME_MAX_CHARS]
-    return "".join(
-        f"\\{char}" if char in _DINGTALK_MARKDOWN_INLINE_SPECIALS else char
-        for char in normalized
-    )
+    return markdown_inline_literal(value, _DINGTALK_SENDER_NAME_MAX_CHARS)
 
 DINGTALK_AVAILABLE = False
 AckMessage: Any = None
