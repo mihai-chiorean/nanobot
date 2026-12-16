@@ -9,6 +9,8 @@ running invented chats through the real serializers:
 * ``sessions_list``: ``GET /api/sessions`` (only ``key`` and ``pending_ask``
   of each row are kept; the other row fields are unchanged by MIT-2368),
 * ``webui_thread``: the ``ask_state`` of ``GET /api/sessions/<key>/webui-thread``,
+* ``history_message_with_ask_call_id``: a question's row in that history read
+  (events projection), carrying the live frame's ``ask_call_id`` (MIT-2369),
 * ``frames``: the ``ask_state`` frame, the ``turn_end`` copy (owner and room
   guest), the question's ``message`` frame, and reconnect hydration.
 
@@ -247,6 +249,22 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         session.last_archived = last_archived
         manager.save(session)
         append_transcript_object(key, {"event": "user", "chat_id": chat_id, "text": "invented", "turn_id": "turn-00", "created_at_ms": 1_893_456_000_000})
+    # MIT-2369: the question row as the live path stores it (the ``message``
+    # frame's fields, ``ask_call_id`` included), for the history read below.
+    append_transcript_object(
+        f"websocket:{CHAT_WAITING}",
+        {
+            "event": "message",
+            "chat_id": CHAT_WAITING,
+            "text": "Table for how many?\n\n1. Two\n2. Four",
+            "buttons": [["Two", "Four"]],
+            "button_prompt": "Table for how many?",
+            "ask_call_id": "call_waiting",
+            "turn_id": "turn-08",
+            "turn_phase": "answer",
+            "created_at_ms": 1_893_456_060_000,
+        },
+    )
     # The runtime stores an accepted answer with a full save before the
     # answering turn's model call (MIT-2369): the answer row and the pending
     # turn marker, the same save, after the others.
@@ -289,6 +307,12 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         chat_id: (await _get(channel, f"/api/sessions/websocket%3A{chat_id}/webui-thread"))["ask_state"]
         for chat_id in TRANSCRIPTS
     }
+    # The question's row in the history read (events projection), as a
+    # reload sees it: same ``ask_call_id`` as the live ``message`` frame.
+    thread_events = (
+        await _get(channel, f"/api/sessions/websocket%3A{CHAT_WAITING}/webui-thread?projection=events")
+    )["events"]
+    history_question_rows = [row for row in thread_events if row.get("event") == "message" and "ask_call_id" in row]
 
     # Frames, as the owner's connection and a room guest's receive them.
     await channel._dispatch_http(
@@ -383,6 +407,7 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         },
         "sessions_list": sessions_list,
         "webui_thread": webui_thread,
+        "history_message_with_ask_call_id": history_question_rows,
         "frames": {
             "message_with_ask_call_id": frame("message", "owner", CHAT_WAITING),
             "ask_state": frame("ask_state", "owner", CHAT_WAITING),

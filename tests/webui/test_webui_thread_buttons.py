@@ -285,3 +285,80 @@ async def test_rows_without_buttons_project_unchanged(harness: WebSocketChannel)
         "turn_phase": "answer",
         "text": "Hi there.",
     }
+
+
+# -- MIT-2369: ``ask_call_id`` rides the history row too --------------------
+
+
+def _seed_ask_turn_with_call_id(call_id: Any) -> None:
+    _seed_ask_turn(BUTTONS, PROMPT)  # an older question row, written without the id
+    append_transcript_object(SESSION_KEY, {"event": "user", "chat_id": CHAT, "text": "again",
+                                           "turn_id": "turn-ask-2", "turn_phase": "user",
+                                           "created_at_ms": T_END + 1_000})
+    append_transcript_object(SESSION_KEY, {"event": "message", "chat_id": CHAT, "text": FALLBACK_TEXT,
+                                           "turn_id": "turn-ask-2", "turn_phase": "answer",
+                                           "buttons": BUTTONS, "button_prompt": PROMPT,
+                                           "ask_call_id": call_id, "created_at_ms": T_END + 2_000})
+    append_transcript_object(SESSION_KEY, {"event": "turn_end", "chat_id": CHAT, "turn_id": "turn-ask-2",
+                                           "turn_phase": "complete", "created_at_ms": T_END + 3_000})
+
+
+@pytest.mark.asyncio
+async def test_events_projection_keeps_ask_call_id(harness: WebSocketChannel) -> None:
+    _seed_ask_turn_with_call_id("call_invented_1")
+    try:
+        body = await _get_thread(harness, "?projection=events")
+    finally:
+        await harness.stop()
+    older, newer = _answer_rows(body["events"])
+    assert "ask_call_id" not in older  # written without it: unchanged
+    assert newer["ask_call_id"] == "call_invented_1"
+    assert newer["buttons"] == BUTTONS
+
+
+@pytest.mark.asyncio
+async def test_legacy_messages_projection_keeps_ask_call_id(harness: WebSocketChannel) -> None:
+    _seed_ask_turn_with_call_id("call_invented_1")
+    try:
+        body = await _get_thread(harness)
+    finally:
+        await harness.stop()
+    older, newer = [m for m in body["messages"] if m.get("role") == "assistant" and m.get("kind") != "trace"]
+    assert "ask_call_id" not in older
+    assert newer["ask_call_id"] == "call_invented_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["", 7, ["call_x"], "c" * 257])
+async def test_a_malformed_ask_call_id_is_omitted(harness: WebSocketChannel, bad: Any) -> None:
+    _seed_ask_turn_with_call_id(bad)
+    try:
+        body = await _get_thread(harness, "?projection=events")
+    finally:
+        await harness.stop()
+    assert all("ask_call_id" not in row for row in _answer_rows(body["events"]))
+
+
+@pytest.mark.asyncio
+async def test_the_live_question_frame_stores_its_ask_call_id(harness: WebSocketChannel) -> None:
+    """The journal row the live path writes carries the frame's ``ask_call_id``."""
+    from nanobot.bus.events import OutboundMessage
+    from nanobot.session.ask_ledger import ASK_USER_CALL_ID_OUTBOUND_META
+
+    try:
+        await harness.send_projected_message(
+            OutboundMessage(
+                channel="websocket",
+                chat_id=CHAT,
+                content=PROMPT,
+                buttons=BUTTONS,
+                metadata={ASK_USER_CALL_ID_OUTBOUND_META: "call_invented_2", "webui_turn_id": "turn-live"},
+            ),
+            None,
+        )
+        body = await _get_thread(harness, "?projection=events")
+    finally:
+        await harness.stop()
+    (row,) = _answer_rows(body["events"])
+    assert row["ask_call_id"] == "call_invented_2"
+    assert row["button_prompt"] == PROMPT
