@@ -73,6 +73,11 @@ cron(action="remove", job_id="abc123")
 
 ## Confirmation
 
+When you confirm a reminder or a scheduled job, tell the user where it will be
+delivered and where to find it. Reminders are posted in this chat and listed
+under Reminders in Automations. Scheduled Work posts each run's result in the
+Inbox and Automations.
+
 For workflow intent, follow the workflow scheduling policy. Interview the user
 until material decisions are resolved and context confidence is at least 80.
 Ask the user before creating a schedule when the job is recurring, has material
