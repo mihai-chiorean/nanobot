@@ -34,6 +34,14 @@ from nanobot.providers.base import (
     resolve_stream_idle_timeout_s,
     tool_arguments_json_for_replay,
 )
+from nanobot.providers.inference_gateway import (
+    MODEL_UNAVAILABLE,
+    SCHEDULING_CLASS_HEADER,
+    SESSION_HEADER,
+    parse_model_unavailable,
+    routed_model_from_headers,
+    session_header_value,
+)
 from nanobot.providers.openai_responses import (
     ResponsesStreamCapture,
     build_responses_compaction_state,
@@ -534,9 +542,19 @@ class OpenAICompatProvider(LLMProvider):
         extra_query: dict[str, str] | None = None,
         proxy: str | None = None,
         provider_name: str = "openai",
+        inference_gateway: bool = False,
     ):
         super().__init__(api_key, api_base, provider_name=provider_name)
         self.default_model = default_model
+        # Deployment gate: this endpoint is an inference gateway (see
+        # nanobot.providers.inference_gateway). Off by default; with it off
+        # every request is exactly what it was before the gate existed.
+        self._inference_gateway = bool(inference_gateway)
+        if self._inference_gateway:
+            logger.info(
+                "Provider '{}' uses the inference gateway request profile",
+                provider_name,
+            )
         self.extra_headers = extra_headers or {}
         self._spec = spec
         self._extra_body = dict(extra_body or {})
@@ -952,18 +970,23 @@ class OpenAICompatProvider(LLMProvider):
         reasoning_effort: str | None,
         tool_choice: str | dict[str, Any] | None,
         extra_headers: dict[str, str] | None = None,
+        provider_context: ProviderCallContext | None = None,
     ) -> dict[str, Any]:
         model_name = model or self.default_model
         spec = self._spec
+        gateway = self._inference_gateway
         # A locally served Qwen on the Spark's vLLM exposes thinking through
         # the chat template (chat_template_kwargs), not the OpenAI wire
         # fields; it needs the per-request profile applied below, and the
         # scheduling-header branch at the end of this function recognises the
-        # same deployment.
-        local_qwen = (
-            "qwen" in model_name.lower()
-            and bool(spec and spec.name == "custom")
-            and _is_local_endpoint(spec, self.api_base)
+        # same deployment. An inference gateway serves the same backends, so
+        # a Qwen id behind it gets the same profile.
+        local_qwen = "qwen" in model_name.lower() and (
+            gateway
+            or (
+                bool(spec and spec.name == "custom")
+                and _is_local_endpoint(spec, self.api_base)
+            )
         )
 
         if spec and spec.supports_prompt_caching:
@@ -1062,7 +1085,7 @@ class OpenAICompatProvider(LLMProvider):
 
         if strip_effort:
             wire_effort = None
-        elif wire_effort and semantic_effort != "none" and not local_qwen:
+        elif wire_effort and semantic_effort != "none" and not (local_qwen or gateway):
             # The local Qwen deployment does not implement the OpenAI wire
             # reasoning_effort field; its thinking mode travels in the chat
             # template kwargs set by the profile below, so sending the wire
@@ -1161,6 +1184,26 @@ class OpenAICompatProvider(LLMProvider):
             extra_body["repetition_penalty"] = 1.0
             extra_body["chat_template_kwargs"] = chat_template_kwargs
             kwargs["extra_body"] = extra_body
+        elif gateway and reasoning_effort is not None:
+            # Any other id behind the inference gateway (auto, fast, code...):
+            # the turn's explicit thinking choice travels in the chat template
+            # kwargs, which the gateway maps onto each backend. With no effort
+            # set, nothing is sent and the gateway applies the model's default.
+            gateway_extra = cast(dict[str, Any], kwargs.get("extra_body") or {})
+            gateway_body: dict[str, Any] = dict(gateway_extra)
+            gateway_ctk: object = gateway_extra.get("chat_template_kwargs")
+            gateway_template: dict[str, Any] = (
+                dict(cast(dict[str, Any], gateway_ctk))
+                if isinstance(gateway_ctk, dict)
+                else {}
+            )
+            gateway_template["enable_thinking"] = semantic_effort not in (
+                None,
+                "none",
+                "minimal",
+            )
+            gateway_body["chat_template_kwargs"] = gateway_template
+            kwargs["extra_body"] = gateway_body
 
         # Ziggy: the admission gateway in front of the local vLLM caps
         # background concurrency separately from foreground chat. It reads the
@@ -1171,9 +1214,15 @@ class OpenAICompatProvider(LLMProvider):
         # Anthropic, OpenAI, or any other upstream. Same deployment gate as the
         # profile above: the custom spec's _request_model_name is identity, so
         # the flag matches this branch's original condition exactly.
-        if local_qwen:
+        if local_qwen or gateway:
             headers = dict(extra_headers or {})
-            headers["X-Ziggy-Scheduling-Class"] = current_scheduling_class()
+            headers[SCHEDULING_CLASS_HEADER] = current_scheduling_class()
+            extra_headers = headers
+        if gateway and provider_context is not None and provider_context.session_id:
+            # Keeps one conversation on one backend. Only a hash leaves the
+            # runtime, never the session key itself.
+            headers = dict(extra_headers or {})
+            headers[SESSION_HEADER] = session_header_value(provider_context.session_id)
             extra_headers = headers
 
         if extra_headers:
@@ -1972,11 +2021,26 @@ class OpenAICompatProvider(LLMProvider):
         }
 
     @staticmethod
+    def _gateway_error_payload(e: Exception) -> Any:
+        payload = getattr(e, "body", None)
+        if payload is not None:
+            return payload
+        response = getattr(e, "response", None)
+        response_json = getattr(response, "json", None)
+        if callable(response_json):
+            try:
+                return response_json()
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
     def _handle_error(
         e: Exception,
         *,
         spec: ProviderSpec | None = None,
         api_base: str | None = None,
+        inference_gateway: bool = False,
     ) -> LLMResponse:
         body = (
             getattr(e, "doc", None)
@@ -1998,12 +2062,24 @@ class OpenAICompatProvider(LLMProvider):
         retry_after = LLMProvider._extract_retry_after_from_headers(getattr(response, "headers", None))
         if retry_after is None:
             retry_after = LLMProvider._extract_retry_after(msg)
-        return LLMResponse(
+        result = LLMResponse(
             content=msg,
             finish_reason="error",
             retry_after=retry_after,
             **OpenAICompatProvider._extract_error_metadata(e),
         )
+        if inference_gateway:
+            unavailable = parse_model_unavailable(
+                OpenAICompatProvider._gateway_error_payload(e)
+            )
+            if unavailable is not None:
+                # Paused or down at the gateway: final for this turn. No
+                # retry, no fallback model (see LLMProvider and
+                # FallbackProvider), and the runner shows a plain sentence.
+                result.error_kind = MODEL_UNAVAILABLE
+                result.error_should_retry = False
+                result.model_unavailable = unavailable
+        return result
 
     # ------------------------------------------------------------------
     # Public API
@@ -2081,14 +2157,30 @@ class OpenAICompatProvider(LLMProvider):
                 messages, tools, model, max_tokens, temperature,
                 reasoning_effort, tool_choice,
                 extra_headers=affinity,
+                provider_context=provider_context,
             )
+            if self._inference_gateway:
+                # The raw form exposes the response headers; it is only used
+                # behind the gateway so other requests stay unchanged.
+                raw_response = cast(
+                    Any,
+                    await client.chat.completions.with_raw_response.create(**kwargs),
+                )
+                result = self._parse(raw_response.parse())
+                result.routed_model = routed_model_from_headers(raw_response.headers)
+                return result
             chat_raw = cast(
                 Any,
                 await client.chat.completions.create(**kwargs),
             )
             return self._parse(chat_raw)
         except Exception as e:
-            return self._handle_error(e, spec=self._spec, api_base=self.api_base)
+            return self._handle_error(
+                e,
+                spec=self._spec,
+                api_base=self.api_base,
+                inference_gateway=self._inference_gateway,
+            )
 
     async def chat_stream(
         self,
@@ -2192,6 +2284,7 @@ class OpenAICompatProvider(LLMProvider):
                 messages, tools, model, max_tokens, temperature,
                 reasoning_effort, tool_choice,
                 extra_headers=affinity,
+                provider_context=provider_context,
             )
             if self._spec and self._spec.name == "zhipu" and tools and on_tool_call_delta:
                 # Z.AI/GLM keeps streaming tool-call arguments behind an
@@ -2265,7 +2358,12 @@ class OpenAICompatProvider(LLMProvider):
                             })
             if not completed:
                 raise ConnectionError("Model stream ended before a finish reason was received")
-            return self._parse_chunks(chunks)
+            result = self._parse_chunks(chunks)
+            if self._inference_gateway:
+                result.routed_model = routed_model_from_headers(
+                    getattr(getattr(chat_stream, "response", None), "headers", None)
+                )
+            return result
         except asyncio.TimeoutError:
             return LLMResponse(
                 content=(
@@ -2276,7 +2374,12 @@ class OpenAICompatProvider(LLMProvider):
                 error_kind="timeout",
             )
         except Exception as e:
-            return self._handle_error(e, spec=self._spec, api_base=self.api_base)
+            return self._handle_error(
+                e,
+                spec=self._spec,
+                api_base=self.api_base,
+                inference_gateway=self._inference_gateway,
+            )
 
     def get_default_model(self) -> str:
         return self.default_model

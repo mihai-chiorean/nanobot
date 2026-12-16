@@ -234,6 +234,7 @@ def _make_provider_core(
             extra_query=p.extra_query if p else None,
             proxy=p.proxy if p else None,
             provider_name=provider_name,
+            inference_gateway=bool(p and p.inference_gateway),
         )
 
     provider.generation = preset.to_generation_settings()
@@ -345,6 +346,7 @@ def provider_signature(
             fallback.context_window_tokens,
             getattr(fp, "proxy", None) if fp else None,
             fp.thinking_style if fp else None,
+            bool(fp and fp.inference_gateway),
         )
 
     provider_name = config.get_provider_name(resolved.model, preset=resolved)
@@ -366,6 +368,7 @@ def provider_signature(
         resolved.context_window_tokens,
         getattr(p, "proxy", None) if p else None,
         p.thinking_style if p else None,
+        bool(p and p.inference_gateway),
         tuple(_fallback_signature(fallback) for fallback in fallback_presets),
     )
 
