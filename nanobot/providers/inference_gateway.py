@@ -1,8 +1,8 @@
 """Request and response details for a deployment behind an inference gateway.
 
 Some deployments put an inference gateway between the runtime and the model
-servers. The gateway exposes model ids (for example ``auto``, ``fast`` or
-``code``), routes each request to a backend, may pause a model, and reports
+servers. The gateway exposes model ids (for example ``code``, ``fast`` or
+``vision``), routes each request to a backend, may pause a model, and reports
 where a request went. A provider is told it talks to such a gateway by the
 ``inferenceGateway`` flag on its provider config; with the flag off none of
 this is used and requests are unchanged.
@@ -12,11 +12,14 @@ What the runtime adds with the flag on:
 * ``X-Ziggy-Session``: sha256 hex of the session key, so the gateway can keep
   one conversation on one backend. The raw key is never sent.
 * ``X-Ziggy-Scheduling-Class``: ``foreground`` or ``background``.
-* For the gateway's virtual model names only (``auto``, ``fast``, ``code``):
-  ``chat_template_kwargs.enable_thinking`` when the turn sets a reasoning
-  effort, and no wire ``reasoning_effort`` field; with no effort the gateway
-  applies the model's own default. Every other id keeps the exact body it
-  gets with the flag off at the same base URL.
+* ``chat_template_kwargs.enable_thinking`` when the turn sets a reasoning
+  effort and the gateway's model list (``nanobot.providers.gateway_models``)
+  says the requested id supports thinking, and no wire ``reasoning_effort``
+  field; with no effort the gateway applies the model's own default. An id
+  the list marks as not supporting thinking gets neither field. When the list
+  is not available yet, or does not name the id, the virtual names in
+  ``GATEWAY_VIRTUAL_MODEL_IDS`` get the flag and every other id keeps the
+  exact body it gets with the flag off at the same base URL.
 
 What the runtime reads back:
 
@@ -25,6 +28,9 @@ What the runtime reads back:
   the requested model is paused or down. It is not retried and does not go to
   fallback models; the user gets a plain sentence built from the gateway's
   human ``status_reason``.
+* A ``prompt_too_long`` error body (HTTP 413): the prompt is over the
+  model's prompt limit. Parsed by ``parse_prompt_too_long``; nothing acts on
+  it yet.
 
 Every field the gateway sends is optional here and parsed tolerantly: an
 unknown ``status`` value, a missing field or a wrong type never raises.
@@ -44,11 +50,15 @@ SESSION_HEADER = "X-Ziggy-Session"
 ROUTED_MODEL_HEADER = "X-Ziggy-Routed-Model"
 SCHEDULING_CLASS_HEADER = "X-Ziggy-Scheduling-Class"
 
-GATEWAY_VIRTUAL_MODEL_IDS = frozenset({"auto", "fast", "code"})
-"""Gateway model names that resolve to a backend at the gateway."""
+GATEWAY_VIRTUAL_MODEL_IDS = frozenset({"fast", "code", "vision"})
+"""Gateway virtual names that take the thinking flag when the model list
+cannot say (not fetched yet, or the id is not in it)."""
 
 MODEL_UNAVAILABLE = "model_unavailable"
 """Error code in the gateway body, and the error kind the runtime reports."""
+
+PROMPT_TOO_LONG = "prompt_too_long"
+"""Error code in the gateway's 413 body."""
 
 _MAX_FIELD_CHARS = 200
 
@@ -130,6 +140,45 @@ def parse_model_unavailable(payload: object) -> ModelUnavailable | None:
         status=_clean_text(error.get("status")),
         status_reason=_clean_text(error.get("status_reason")),
         status_until=_clean_text(error.get("status_until")),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTooLong:
+    """The gateway refused a prompt longer than the model accepts.
+
+    ``max_prompt_tokens`` is the model's limit and ``prompt_tokens`` the
+    backend's own count of the refused prompt, in the same tokenizer, so the
+    two compare directly. Either is None when missing or not a positive int.
+    """
+
+    model: str | None = None
+    max_prompt_tokens: int | None = None
+    prompt_tokens: int | None = None
+
+
+def _token_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def parse_prompt_too_long(payload: object) -> PromptTooLong | None:
+    """Return the details of a ``prompt_too_long`` error body, else ``None``.
+
+    Accepts the full body (``{"error": {...}}``) or the inner error object;
+    an older string ``error`` value is not this error.
+    """
+    error = _error_object(payload)
+    if error is None:
+        return None
+    code = error.get("code")
+    if not isinstance(code, str) or code.strip().lower() != PROMPT_TOO_LONG:
+        return None
+    return PromptTooLong(
+        model=_clean_text(error.get("model")),
+        max_prompt_tokens=_token_count(error.get("max_prompt_tokens")),
+        prompt_tokens=_token_count(error.get("prompt_tokens")),
     )
 
 

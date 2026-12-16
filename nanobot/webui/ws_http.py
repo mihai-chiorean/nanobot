@@ -102,6 +102,7 @@ from nanobot.webui.http_utils import (
 )
 from nanobot.webui.ingress_policy import WebUIIngressPolicy
 from nanobot.webui.media_gateway import WebUIMediaGateway
+from nanobot.webui.models_api import MODELS_PATH, encode_models_payload, models_payload
 from nanobot.webui.native_folder_picker import (
     NativeFolderPickerError,
     native_folder_picker_available,
@@ -276,6 +277,7 @@ if TYPE_CHECKING:
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.websocket.runtime import WebSocketConfig
     from nanobot.cron.service import CronService
+    from nanobot.providers.gateway_models import GatewayModelsClient
     from nanobot.triggers.local_store import LocalTriggerStore
     from nanobot.webui.settings_services import WebUISettingsServices
 
@@ -397,9 +399,13 @@ class GatewayHTTPHandler:
         recovery_action: (
             Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None
         ) = None,
+        gateway_models: Callable[[], GatewayModelsClient | None] | None = None,
         log: Any = logger,
     ) -> None:
         self.config = config
+        # The active provider's inference-gateway model list, or None when it
+        # has no ``inferenceGateway`` flag (then /api/webui/models is 404).
+        self.gateway_models = gateway_models
         self.session_manager = session_manager
         self.static_dist_path = static_dist_path
         self.runtime_model_name = runtime_model_name
@@ -519,6 +525,9 @@ class GatewayHTTPHandler:
                 # Exact path, POST only. Any other method on this path falls
                 # through to the WS-mutation gate below and keeps its 405.
                 response = self._handle_owner_http_automation_delete(request)
+                return response
+            if got == MODELS_PATH:
+                response = await self._handle_owner_http_models(request)
                 return response
             if got == "/api/settings/update":
                 # Plain-HTTP owner route (MIT-1431). The WebUI settings editor
@@ -658,6 +667,42 @@ class GatewayHTTPHandler:
         if result == "protected":
             return _http_error(403, "system automation is protected")
         return _http_json_response({"deleted": True, "id": job_id})
+
+    async def _handle_owner_http_models(self, request: WsRequest) -> Response:
+        """Owner-bearer ``GET /api/webui/models``: the gateway's model list.
+
+        Same gate as ``_handle_owner_http_automation_delete``: the owner API
+        token itself (``tokens.check_api_token``), never the trusted-proxy
+        shortcut, so a proxied room guest or a room credential gets 401.
+        Answers 404 when the active provider is not an inference gateway (the
+        app then hides its model picker), and never 5xx because of the
+        gateway: an unreachable gateway yields the last good list
+        (``source: "cached"``) or an empty one (``source: "unavailable"``).
+        ``If-None-Match`` matching the current ETag answers 304 with no body.
+        See ``nanobot.webui.models_api`` for the payload.
+        """
+        if getattr(request, "method", "GET") != "GET":
+            return _http_error(405, "Method Not Allowed")
+        if not self.tokens.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        resolve = self.gateway_models
+        client = resolve() if resolve is not None else None
+        if client is None:
+            return _http_error(404, "API route not found")
+        try:
+            result = await client.get()
+        except Exception as exc:  # the client never raises; belt and braces
+            self._log.warning("model list route: {}", type(exc).__name__)
+            result = client.snapshot()
+        body, etag = encode_models_payload(models_payload(result))
+        headers = [("ETag", etag), ("Cache-Control", "no-cache")]
+        if _etag_matches(_case_insensitive_header(request.headers, "If-None-Match"), etag):
+            return _http_response(b"", status=304, extra_headers=headers)
+        return _http_response(
+            body,
+            content_type="application/json; charset=utf-8",
+            extra_headers=headers,
+        )
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if self.settings_routes.is_mutation_path(path):

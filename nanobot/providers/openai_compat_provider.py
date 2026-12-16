@@ -34,6 +34,7 @@ from nanobot.providers.base import (
     resolve_stream_idle_timeout_s,
     tool_arguments_json_for_replay,
 )
+from nanobot.providers.gateway_models import GatewayModelsClient, gateway_models_client
 from nanobot.providers.inference_gateway import (
     GATEWAY_VIRTUAL_MODEL_IDS,
     MODEL_UNAVAILABLE,
@@ -579,6 +580,20 @@ class OpenAICompatProvider(LLMProvider):
             self._default_headers["x-opencode-session"] = uuid.uuid4().hex
         self._api_key_for_client = api_key or "no-key"
         self._is_local = _is_local_endpoint(spec, effective_base)
+        # The gateway's model list, shared with every provider and the WebUI
+        # route that use the same gateway and key. Requests read its cache
+        # only; it is filled by the route and the runtime's background
+        # refresher, never from a model request.
+        self._gateway_models: GatewayModelsClient | None = (
+            gateway_models_client(
+                effective_base,
+                api_key,
+                proxy=self._proxy,
+                local=self._is_local,
+            )
+            if self._inference_gateway
+            else None
+        )
 
         # Lazy-init: the OpenAI client and its httpx transport are expensive
         # to create (~700 ms on Windows). Defer until first use.
@@ -589,6 +604,34 @@ class OpenAICompatProvider(LLMProvider):
         # probe again after _RESPONSES_PROBE_INTERVAL_S seconds.
         self._responses_failures: dict[str, int] = {}
         self._responses_tripped_at: dict[str, float] = {}
+
+    @property
+    def gateway_models(self) -> GatewayModelsClient | None:
+        """The gateway's model-list client; None without ``inferenceGateway``."""
+        return self._gateway_models
+
+    def _gateway_thinking_mode(self, model_name: str) -> str | None:
+        """How the thinking choice travels for ``model_name`` behind the gateway.
+
+        ``"flag"``: as ``chat_template_kwargs.enable_thinking``, never as the
+        wire ``reasoning_effort``. ``"omit"``: the gateway's list says this id
+        cannot think, so neither is sent. ``None``: the id is not one the
+        gateway manages as far as the runtime knows, and its body is exactly
+        the one it gets with the flag off.
+
+        Reads the cached list only (no network call): with no list yet, or an
+        id the list does not name, the virtual names in
+        ``GATEWAY_VIRTUAL_MODEL_IDS`` keep the flag.
+        """
+        if not self._inference_gateway:
+            return None
+        models = self._gateway_models
+        supported = models.thinking_supported(model_name) if models is not None else None
+        if supported is True:
+            return "flag"
+        if supported is False:
+            return "omit"
+        return "flag" if model_name.lower() in GATEWAY_VIRTUAL_MODEL_IDS else None
 
     def _build_client(self) -> None:
         """Create the OpenAI client using the current module-level AsyncOpenAI."""
@@ -982,7 +1025,7 @@ class OpenAICompatProvider(LLMProvider):
         # scheduling-header branch at the end of this function recognises the
         # same deployment. The inference-gateway flag does not change this:
         # whatever body an id gets at a base URL with the flag off, it gets
-        # with the flag on (only the gateway's virtual names differ, below).
+        # with the flag on (only ids the gateway manages differ, below).
         local_qwen = (
             "qwen" in model_name.lower()
             and bool(spec and spec.name == "custom")
@@ -995,9 +1038,11 @@ class OpenAICompatProvider(LLMProvider):
                 messages, tools = self._apply_cache_control(messages, tools)
 
         model_name = self._request_model_name(model_name)
-        # The gateway's virtual model names take thinking through the chat
-        # template kwargs; every other id keeps its body exactly.
-        gateway_virtual = gateway and model_name.lower() in GATEWAY_VIRTUAL_MODEL_IDS
+        # Ids the gateway lists take thinking through the chat template kwargs
+        # (or not at all, when the list says they cannot think); every other
+        # id keeps its body exactly. See _gateway_thinking_mode.
+        gateway_thinking = self._gateway_thinking_mode(model_name) if gateway else None
+        gateway_managed = gateway_thinking is not None
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -1088,7 +1133,7 @@ class OpenAICompatProvider(LLMProvider):
 
         if strip_effort:
             wire_effort = None
-        elif wire_effort and semantic_effort != "none" and not (local_qwen or gateway_virtual):
+        elif wire_effort and semantic_effort != "none" and not (local_qwen or gateway_managed):
             # The local Qwen deployment does not implement the OpenAI wire
             # reasoning_effort field; its thinking mode travels in the chat
             # template kwargs set by the profile below, so sending the wire
@@ -1187,9 +1232,9 @@ class OpenAICompatProvider(LLMProvider):
             extra_body["repetition_penalty"] = 1.0
             extra_body["chat_template_kwargs"] = chat_template_kwargs
             kwargs["extra_body"] = extra_body
-        elif gateway_virtual and reasoning_effort is not None:
-            # A virtual name behind the inference gateway (auto, fast, code):
-            # the turn's explicit thinking choice travels in the chat template
+        elif gateway_thinking == "flag" and reasoning_effort is not None:
+            # An id the inference gateway manages and that can think: the
+            # turn's explicit thinking choice travels in the chat template
             # kwargs, which the gateway maps onto each backend. With no effort
             # set, nothing is sent and the gateway applies the model's default.
             gateway_extra = cast(dict[str, Any], kwargs.get("extra_body") or {})
