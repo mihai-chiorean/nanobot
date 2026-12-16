@@ -927,49 +927,89 @@ class ContextGovernor:
         return updated
 
     @staticmethod
+    def _declared_tool_calls(message: dict[str, Any]) -> list[tuple[str, str]]:
+        """``(id, name)`` of an assistant message's tool calls that carry an id."""
+        if message.get("role") != "assistant":
+            return []
+        calls: list[tuple[str, str]] = []
+        for tc in cast(list[Any], message.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            tool_call = cast(dict[str, Any], tc)
+            if not tool_call.get("id"):
+                continue
+            name = ""
+            func = tool_call.get("function")
+            if isinstance(func, dict):
+                raw_name = cast(dict[str, Any], func).get("name", "")
+                name = raw_name if isinstance(raw_name, str) else str(raw_name)
+            calls.append((str(tool_call["id"]), name))
+        return calls
+
+    @classmethod
     def backfill_missing_tool_results(
+        cls,
         messages: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Insert synthetic error results for assistant tool_calls with missing tool outputs."""
-        declared: list[tuple[int, str, str]] = []
-        fulfilled: set[str] = set()
-        for idx, msg in enumerate(messages):
-            role = msg.get("role")
-            if role == "assistant":
-                for tc in cast(list[Any], msg.get("tool_calls") or []):
-                    if isinstance(tc, dict):
-                        name = ""
-                        tool_call = cast(dict[str, Any], tc)
-                        if tool_call.get("id"):
-                            func = tool_call.get("function")
-                            if isinstance(func, dict):
-                                func_data = cast(dict[str, Any], func)
-                                raw_name = func_data.get("name", "")
-                                name = raw_name if isinstance(raw_name, str) else str(raw_name)
-                            declared.append((idx, str(tool_call["id"]), name))
-            elif role == "tool":
-                tid = msg.get("tool_call_id")
-                if tid:
-                    fulfilled.add(str(tid))
+        """Give every assistant tool call one result directly after it.
 
-        missing = [(ai, cid, name) for ai, cid, name in declared if cid not in fulfilled]
-        if not missing:
-            return messages
-
+        A call whose result is recorded further down the transcript keeps that
+        real result: in this model-facing copy the calling assistant message
+        and the results already after it move down to sit just before it. That
+        is the shape of an ``ask_user`` answer that arrived after other turns
+        ran (a reminder, a captionless image; MIT-2369); the answer stays the
+        newest input the model reads. A call with no result anywhere gets a
+        synthetic error result. The stored transcript is never reordered.
+        """
         updated = list(messages)
-        offset = 0
-        for assistant_idx, call_id, name in missing:
-            insert_at = assistant_idx + 1 + offset
-            while insert_at < len(updated) and updated[insert_at].get("role") == "tool":
-                insert_at += 1
-            updated.insert(insert_at, {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "name": name,
-                "content": BACKFILL_CONTENT,
-            })
-            offset += 1
-        return updated
+        changed = False
+        index = 0
+        while index < len(updated):
+            calls = cls._declared_tool_calls(updated[index])
+            if not calls:
+                index += 1
+                continue
+            end = index + 1
+            present: set[str] = set()
+            while end < len(updated) and updated[end].get("role") == "tool":
+                tid = updated[end].get("tool_call_id")
+                if tid:
+                    present.add(str(tid))
+                end += 1
+            missing = [(call_id, name) for call_id, name in calls if call_id not in present]
+            if not missing:
+                index = end
+                continue
+            changed = True
+            wanted = {call_id for call_id, _ in missing}
+            later: int | None = None
+            for position in range(end, len(updated)):
+                candidate = updated[position]
+                if candidate.get("role") == "tool" and str(candidate.get("tool_call_id") or "") in wanted:
+                    later = position
+                    break
+                # A newer call reusing an id owns any result that follows it.
+                wanted -= {call_id for call_id, _ in cls._declared_tool_calls(candidate)}
+                if not wanted:
+                    break
+            if later is not None:
+                block = updated[index:end]
+                del updated[index:end]
+                later -= len(block)
+                updated[later:later] = block
+                # Re-examine the moved call: its result now follows it.
+                index = later
+                continue
+            for call_id, name in missing:
+                updated.insert(end, {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": BACKFILL_CONTENT,
+                })
+                end += 1
+            index = end
+        return updated if changed else messages
 
     def apply_tool_result_budget(
         self,
