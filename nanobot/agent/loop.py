@@ -46,11 +46,9 @@ from nanobot.agent.skills import skill_file_sha
 from nanobot.agent.subagent import SubagentManager
 from nanobot.agent.tools.ask import (
     ask_user_call_id_from_messages,
-    ask_user_call_is_expired,
     ask_user_options_from_messages,
     ask_user_outbound,
-    ask_user_tool_result_messages,
-    pending_ask_user_id,
+    ask_user_unanswerable,
 )
 from nanobot.agent.tools.audit import AuditLogger
 from nanobot.agent.tools.context import (
@@ -134,10 +132,12 @@ from nanobot.security.workspace_access import (
 )
 from nanobot.session import turn_continuation
 from nanobot.session.ask_ledger import (
+    ASK_ANSWER_HELD_INBOUND_META,
+    ASK_ANSWER_SOURCE_KEY,
     ASK_ANSWER_TURN_ID_KEY,
     ASK_USER_CALL_ID_OUTBOUND_META,
-    clear_resume_active,
-    mark_resume_active,
+    answer_held,
+    ask_answer_target,
 )
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
@@ -192,6 +192,14 @@ _SUBAGENT_PROVIDER_TASK_META = "subagent_provider_task_id"
 _SUBAGENT_TERMINAL_WAIT_SECONDS = 300.0
 # MIT-1811: cadence of AgentLoop.wait_idle during the gateway shutdown drain.
 _SHUTDOWN_IDLE_POLL_SECONDS = 0.5
+
+
+class AskAnswerNotSavedError(RuntimeError):
+    """MIT-2369: an accepted ``ask_user`` answer could not be stored.
+
+    The turn fails before the model runs and the question stays waiting.
+    Carries only the session key: never the answer.
+    """
 
 
 class TurnKind(Enum):
@@ -303,12 +311,15 @@ class TurnContext:
     history: list[dict[str, Any]] = field(default_factory=list)
     transcript_input: TranscriptInput | None = None
     # Set when this user turn answers a parked ``ask_user`` question: the id
-    # of the pending tool call plus the transcript that injects the answer as
-    # its tool result instead of a fresh user message.
+    # of the pending tool call. The answer is stored as that call's tool
+    # result before the model runs (MIT-2369), never as a fresh user message.
     ask_user_resume_id: str | None = None
-    # MIT-2368: set while this turn's accepted answer is registered as in
-    # flight (``ask_ledger.mark_resume_active``); cleared when the turn ends.
-    ask_resume_marked: bool = False
+    # Whether a reply was held back from answering when this message arrived
+    # (``ask_ledger.answer_held``: a turn or a recovery decision was pending).
+    # Read before this turn closes anything an interruption left behind, so
+    # the runtime routes the reply by the same state the ask ledger reported
+    # then (MIT-2369).
+    answer_held_at_arrival: bool = False
     initial_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     request_context: RequestContext | None = None
@@ -581,6 +592,50 @@ def work_task_id(metadata: Mapping[str, Any] | None) -> str | None:
         return None
     value = metadata.get("work_task_id")
     return value if isinstance(value, str) and value.startswith("work_") else None
+
+
+def _inbound_identity(msg: InboundMessage) -> dict[str, str]:
+    """The durable identity of an inbound message, as far as it has one.
+
+    ``chat_id`` with ``client_message_id`` is the WebSocket inbox receipt
+    (``ChatInboxStore``); ``followup_id`` is a journaled follow-up
+    (``record_pending_followup``). Empty for messages with neither.
+    """
+    identity: dict[str, str] = {}
+    client_message_id = msg.metadata.get("client_message_id")
+    if isinstance(client_message_id, str) and client_message_id:
+        identity["client_message_id"] = client_message_id
+    followup_id = msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
+    if isinstance(followup_id, str) and followup_id:
+        identity["followup_id"] = followup_id
+    if identity:
+        identity["chat_id"] = msg.chat_id
+    return identity
+
+
+def _turn_typed_by_user(msg: InboundMessage) -> bool:
+    """MIT-2369: whether this turn's text was written by a person in the chat.
+
+    ``InboundMessage.is_user_input`` (hence ``TurnKind.USER``) only says the
+    text enters the conversation as a user message. Several producers send
+    text that nobody typed in that role, and each already carries the marker
+    the rest of the runtime reads:
+
+    * the reserved ``system`` channel: deliveries from another session
+      (``input_role="user"``) and its reply-timeout notices;
+    * automation trigger metadata (session-bound cron jobs, which is what a
+      reminder is, and local triggers): the same marker that stores the
+      turn's user row as a hidden automation record and keeps it from
+      running slash commands or moving the session route;
+    * unattended runs (scheduled Work, heartbeat): the marker that refuses
+      ``ask_user`` in them (``ask_user_unanswerable``).
+    """
+    if msg.channel == "system":
+        return False
+    _, automation_metadata = automation_history_overrides(msg.metadata)
+    if automation_metadata:
+        return False
+    return not ask_user_unanswerable(msg.metadata)
 
 
 def _reasoning_profile_messages(
@@ -1495,33 +1550,33 @@ class AgentLoop:
 
         Only a plain private-channel user message may consume a parked
         question: shared-room chatter, system deliveries, internal goal
-        continuations and ephemeral runs keep the question parked.
+        continuations, ephemeral runs and turns nobody typed (reminders and
+        other scheduled or automated turns, MIT-2369) keep the question
+        parked and run as ordinary turns.
         """
         if (
             ctx.kind is not TurnKind.USER
+            or not _turn_typed_by_user(ctx.msg)
             or ctx.ephemeral
             or ctx.session is None
             or not ctx.session.policy.persist
             or self._shared_room_turn(ctx.msg)
             or turn_continuation.internal_continuation_inbound(ctx.msg.metadata)
+            # MIT-2369: a reply that arrived while a turn or a recovery
+            # decision was pending joins that turn, or closes the interrupted
+            # one, and runs as an ordinary message. The ledger reported no
+            # question waiting then (``ask_ledger.answer_held``).
+            or ctx.answer_held_at_arrival
         ):
             return None
         if not ctx.msg.content.strip():
             return None
-        parked_id = pending_ask_user_id(ctx.history)
-        if parked_id is None:
-            return None
-        assert ctx.session is not None
-        # Bound the resume to a freshly parked question. An unanswered
-        # ``ask_user`` from an abandoned turn must not be consumed by an
-        # unrelated message that happens to arrive much later (MIT-1029,
-        # "what happens when the user never answers"): such a message starts a
-        # fresh turn and the stale question ages out through compaction.
-        # (MIT-2368: the ask ledger reports this same decision to clients;
-        # ``test_resume_detection_matches_ledger`` holds the two together.)
-        if ask_user_call_is_expired(ctx.session.messages, parked_id):
-            return None
-        return parked_id
+        # The one rule the ask ledger reports as ``waiting`` (MIT-2368/2369;
+        # ``test_resume_detection_matches_ledger`` holds the two together).
+        # It also bounds the resume to a freshly parked question (MIT-1029):
+        # an ``ask_user`` older than 24 hours is never consumed by an
+        # unrelated message that happens to arrive much later.
+        return ask_answer_target(ctx.session.messages, ctx.history, ctx.session.metadata)
 
     def _build_transcript_input(self, ctx: TurnContext) -> TranscriptInput:
         """Capture the persisted history and fresh input as separate transcript parts."""
@@ -2523,6 +2578,11 @@ class AgentLoop:
                 # turn needs it to finish, and it has no receipt to replay.
                 if self._draining and not self._completes_inflight_turn(msg):
                     continue
+                # MIT-2369: a redelivered message already stored as an answer
+                # is routed nowhere: not as a turn, not as a follow-up.
+                if self._answer_already_consumed(msg):
+                    await self._mark_chat_message_processed(msg)
+                    continue
 
                 raw = msg.content.strip()
                 effective_key = self._effective_session_key(msg)
@@ -2633,6 +2693,14 @@ class AgentLoop:
 
         pending = self._pending_queues.get(session_key)
         if pending is not None:
+            # MIT-2369: a message that waits behind (or is injected into) a
+            # running turn arrived while the ask ledger may have reported no
+            # question waiting; if so it is never an answer, even when it runs
+            # as its own turn after that one ended. Stamped before journaling
+            # so a requeue after a restart keeps it.
+            cached = self.sessions.get_cached(session_key)
+            if cached is not None and answer_held(cached.metadata):
+                msg.metadata[ASK_ANSWER_HELD_INBOUND_META] = True
             pending.put_nowait(self._journal_pending_message(session_key, msg))
             return
 
@@ -2716,6 +2784,79 @@ class AgentLoop:
                 else:
                     await self._mark_chat_message_processed(msg)
 
+    def _close_unsaved_turn(self, session: Session, *, superseded: bool = False) -> bool:
+        """End a turn left open without its normal save; True when one was closed.
+
+        The one place (MIT-2369) that closes a turn which ended by raising,
+        by Stop or by any other cancellation, whatever path ran it
+        (``_dispatch_one``, ``process_direct`` for CLI, API, SDK, heartbeat
+        and Work, cron, recovery continuations): the checkpoint's completed
+        steps are kept, or the bare pending turn gets its interruption
+        row, the pending-turn marker goes, and the record is saved. That
+        save is the one that lets the ask ledger report a question waiting
+        again. Never raises; a failed save is logged without a traceback
+        (the session's frames hold the user's text).
+        """
+        try:
+            restored = restore_runtime_checkpoint(session)
+            closed = restore_pending_interruption(session, superseded=superseded)
+            if not (restored or closed):
+                return False
+            self._clear_pending_user_turn(session)
+            self.sessions.save(session)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Could not close the unsaved turn for {}: {}",
+                session.key,
+                type(exc).__name__,
+            )
+            return False
+
+    def _close_turn_without_save(self, ctx: TurnContext, exc: BaseException) -> None:
+        """Close ``ctx``'s turn when it raised or was cancelled (see ``_close_unsaved_turn``).
+
+        Two cancellations keep the turn open on purpose: gateway shutdown,
+        whose checkpoint ``RecoveryCoordinator`` offers to continue after the
+        restart, and discarding the session, which deletes it. A recovery
+        continuation cancelled because a newer message superseded it is
+        closed as superseded (``RecoveryCoordinator.admit`` reports it).
+        """
+        session = ctx.session
+        if session is None or ctx.ephemeral:
+            return
+        self._close_session_turn(session, ctx.msg, ctx.session_key, exc)
+
+    def _close_session_turn(
+        self,
+        session: Session,
+        msg: InboundMessage,
+        session_key: str,
+        exc: BaseException,
+    ) -> None:
+        """The policy half of ``_close_turn_without_save``, given the session.
+
+        ``_dispatch_one`` also calls it for a cancellation that lands outside
+        ``_process_message_impl`` (the turn is then closed by the same rule;
+        a turn already closed where it unwound is left as it is).
+        """
+        policy = getattr(session, "policy", None)
+        if policy is not None and not policy.persist:
+            return
+        superseded = False
+        if isinstance(exc, asyncio.CancelledError):
+            if (
+                self._preserve_inflight_turns_on_shutdown
+                or session_key in self._discarding_sessions
+            ):
+                return
+            superseded = (
+                RECOVERY_INBOUND_METADATA_KEY in msg.metadata
+                and not self._cancellation_is_user_stop(session_key)
+            )
+        if self._close_unsaved_turn(session, superseded=superseded):
+            logger.info("Closed the unsaved turn for session {}", session.key)
+
     def _cancellation_is_user_stop(self, session_key: str) -> bool:
         """Whether the cancellation unwinding now is an explicit ``/stop``.
 
@@ -2750,15 +2891,14 @@ class AgentLoop:
         # not offer the stopped work again.
         try:
             session = self.sessions.get_or_create(self._effective_session_key(msg))
-            if restore_runtime_checkpoint(session) or restore_pending_interruption(session):
-                self._clear_pending_user_turn(session)
-                self.sessions.save(session)
         except Exception:
             logger.debug(
-                "Could not close interrupted state for stopped session {}",
+                "Could not load stopped session {}",
                 delivery.session_key,
                 exc_info=True,
             )
+        else:
+            self._close_unsaved_turn(session)
         # A slice that already queued its continuation leaves the turn's end
         # to that continuation, which the same stop cancels in the inbox.
         if not turn_continuation.internal_continuation_pending(msg.metadata):
@@ -2783,6 +2923,12 @@ class AgentLoop:
     ) -> None:
         """Process one root message while later inputs remain in its session inbox."""
         session_key = self._effective_session_key(msg)
+        # MIT-2369: also checked here, for messages queued before the answer
+        # they duplicate was stored.
+        if self._answer_already_consumed(msg):
+            logger.info("Dropped a redelivered answer for session {}", session_key)
+            await self._mark_chat_message_processed(msg)
+            return
         recovery_task_registered = False
         recovery_admission = self._recovery_admission
         current_task: asyncio.Task[Any] | None = None
@@ -2880,40 +3026,31 @@ class AgentLoop:
                             session_key,
                             exc_info=True,
                         )
-                    # An explicit turn stop materializes partial context so
-                    # the next prompt can see completed tool results.  Gateway
-                    # shutdown keeps the durable checkpoint untouched instead,
-                    # allowing RecoveryCoordinator to offer Continue safely.
+                    # The turn itself is closed where it unwound
+                    # (``_close_turn_without_save``): partial context kept,
+                    # marker gone. Gateway shutdown keeps the checkpoint for
+                    # RecoveryCoordinator instead, and a discarded session is
+                    # gone; neither gets a turn end here.
                     if (
                         session_key in self._discarding_sessions
                         or self._preserve_inflight_turns_on_shutdown
                     ):
                         raise
+                    # A cancellation that landed outside the turn body (before
+                    # it started, or in a wrapper) is closed by the same rule;
+                    # a turn already closed is left as it is.
                     try:
-                        key = self._effective_session_key(msg)
-                        session = self.sessions.get_or_create(key)
-                        restored = restore_runtime_checkpoint(session)
-                        # A turn stopped before its first checkpoint leaves
-                        # only the pending-turn marker. Close it now, as the
-                        # next turn would, so a restart does not offer to
-                        # continue a turn the user stopped.
-                        closed = (
-                            not restored
-                            and self._cancellation_is_user_stop(session_key)
-                            and restore_pending_interruption(session)
-                        )
-                        if restored or closed:
-                            self._clear_pending_user_turn(session)
-                            self.sessions.save(session)
-                            logger.info(
-                                "Restored partial context for cancelled session {}",
-                                key,
-                            )
-                    except Exception:
-                        logger.debug(
-                            "Could not restore checkpoint for cancelled session {}",
+                        self._close_session_turn(
+                            self.sessions.get_or_create(self._effective_session_key(msg)),
+                            msg,
                             session_key,
-                            exc_info=True,
+                            asyncio.CancelledError(),
+                        )
+                    except Exception as close_exc:
+                        logger.warning(
+                            "Could not close the cancelled turn for {}: {}",
+                            session_key,
+                            type(close_exc).__name__,
                         )
                     # Ziggy-local (MIT-1010): a Work subscriber is waiting on a
                     # terminal status.changed; without one the task is left
@@ -2933,7 +3070,12 @@ class AgentLoop:
                         )
                     raise
                 except Exception as exc:
-                    logger.exception("Error processing message for session {}", session_key)
+                    if isinstance(exc, AskAnswerNotSavedError):
+                        # Already logged without a traceback: the frames hold
+                        # the user's answer.
+                        logger.warning("Turn failed for session {}: answer not stored", session_key)
+                    else:
+                        logger.exception("Error processing message for session {}", session_key)
                     with suppress(Exception):
                         await self.record_work_status(
                             msg,
@@ -3305,37 +3447,12 @@ class AgentLoop:
             # stamped on the outbound the Work app is about to receive.
             await self._run_turn_stage(ctx, "work", self._record_work_outcome)
             return ctx.outbound
+        except BaseException as exc:
+            self._close_turn_without_save(ctx, exc)
+            raise
         finally:
-            # MIT-2368: first, and not behind anything that can raise (the
-            # provenance reset raises when a collected task is finalized in
-            # another context).
-            try:
-                self._end_ask_resume(ctx)
-            finally:
-                if provenance_token is not None:
-                    reset_turn_provenance(provenance_token)
-
-    def _end_ask_resume(self, ctx: TurnContext) -> None:
-        """MIT-2368: the accepted answer is no longer in flight.
-
-        On success the turn's save already wrote the answer row, so the
-        ledger says ``answered`` from the transcript alone. On a stop or an
-        error the answer may not have been written; recomputing without the
-        in-flight entry then reports what the runtime will really do next.
-        """
-        if not ctx.ask_resume_marked or ctx.session is None:
-            return
-        ctx.ask_resume_marked = False
-        clear_resume_active(ctx.session.key)
-        try:
-            self.sessions.refresh_ask_ledger(ctx.session)
-        except Exception as exc:
-            # No traceback: its locals would include the user's text.
-            logger.warning(
-                "Could not refresh the ask ledger for {}: {}",
-                ctx.session_key,
-                type(exc).__name__,
-            )
+            if provenance_token is not None:
+                reset_turn_provenance(provenance_token)
 
     async def _run_turn_stage(
         self,
@@ -3460,6 +3577,12 @@ class AgentLoop:
         if ctx.kind is TurnKind.USER:
             self.workspace_scopes.persist_message_scope(session, msg)
 
+        # Before anything below closes an interrupted turn: the state the
+        # reply arrived in decides whether it can be an answer (MIT-2369).
+        ctx.answer_held_at_arrival = (
+            msg.metadata.get(ASK_ANSWER_HELD_INBOUND_META) is True
+            or answer_held(session.metadata)
+        )
         if restore_runtime_checkpoint(session):
             self.sessions.save(session)
         if (
@@ -3571,25 +3694,9 @@ class AgentLoop:
         ctx.history = session.get_history(extend_to_user=is_subagent)
         ctx.ask_user_resume_id = self._detect_ask_user_resume(ctx)
         if ctx.ask_user_resume_id is not None:
-            # MIT-2368: the reply is accepted as this call's answer now; its
-            # tool row is written when the turn saves. Clients are told at
-            # once (the ledger refresh notifies them), not at turn end.
-            mark_resume_active(
-                session.key,
-                ctx.ask_user_resume_id,
-                ctx.effective_turn_id or ctx.turn_id,
-            )
-            ctx.ask_resume_marked = True
-            try:
-                self.sessions.refresh_ask_ledger(session)
-            except Exception as exc:
-                # A derived write: it must never fail the user's turn. The
-                # turn's own save recomputes the ledger.
-                logger.warning(
-                    "Could not refresh the ask ledger for {}: {}",
-                    session.key,
-                    type(exc).__name__,
-                )
+            self._accept_ask_user_answer(ctx, session, ctx.ask_user_resume_id)
+            # The model reads the answer from history, at its call.
+            ctx.history = session.get_history(extend_to_user=is_subagent)
         stored_state = session.provider_state
         subagent_followup_persisted = False
         if is_subagent:
@@ -3676,8 +3783,8 @@ class AgentLoop:
                 )
                 if staged_provider_state and not ctx.input_persisted_early:
                     session.provider_state = stored_state
-            # else: the answer becomes the parked call's tool result and is
-            # persisted by the save stage, never as a raw user message.
+            # else: the answer is already stored as the parked call's tool
+            # result (``_accept_ask_user_answer``), never as a user message.
         elif subagent_followup_persisted and staged_provider_state:
             # Upgrade the replay-safe baseline to the resumable state before
             # prompt assembly and the first model checkpoint.
@@ -3706,14 +3813,108 @@ class AgentLoop:
                 shared_room=False,
                 skill_reference_text=ctx.msg.content,
             )
-            ctx.initial_messages = ask_user_tool_result_messages(
-                system_prompt,
-                ctx.history,
-                ctx.ask_user_resume_id,
-                ctx.msg.content,
-            )
+            ctx.initial_messages = [{"role": "system", "content": system_prompt}, *ctx.history]
         ctx.transcript_input = self._build_transcript_input(ctx)
 
+
+    def _accept_ask_user_answer(self, ctx: TurnContext, session: Session, call_id: str) -> None:
+        """MIT-2369: store the reply as the parked call's result before the model runs.
+
+        One full save writes everything a restart needs to carry on from the
+        accepted answer, before the turn's first recovery checkpoint (whose
+        sidecar is based on this record):
+
+        * the tool row, stamped with the answering turn and with the inbound
+          message it consumed (:data:`ASK_ANSWER_SOURCE_KEY`), so a
+          redelivery of that message is recognised and dropped;
+        * the pending-turn marker;
+        * no opaque provider state: the asking turn's state does not hold
+          this answer, so a Continue after a crash replays the transcript
+          (which does) instead of resuming that state;
+        * the requeue journal without this message, when it was a journaled
+          follow-up, so a restart does not deliver it again.
+
+        A Stop, a crash or a failed model call after this keeps the answer,
+        and the ledger reports the question ``answered`` from the transcript
+        alone. The save stage appends only what the run produced after it.
+
+        A failed save leaves nothing behind: every change is taken back, the
+        cached session is dropped so the next turn reads the record on disk,
+        and the turn fails with the question still waiting.
+        """
+        metadata_before = dict(session.metadata)
+        ledger_before = session.ask_ledger
+        provider_state_before = session.provider_state
+        updated_at_before = session.updated_at
+        now = datetime.now()
+        row: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": "ask_user",
+            "content": ctx.msg.content,
+            ASK_ANSWER_TURN_ID_KEY: ctx.effective_turn_id or ctx.turn_id,
+            "timestamp": now.isoformat(),
+        }
+        source = _inbound_identity(ctx.msg)
+        if source:
+            row[ASK_ANSWER_SOURCE_KEY] = source
+        session.messages.append(row)
+        self._mark_pending_user_turn(session)
+        followup_id = ctx.msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
+        if isinstance(followup_id, str) and followup_id:
+            acknowledge_pending_followups(session, [followup_id])
+        session.provider_state = None
+        session.updated_at = now
+        try:
+            self.sessions.save(session)
+        except Exception as exc:
+            session.messages.pop()
+            session.metadata.clear()
+            session.metadata.update(metadata_before)
+            session.ask_ledger = ledger_before
+            session.provider_state = provider_state_before
+            session.updated_at = updated_at_before
+            self.sessions.invalidate(session.key)
+            # No traceback: its locals would include the user's text.
+            logger.warning(
+                "Could not store the answer for {}: {}",
+                session.key,
+                type(exc).__name__,
+            )
+            raise AskAnswerNotSavedError(session.key) from None
+
+    def _answer_already_consumed(self, msg: InboundMessage) -> bool:
+        """Whether ``msg`` is a redelivery of a message already stored as an answer.
+
+        MIT-2369: an accepted answer is stored before its turn runs, but the
+        message's durable receipt is only marked processed when the turn
+        completes. A restart replays the receipt, a client may resend the
+        same ``client_message_id``, and a journaled follow-up may be
+        requeued; each must not be routed again (as a second answer, or as
+        the answer to an older question released since).
+        """
+        identity = _inbound_identity(msg)
+        if not any(key in identity for key in ("client_message_id", "followup_id")):
+            return False
+        try:
+            session = self.sessions.get_cached(self._effective_session_key(msg))
+            if session is None:
+                session = self.sessions.read_session_snapshot(self._effective_session_key(msg))
+        except Exception:
+            return False
+        if session is None:
+            return False
+        for message in reversed(session.messages):
+            stored = message.get(ASK_ANSWER_SOURCE_KEY)
+            if message.get("role") != "tool" or not isinstance(stored, dict):
+                continue
+            stored_source = cast(dict[str, Any], stored)
+            if any(
+                key in identity and stored_source.get(key) == identity[key]
+                for key in ("client_message_id", "followup_id")
+            ) and stored_source.get("chat_id") == identity.get("chat_id"):
+                return True
+        return False
 
     def _publish_file_turn_for_turn(self, ctx: TurnContext) -> PublishFileTurn | None:
         """Mint the server-owned publication capability for this turn, if any.
@@ -3854,16 +4055,6 @@ class AgentLoop:
             used=turn_record.used if turn_record is not None else None,
             other_steps=turn_record.other_steps if turn_record is not None else 0,
         )
-        if ctx.ask_user_resume_id is not None:
-            # MIT-2368: say which turn answered the parked call, so the ask
-            # ledger can report it (``ask_state`` answered_turn_id).
-            for entry in persisted:
-                if (
-                    entry.get("role") == "tool"
-                    and entry.get("tool_call_id") == ctx.ask_user_resume_id
-                ):
-                    entry[ASK_ANSWER_TURN_ID_KEY] = effective_turn_id
-                    break
         if ctx.publish_file_turn is not None and not ctx.ephemeral:
             # Grants attach only to publications whose canonical link was
             # actually rendered in a final visible assistant message of *this*

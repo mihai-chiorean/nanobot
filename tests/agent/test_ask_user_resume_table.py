@@ -7,10 +7,15 @@ the ask ledger (``nanobot/session/ask_ledger.py``) so that what the app is told
 
 The expected values below were RECORDED by running this table against the
 code before that refactor (base commit f3ec8ce8): they describe the
-behaviour as it was, bugs included (the cron row: MIT-2368 B1; the naive
+behaviour as it was, bugs included (the cron row: MIT-2368 B1, since fixed
+by MIT-2369, which changed that row and the non-user producer rows; the naive
 edge-of-range timestamps, where the detector itself raises: B5). The rows
 under "added in review" were recorded the same way, on the same base commit.
 The refactor must keep every row. Do not edit an expected value to make a change pass.
+
+The rows under "producers of USER-kind turns" (MIT-2369) were recorded the
+same way, on base commit 9e6c75cc: one row per producer that reaches the
+detector as a USER-kind turn, so a fix shows exactly which decisions move.
 
 All sessions, ids and texts are invented.
 """
@@ -23,9 +28,9 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -35,10 +40,29 @@ from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import Session, SessionPolicy
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
 
+# One instant for the whole table. Row timestamps are built from it at
+# import, and ``detect`` (and the ledger parity test) read the clock frozen
+# at it, so a row's age never depends on how long the run takes.
+TABLE_NOW = datetime.now()
+TABLE_NOW_UTC = TABLE_NOW.astimezone(timezone.utc)
+
 
 def _ts(hours_ago: float) -> str:
     # The session writer stamps naive local time (``Session.add_message``).
-    return (datetime.now() - timedelta(hours=hours_ago)).isoformat()
+    return (TABLE_NOW - timedelta(hours=hours_ago)).isoformat()
+
+
+@contextmanager
+def table_clock() -> Iterator[None]:
+    """Freeze the ask-expiry clock (``ask_ledger._utcnow``) at ``TABLE_NOW``."""
+    from nanobot.session import ask_ledger
+
+    before = ask_ledger._utcnow
+    ask_ledger._utcnow = lambda: TABLE_NOW_UTC  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        ask_ledger._utcnow = before  # type: ignore[assignment]
 
 
 def _user(text: str, hours_ago: float, **extra: Any) -> dict[str, Any]:
@@ -91,6 +115,13 @@ class Row:
     last_archived: int = 0
     # Naive timestamps are read as local time: rows that depend on it pin it.
     tz: str | None = None
+    channel: str = "websocket"
+    sender_id: str = "user"
+    input_role: Literal["user", "system"] | None = None
+    # The turn closed an earlier turn still pending on disk (MIT-2369).
+    answer_held_at_arrival: bool = False
+    # Session metadata at the time the reply is routed (MIT-2369).
+    session_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
@@ -251,11 +282,11 @@ ROWS: list[Row] = [
     Row("ephemeral", [_user("go", 2), _ask_row(1, _call("call_a"))], None, ephemeral=True),
     Row("not_persisted", [_user("go", 2), _ask_row(1, _call("call_a"))], None, persist=False),
     Row(
-        # MIT-2368 B1: a session-bound cron turn is USER kind and consumes the
-        # parked question. Recorded as-is; the fix will change this row.
+        # MIT-2368 B1: a session-bound cron turn is USER kind and consumed the
+        # parked question (recorded "call_a"). Fixed in MIT-2369.
         "cron_turn_consumes_b1",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
-        "call_a",
+        None,
         content="Reminder: water the plants",
         metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
     ),
@@ -365,6 +396,121 @@ ROWS: list[Row] = [
         ],
         "call_a",
     ),
+    # -- producers of USER-kind turns (MIT-2369), recorded on 9e6c75cc -------
+    # Typed by the user: these must keep answering.
+    Row(
+        "producer_chat_channel_adapter",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        channel="telegram",
+    ),
+    Row("producer_cli", [_user("go", 2), _ask_row(1, _call("call_a"))], "call_a", channel="cli"),
+    Row("producer_api", [_user("go", 2), _ask_row(1, _call("call_a"))], "call_a", channel="api"),
+    Row(
+        "producer_followup_requeued_after_restart",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        metadata={"_recovery_followup_id": "fu_1"},
+    ),
+    Row(
+        "producer_background_work_reply",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        metadata={"work_task_id": "work_1", "work_mode": "background"},
+    ),
+    # Not typed by the user: recorded "call_a", None since the MIT-2369 fix.
+    Row(
+        "producer_local_trigger",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        content="Invented trigger payload",
+        sender_id="trigger-sender",
+        metadata={"_local_trigger": {"trigger_id": "trg_1", "delivery_id": "dlv_1"}},
+    ),
+    Row(
+        "producer_scheduled_work",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        content="Invented stored instruction",
+        metadata={"work_task_id": "work_1", "work_mode": "scheduled", "cron_job_id": "job_1"},
+    ),
+    Row(
+        "producer_session_message",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        content="Invented note from another session",
+        channel="system",
+        sender_id="session",
+        input_role="user",
+        metadata={
+            "_session_message": {
+                "message_id": "msg_1",
+                "created_at_ms": 1,
+                "expect_reply": False,
+                "source_handle": "other",
+                "source_session_key": "websocket:other",
+                "target_session_key": "websocket:table",
+            }
+        },
+    ),
+    Row(
+        "producer_session_reply_timeout",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        content="No reply from @other after 60 seconds.",
+        channel="system",
+        sender_id="session_timeout",
+        input_role="user",
+    ),
+    Row(
+        # The heartbeat job runs in its own ``heartbeat`` session through
+        # ``process_direct``; nobody can type into that session. Recorded with
+        # the marker the heartbeat producer stamps (``_heartbeat_turn``).
+        # Recorded "call_a"; None since the heartbeat fix.
+        "producer_heartbeat",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        content="You are executing periodic heartbeat tasks.",
+        metadata={"_heartbeat_turn": True},
+    ),
+    Row(
+        # MIT-2369: the reply arrived while a turn or a recovery decision was
+        # pending (``ask_ledger.answer_held``); by the time its own turn is
+        # built, that turn was closed or the recovery superseded. The ledger
+        # reported no question waiting when it arrived, so it is no answer.
+        "reply_arrived_while_answer_held",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        answer_held_at_arrival=True,
+    ),
+    Row(
+        # The session still has a turn pending when the reply is routed.
+        "session_turn_pending",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        session_metadata={"pending_user_turn": True},
+    ),
+    Row(
+        # A WebUI recovery decision is pending (Continue or Dismiss not chosen).
+        "session_recovery_decision_pending",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        session_metadata={"webui_recovery": {"status": "awaiting_user", "recovery_id": "rec_1"}},
+    ),
+    Row(
+        # A Continue run is going on.
+        "session_recovery_resuming",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        session_metadata={"webui_recovery": {"status": "resuming", "recovery_id": "rec_1"}},
+    ),
+    Row(
+        # The decision was taken (Continue finished, Dismiss, or superseded).
+        "session_recovery_settled",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        session_metadata={"webui_recovery": {"status": "recovered", "recovery_id": "rec_1"}},
+    ),
 ]
 
 
@@ -378,13 +524,15 @@ def _context(row: Row) -> SimpleNamespace:
         messages=[dict(m) for m in row.messages],
         policy=SessionPolicy(persist=row.persist),
     )
+    session.metadata.update(row.session_metadata)
     session.last_archived = row.last_archived
     msg = InboundMessage(
-        channel="websocket",
-        sender_id="user",
+        channel=row.channel,
+        sender_id=row.sender_id,
         chat_id="table",
         content=row.content,
         metadata=dict(row.metadata),
+        input_role=row.input_role,
     )
     return SimpleNamespace(
         kind=row.kind,
@@ -392,6 +540,7 @@ def _context(row: Row) -> SimpleNamespace:
         session=session,
         msg=msg,
         history=session.get_history(),
+        answer_held_at_arrival=row.answer_held_at_arrival,
     )
 
 
@@ -415,7 +564,7 @@ def local_timezone(tz: str | None) -> Iterator[None]:
 
 
 def detect(row: Row) -> str | None:
-    with local_timezone(row.tz):
+    with table_clock(), local_timezone(row.tz):
         try:
             return AgentLoop._detect_ask_user_resume(_LoopStub(), _context(row))  # type: ignore[arg-type]
         except ValueError:

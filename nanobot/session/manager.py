@@ -1768,9 +1768,9 @@ class SessionManager:
     ) -> object:
         """The ask ledger readers should serve for *key* (MIT-2368).
 
-        A cached session's in-memory ledger wins: an in-flight answer moves
-        ``rev`` without a file write. Otherwise the record header's, from
-        *metadata* when the caller already read it.
+        A cached session's in-memory ledger is the one its last full save
+        wrote, so it is served without reading the file. Otherwise the record
+        header's, from *metadata* when the caller already read it.
         """
         cached = self._cached(key)
         if cached is not None:
@@ -1912,25 +1912,6 @@ class SessionManager:
                     key,
                     type(exc).__name__,
                 )
-
-    def refresh_ask_ledger(self, session: Session) -> bool:
-        """Recompute *session*'s ask ledger in memory and announce a change.
-
-        Used when an in-flight answer starts or ends without a transcript
-        write (MIT-2368). It never writes the session file: a lone header
-        rewrite would make the record newer than a recovery checkpoint the
-        turn wrote, and the loader would then discard that checkpoint. The
-        in-flight state is process-local anyway; the new ``rev`` is persisted
-        by the next full save (or superseded by the epoch-ms floor after a
-        restart). Returns whether the ledger changed.
-        """
-        with self.locked_session_files():
-            if not session.policy.persist or session.deleted:
-                return False
-            if not refresh_ask_ledger(session):
-                return False
-        self._notify_ask_state(session.key)
-        return True
 
     def save(self, session: Session, *, fsync: bool = False) -> None:
         """Persist a live session and retain it in the cache."""

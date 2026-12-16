@@ -2284,6 +2284,17 @@ def _normalize_projection_button_prompt(value: Any) -> str | None:
     return value
 
 
+# Call ids are provider-minted tokens; anything longer is not one.
+_PROJECTION_ASK_CALL_ID_MAX = 256
+
+
+def _normalize_projection_ask_call_id(value: Any) -> str | None:
+    """Validate one persisted ``ask_call_id`` (MIT-2369) for the projections."""
+    if not isinstance(value, str) or not value or len(value) > _PROJECTION_ASK_CALL_ID_MAX:
+        return None
+    return value
+
+
 def _trace_detail_ref(message_id: str, record: Mapping[str, Any]) -> str | None:
     if record.get(_WEBUI_TRACE_DETAIL_UNSAFE_KEY) is True:
         return None
@@ -3177,6 +3188,9 @@ def replay_transcript_to_ui_messages(
             legacy_button_prompt = _normalize_projection_button_prompt(rec.get("button_prompt"))
             if legacy_button_prompt is not None:
                 extra["button_prompt"] = legacy_button_prompt
+            legacy_ask_call_id = _normalize_projection_ask_call_id(rec.get("ask_call_id"))
+            if legacy_ask_call_id is not None:
+                extra["ask_call_id"] = legacy_ask_call_id
             extra.update(_turn_fields(rec, "answer"))
             extra.update(_source_fields(rec))
             absorb_complete(extra, idx, _created_at_ms(rec, idx))
@@ -3583,6 +3597,12 @@ def _client_projection_event(
         button_prompt = _normalize_projection_button_prompt(record.get("button_prompt"))
         if button_prompt is not None:
             projected["button_prompt"] = button_prompt
+        # MIT-2369: the live ``message`` frame's ``ask_call_id`` (MIT-2368)
+        # is stored with the row; a reload needs it to tell a question's
+        # buttons from other buttons. Rows written before carry none.
+        ask_call_id = _normalize_projection_ask_call_id(record.get("ask_call_id"))
+        if ask_call_id is not None:
+            projected["ask_call_id"] = ask_call_id
         # Ziggy-local (TP-10 / MIT-1873): the "Used:" line fields ride the
         # final assistant row of turns that ran tools. Rows written before
         # this change carry none of these keys and stay untouched here.
