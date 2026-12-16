@@ -368,6 +368,20 @@ def test_fit_to_budget_never_sends_the_image_without_its_answer(monkeypatch: pyt
         ContextGovernor().fit_to_budget(_config(), _asked_and_answered(_image_row()), tool_definitions=[])
 
 
+def test_a_cut_just_before_the_image_does_not_start_history_at_the_image() -> None:
+    from nanobot.agent.context_governance import ContextGovernor
+
+    image = _image_row()
+    non_system = _asked_and_answered(image)[1:]
+
+    # Only the image fitted: its predecessor (the answer) is outside ``kept``.
+    tail = ContextGovernor()._legal_history_tail([image], non_system)
+
+    assert tail[0].get("content") == "go"
+    assert tail[-1] is image
+    assert_strict_tool_pairing(tail)
+
+
 @pytest.mark.asyncio
 async def test_a_tight_budget_keeps_the_answer_with_its_image_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
