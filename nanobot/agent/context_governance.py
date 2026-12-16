@@ -960,9 +960,15 @@ class ContextGovernor:
         ran (a reminder, a captionless image; MIT-2369); the answer stays the
         newest input the model reads. A call with no result anywhere gets a
         synthetic error result. The stored transcript is never reordered.
+
+        After a move the scan resumes where the moved block was, so every
+        message that shifted up into that place is still repaired. Blocks
+        only ever move forward, to just before a result of theirs; the move
+        budget is a guard only, and past it the remaining calls get fillers.
         """
         updated = list(messages)
         changed = False
+        moves_left = len(updated) * len(updated) + 1
         index = 0
         while index < len(updated):
             calls = cls._declared_tool_calls(updated[index])
@@ -992,13 +998,15 @@ class ContextGovernor:
                 wanted -= {call_id for call_id, _ in cls._declared_tool_calls(candidate)}
                 if not wanted:
                     break
-            if later is not None:
+            if later is not None and moves_left > 0:
+                moves_left -= 1
                 block = updated[index:end]
                 del updated[index:end]
                 later -= len(block)
                 updated[later:later] = block
-                # Re-examine the moved call: its result now follows it.
-                index = later
+                # Resume at the same place: the messages that shifted up into
+                # it (and the moved block, when it is reached again) still
+                # need checking.
                 continue
             for call_id, name in missing:
                 updated.insert(end, {

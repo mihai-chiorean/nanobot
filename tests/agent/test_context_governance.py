@@ -1,3 +1,6 @@
+import json
+import random
+
 import pytest
 
 from nanobot.agent.context_governance import ContextGovernor
@@ -183,3 +186,149 @@ def test_a_batch_with_an_answered_exec_moves_as_one() -> None:
     ])
     assert_strict_tool_pairing(request)
     assert request[-3:] == [batch, exec_result, _answer("call_a", "Blue")]
+
+
+def test_a_newer_reused_call_is_not_skipped_when_an_older_block_moves() -> None:
+    """MIT-2369 review: ``ask(a), ask(b), ask(a reused), result(b)``."""
+    stored = [
+        {"role": "user", "content": "go"},
+        _ask_call("call_a"),
+        _ask_call("call_b"),
+        _ask_call("call_a"),
+        _answer("call_b", "Blue"),
+    ]
+    request = model_request_copy(stored)
+    assert_strict_tool_pairing(request)
+    assert [m.get("content") for m in request if m.get("tool_call_id") == "call_b"] == ["Blue"]
+
+
+# -- generated histories (MIT-2369) ------------------------------------------
+#
+# A small grammar of stored transcripts: asks with reused ids, results that
+# are present, missing or late, reminders and captionless images in between,
+# several parked calls, other tool calls in the same assistant message, and a
+# compaction boundary (the history starts mid-transcript). Seeded, so every
+# run checks the same histories.
+
+_BASE_BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
+
+
+def _base_backfill(messages: list[dict]) -> list[dict]:
+    """``backfill_missing_tool_results`` as on ``ziggy-main`` before MIT-2369."""
+    declared: list[tuple[int, str, str]] = []
+    fulfilled: set[str] = set()
+    for idx, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict) and tc.get("id"):
+                    func = tc.get("function")
+                    name = ""
+                    if isinstance(func, dict):
+                        raw_name = func.get("name", "")
+                        name = raw_name if isinstance(raw_name, str) else str(raw_name)
+                    declared.append((idx, str(tc["id"]), name))
+        elif role == "tool":
+            tid = msg.get("tool_call_id")
+            if tid:
+                fulfilled.add(str(tid))
+    missing = [(ai, cid, name) for ai, cid, name in declared if cid not in fulfilled]
+    if not missing:
+        return messages
+    updated = list(messages)
+    offset = 0
+    for assistant_idx, call_id, name in missing:
+        insert_at = assistant_idx + 1 + offset
+        while insert_at < len(updated) and updated[insert_at].get("role") == "tool":
+            insert_at += 1
+        updated.insert(insert_at, {"role": "tool", "tool_call_id": call_id, "name": name, "content": _BASE_BACKFILL_CONTENT})
+        offset += 1
+    return updated
+
+
+def _generated_history(rng: random.Random) -> tuple[list[dict], bool, list[str]]:
+    """``(messages, has_late_result, late_contents)``."""
+    messages: list[dict] = [{"role": "user", "content": "go"}]
+    ask_ids = ["call_a", "call_b", "call_c"]
+    late: list[dict] = []
+    late_contents: list[str] = []
+    serial = 0
+    for _ in range(rng.randint(1, 7)):
+        kind = rng.choice(["calls", "calls", "calls", "reminder", "image", "user"])
+        if kind == "reminder":
+            messages += [
+                {"role": "user", "content": "Scheduled cron job triggered: invented reminder"},
+                {"role": "assistant", "content": "Reminder handled."},
+            ]
+        elif kind == "image":
+            messages += [
+                {"role": "user", "content": "", "media": ["/invented/picture.png"]},
+                {"role": "assistant", "content": "Nice picture."},
+            ]
+        elif kind == "user":
+            messages.append({"role": "user", "content": "more"})
+        else:
+            calls = []
+            used: set[str] = set()
+            for _ in range(rng.randint(1, 3)):
+                if rng.random() < 0.6:
+                    call_id = rng.choice(ask_ids)
+                    name = "ask_user"
+                else:
+                    serial += 1
+                    call_id = f"call_x{serial}"
+                    name = "exec"
+                if call_id in used:
+                    continue
+                used.add(call_id)
+                calls.append({"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}})
+            messages.append({"role": "assistant", "content": "", "tool_calls": calls})
+            for call in calls:
+                outcome = rng.choice(["present", "present", "missing", "late"])
+                serial += 1
+                result = {"role": "tool", "tool_call_id": call["id"], "name": call["function"]["name"], "content": f"result-{serial}"}
+                if outcome == "present":
+                    messages.append(result)
+                elif outcome == "late":
+                    late.append(result)
+        # A late result lands after the turns that ran in between.
+        while late and rng.random() < 0.5:
+            result = late.pop(0)
+            messages.append(result)
+            late_contents.append(result["content"])
+    has_late = bool(late_contents)
+    if rng.random() < 0.3:
+        # Compaction boundary: the replay window starts mid-transcript.
+        messages = messages[rng.randint(1, max(1, len(messages) - 1)):]
+    return messages, has_late, late_contents
+
+
+def test_generated_histories_are_well_formed_and_unchanged_without_late_results() -> None:
+    rng = random.Random(2369)
+    checked_same = 0
+    checked_late = 0
+    base_invalid = 0
+    for _ in range(3000):
+        stored, has_late, late_contents = _generated_history(rng)
+        snapshot = json.dumps(stored, sort_keys=True)
+        request = model_request_copy(stored)
+        assert json.dumps(stored, sort_keys=True) == snapshot  # never reordered on disk
+        assert_strict_tool_pairing(request)
+        if has_late:
+            checked_late += 1
+            continue
+        base = _base_backfill(ContextGovernor.drop_orphan_tool_results(stored))
+        try:
+            assert_strict_tool_pairing(base)
+        except AssertionError:
+            # The base left a reused id's newer call without a result (it
+            # counted the older call's result for it). Only that case differs.
+            base_invalid += 1
+            continue
+        # Prompt-cache stability: what the base already sent well formed is
+        # sent byte for byte the same.
+        assert json.dumps(request, sort_keys=True, ensure_ascii=False) == json.dumps(
+            base, sort_keys=True, ensure_ascii=False
+        )
+        checked_same += 1
+    assert checked_same > 500 and checked_late > 500 and base_invalid > 0
