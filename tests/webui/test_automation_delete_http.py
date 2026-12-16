@@ -7,9 +7,11 @@ the app's ``/auth/token`` ("client") socket gets 403 for ``automation.delete``.
 This route mirrors the MIT-1425 session delete (``test_session_delete_http``):
 the owner API token only (``tokens.check_api_token``, never the trusted-proxy
 marker, never a room credential or a WebSocket-only token), exact path, POST
-only, and the same ``delete`` action the WS frame runs, so protected system
-jobs stay refused. Every other automation action and every other WebUI
-mutation keeps its 405. All job names and chat ids here are made up.
+only. It deletes less than the WS ``automation.delete`` action: only a cron
+job with an ``agent_turn`` payload (what the app lists as a chat reminder).
+Local triggers are never looked up, ``system_event`` and ``work_task`` jobs
+are refused. Every other automation action and every other WebUI mutation
+keeps its 405. All job names, prompts and chat ids here are made up.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from nanobot.channels.websocket.transport import TransportRequest
 from nanobot.cron.service import CronService
 from nanobot.cron.types import CronJob, CronPayload, CronSchedule
 from nanobot.session.manager import SessionManager
+from nanobot.triggers.local_store import LocalTriggerStore
 from nanobot.webui.gateway_services import build_gateway_services
 
 PROXY_ASSERTION_HEADER = "X-Ziggy-Proxy-Assertion"
@@ -57,9 +60,17 @@ class _Connection:
 
 
 class _Env:
-    def __init__(self, channel: WebSocketChannel, cron: CronService, token: str, job_id: str):
+    def __init__(
+        self,
+        channel: WebSocketChannel,
+        cron: CronService,
+        triggers: LocalTriggerStore,
+        token: str,
+        job_id: str,
+    ):
         self.channel = channel
         self.cron = cron
+        self.triggers = triggers
         self.token = token
         self.job_id = job_id
 
@@ -79,6 +90,7 @@ def env(tmp_path: Path) -> Iterator[_Env]:
     """A proxied gateway (as ziggy-control fronts it) with one chat reminder."""
     sessions = SessionManager(tmp_path / "ws")
     cron = CronService(tmp_path / "cron" / "jobs.json")
+    triggers = LocalTriggerStore(tmp_path)
     reminder = cron.add_job(
         name="Water the ferns",
         schedule=CronSchedule(kind="every", every_ms=3_600_000),
@@ -122,10 +134,11 @@ def env(tmp_path: Path) -> Iterator[_Env]:
         runtime_surface="browser",
         runtime_capabilities_overrides=None,
         cron_service=cron,
+        local_trigger_store=triggers,
     )
     channel = WebSocketChannel(config, MessageBus(), gateway=gateway)
     token = channel.gateway.http.tokens.issue_api_token(60)
-    yield _Env(channel, cron, token, reminder.id)
+    yield _Env(channel, cron, triggers, token, reminder.id)
 
 
 def _request(
@@ -228,6 +241,82 @@ async def test_repeat_delete_is_404(env: _Env) -> None:
 
     assert second.status_code == 404, second.body
     assert bytes(second.body) == b"automation not found"
+
+
+# -- Narrower than the WS action: agent_turn cron jobs only -----------------
+
+
+@pytest.mark.asyncio
+async def test_work_task_job_is_refused(env: _Env) -> None:
+    work_job = env.cron.add_job(
+        name="Nightly report",
+        schedule=CronSchedule(kind="cron", expr="0 2 * * *"),
+        message="Write the example report.",
+        session_key=f"websocket:{CHAT_ID}",
+        origin_channel="websocket",
+        origin_chat_id=CHAT_ID,
+        payload_kind="work_task",
+    )
+
+    response = await _dispatch(env, _request(body={"id": work_job.id}, token=env.token))
+
+    assert response.status_code == 403, response.body
+    assert bytes(response.body) == b"only chat reminders can be deleted here"
+    assert work_job.id in env.reloaded_ids()
+
+
+@pytest.mark.asyncio
+async def test_local_trigger_id_is_404_and_trigger_kept(env: _Env) -> None:
+    trigger = env.triggers.create(
+        name="Build finished",
+        channel="websocket",
+        chat_id=CHAT_ID,
+        session_key=f"websocket:{CHAT_ID}",
+    )
+    delivery = env.triggers.enqueue(trigger.id, "The example build is done.")
+    assert delivery.path is not None and delivery.path.exists()
+
+    response = await _dispatch(env, _request(body={"id": trigger.id}, token=env.token))
+
+    assert response.status_code == 404, response.body
+    assert bytes(response.body) == b"automation not found"
+    assert LocalTriggerStore(env.triggers.workspace_path).get(trigger.id) is not None
+    assert delivery.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_id_shared_by_trigger_and_reminder_deletes_only_the_reminder(env: _Env) -> None:
+    trigger = env.triggers.create(
+        name="Shared id trigger",
+        channel="websocket",
+        chat_id=CHAT_ID,
+        session_key=f"websocket:{CHAT_ID}",
+    )
+    delivery = env.triggers.enqueue(trigger.id, "Queued example message.")
+    # A cron agent_turn job constructed by hand with the trigger's id. The WS
+    # action would resolve this id to the trigger first.
+    env.cron.register_system_job(
+        CronJob(
+            id=trigger.id,
+            name="Same-id reminder",
+            schedule=CronSchedule(kind="every", every_ms=3_600_000),
+            payload=CronPayload(
+                kind="agent_turn",
+                message="Example reminder.",
+                session_key=f"websocket:{CHAT_ID}",
+                origin_channel="websocket",
+                origin_chat_id=CHAT_ID,
+            ),
+        )
+    )
+    assert trigger.id in env.reloaded_ids()
+
+    response = await _dispatch(env, _request(body={"id": trigger.id}, token=env.token))
+
+    assert response.status_code == 200, response.body
+    assert trigger.id not in env.reloaded_ids()
+    assert LocalTriggerStore(env.triggers.workspace_path).get(trigger.id) is not None
+    assert delivery.path is not None and delivery.path.exists()
 
 
 # -- Credentials: exactly the session-delete gate ---------------------------
@@ -386,6 +475,8 @@ async def test_near_miss_paths_are_not_routed(env: _Env, path: str) -> None:
     [
         (b"{not json", b"invalid JSON body"),
         (b"[\"array\"]", b"invalid JSON body"),
+        (b"[" * 2048 + b"]" * 2048, b"invalid JSON body"),
+        (b"\xff\xfe", b"invalid JSON body"),
         (b"", b"missing or invalid automation id"),
         ({}, b"missing or invalid automation id"),
         ({"id": ""}, b"missing or invalid automation id"),
@@ -400,6 +491,30 @@ async def test_malformed_body_is_400(env: _Env, body: Any, message: bytes) -> No
 
     assert response.status_code == 400, response.body
     assert bytes(response.body) == message
+    assert env.job_id in env.reloaded_ids()
+
+
+@pytest.mark.asyncio
+async def test_recursion_error_while_decoding_is_400(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deep nesting can exhaust the decoder's recursion limit inside 4096 bytes.
+
+    On CPython 3.12 the C decoder parses 2048 nested arrays (the deepest that
+    fits the size cap) without error, so the RecursionError is forced here; the
+    real deep body is covered in ``test_malformed_body_is_400``.
+    """
+
+    def _too_deep(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    monkeypatch.setattr("nanobot.webui.ws_http.json.loads", _too_deep)
+
+    response = await _dispatch(env, _request(body=b"[[[]]]", token=env.token))
+
+    assert response.status_code == 400, response.body
+    assert bytes(response.body) == b"invalid JSON body"
+    monkeypatch.undo()
     assert env.job_id in env.reloaded_ids()
 
 

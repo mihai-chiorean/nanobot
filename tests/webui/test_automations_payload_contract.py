@@ -21,7 +21,9 @@ changed value). To regenerate after an intended change, run::
     NANOBOT_REGEN_AUTOMATIONS_FIXTURE=1 python -m pytest -q \
         tests/webui/test_automations_payload_contract.py
 
-then commit the fixture and copy it to the app.
+A run with the variable set writes the file and then fails on purpose, so it
+can never pass; unset it, re-run to confirm, then commit the fixture and copy
+it to the app.
 """
 
 from __future__ import annotations
@@ -309,6 +311,9 @@ def test_automations_payload_matches_committed_fixture(
     if os.environ.get(REGEN_ENV) == "1":
         FIXTURE_PATH.parent.mkdir(parents=True, exist_ok=True)
         FIXTURE_PATH.write_text(generated, encoding="utf-8")
+        pytest.fail(
+            f"fixture regenerated at {FIXTURE_PATH}; unset {REGEN_ENV} and re-run"
+        )
     assert FIXTURE_PATH.is_file(), f"missing fixture; regenerate with {REGEN_ENV}=1"
     committed = FIXTURE_PATH.read_text(encoding="utf-8")
     assert generated == committed, (

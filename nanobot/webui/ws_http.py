@@ -525,7 +525,7 @@ class GatewayHTTPHandler:
             ):
                 # Exact path, POST only. Any other method on this path falls
                 # through to the WS-mutation gate below and keeps its 405.
-                response = await self._handle_owner_http_automation_delete(request)
+                response = self._handle_owner_http_automation_delete(request)
                 return response
             if got == "/api/settings/update":
                 # Plain-HTTP owner route (MIT-1431). The WebUI settings editor
@@ -609,44 +609,62 @@ class GatewayHTTPHandler:
             return _http_error(401, "Unauthorized")
         return self._handle_session_delete(request, key)
 
-    async def _handle_owner_http_automation_delete(self, request: WsRequest) -> Response:
+    def _handle_owner_http_automation_delete(self, request: WsRequest) -> Response:
         """Owner-bearer ``POST /api/webui/automations/delete`` (MIT-2367).
 
         The app's token comes from ``/auth/token`` (``issue_client_token``), so
         its WebSocket is a "client" socket and the WS ``automation.delete``
-        frame answers 403. This route lets that token delete one automation
-        over plain HTTP, exactly like ``_handle_owner_http_session_delete``:
-        the owner API token itself (``tokens.check_api_token``), never the
-        trusted-proxy shortcut, and no room credential. The other automation
-        actions stay WebSocket-only.
+        frame answers 403. This route lets that token delete one chat
+        reminder over plain HTTP, exactly like
+        ``_handle_owner_http_session_delete``: the owner API token itself
+        (``tokens.check_api_token``), never the trusted-proxy shortcut, and no
+        room credential. The other automation actions stay WebSocket-only.
 
-        Body: ``{"id": "<automation id>"}``. Past the gate the request runs
-        the same ``delete`` action the WS frame reaches, so protected system
-        jobs are refused (403) and an unknown id is 404. Success is
-        ``{"deleted": true, "id": ...}``.
+        Body: ``{"id": "<cron job id>"}``. Narrower than the WS delete action:
+        only a cron job with an ``agent_turn`` payload (what the app lists as a
+        chat reminder) can be deleted here. Local triggers are never looked up
+        (an id that only names one is 404, like any unknown id); a
+        ``system_event`` job is 403 "protected"; a ``work_task`` job (its
+        schedule is owned by ziggy-work) or any other kind is 403. The kind
+        check and ``CronService.remove_job`` run back to back with no await
+        between them. Success is ``{"deleted": true, "id": ...}``.
         """
         if not self.tokens.check_api_token(request):
             return _http_error(401, "Unauthorized")
         raw_body = getattr(request, "body", b"") or b""
         if len(raw_body) > _OWNER_HTTP_AUTOMATION_DELETE_MAX_BODY:
             return _http_error(413, "Payload Too Large")
-        body = request_json(request)
-        if body is None:
+        body: Any = {}
+        if raw_body:
+            try:
+                body = json.loads(raw_body)
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                return _http_error(400, "invalid JSON body")
+        if not isinstance(body, dict):
             return _http_error(400, "invalid JSON body")
-        job_id = body.get("id")
+        job_id = cast(dict[str, Any], body).get("id")
         if (
             not isinstance(job_id, str)
             or not job_id.strip()
             or len(job_id) > _OWNER_HTTP_AUTOMATION_ID_MAX_LEN
         ):
             return _http_error(400, "missing or invalid automation id")
-        # Hand the id to the shared action through the mutation-payload slot,
-        # so a query string on this request can never select a different job.
-        setattr(request, _WEBUI_MUTATION_PAYLOAD_ATTR, {"id": job_id.strip()})
-        response = await self._handle_webui_automation_action(request, "delete")
-        if response.status_code != 200:
-            return response
-        return _http_json_response({"deleted": True, "id": job_id.strip()})
+        job_id = job_id.strip()
+        if self.cron_service is None:
+            return _http_error(404, "automation not found")
+        job = self.cron_service.get_job(job_id)
+        if job is None:
+            return _http_error(404, "automation not found")
+        if job.payload.kind == "system_event":
+            return _http_error(403, "system automation is protected")
+        if job.payload.kind != "agent_turn":
+            return _http_error(403, "only chat reminders can be deleted here")
+        result = self.cron_service.remove_job(job_id)
+        if result == "not_found":
+            return _http_error(404, "automation not found")
+        if result == "protected":
+            return _http_error(403, "system automation is protected")
+        return _http_json_response({"deleted": True, "id": job_id})
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if self.settings_routes.is_mutation_path(path):
