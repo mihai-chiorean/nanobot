@@ -227,10 +227,9 @@ def test_resume_detection_matches_ledger() -> None:
         "producer_session_message",
         "producer_session_reply_timeout",
         "producer_heartbeat",
-        # MIT-2369: the ledger held these back while the earlier turn was
-        # pending (test_after_a_crash_the_older_question_stays_parked...).
-        "reply_closes_interrupted_turn",
-        "reply_supersedes_recovery",
+        # MIT-2369: decided by the state at arrival, which the ledger
+        # reported then (test_after_a_crash_... and the recovery-state tests).
+        "reply_arrived_while_answer_held",
     }
     for row in ROWS:
         assert detect(row) == row.expected, row.name
@@ -240,7 +239,11 @@ def test_resume_detection_matches_ledger() -> None:
             continue
         with local_timezone(row.tz):
             ctx = _context(row)
-            facts = build_ask_ledger(ctx.session.messages, ctx.history)
+            facts = build_ask_ledger(
+                ctx.session.messages,
+                ctx.history,
+                answer_held=ask_ledger.answer_held(ctx.session.metadata),
+            )
             blob = ask_state(facts, session_key=None)
         assert blob is not None, row.name
         waiting = blob["waiting"]
@@ -1381,6 +1384,374 @@ async def test_a_reply_that_supersedes_a_crashed_turn_is_no_answer(tmp_path: Pat
     assert _ask_results(session, "call_b") == []
     assert any(m.get("role") == "user" and "Green-invented-reply" in _text(m) for m in session.messages)
     _assert_waiting(loop, key)
+
+
+# -- one place closes a turn that ended without its save (MIT-2369, S1) -----
+
+
+def _answer_steps(stage: str) -> list[Any]:
+    """Model steps for: the older ask, the failing answering turn, a later reply."""
+    during = {"build_after_accept": [], "run": [RuntimeError("invented provider failure")], "save": [LLMResponse(content="done", finish_reason="stop")]}[stage]
+    return [_ask("call_b"), *during, LLMResponse(content="thanks", finish_reason="stop")]
+
+
+async def _send(loop: AgentLoop, entry: str, chat_id: str, content: str, *, raises: bool = False) -> None:
+    if entry == "dispatch_one":
+        await loop._dispatch_one(_answer(chat_id, content), asyncio.Queue())
+        return
+    call = loop.process_direct(content, session_key=f"websocket:{chat_id}", channel="websocket", chat_id=chat_id)
+    if raises:
+        with pytest.raises(RuntimeError):
+            await call
+    else:
+        await call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["dispatch_one", "process_direct"])
+@pytest.mark.parametrize("stage", ["build_after_accept", "run", "save"])
+async def test_a_raise_after_accept_closes_the_turn_on_every_entry_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, stage: str
+) -> None:
+    model = _Model(_answer_steps(stage))
+    loop = _model_loop(tmp_path, model)
+    chat_id = f"raise-{entry}-{stage}"
+    key = await _parked_behind(loop, chat_id)
+    with monkeypatch.context() as patch:
+        if stage == "build_after_accept":
+            def boom(*_: Any, **__: Any) -> Any:
+                raise RuntimeError("invented build failure")
+
+            patch.setattr(loop.context, "build_system_prompt", boom)
+        elif stage == "save":
+            async def failing_save(_ctx: Any) -> None:
+                raise RuntimeError("invented save failure")
+
+            patch.setattr(loop, "_persist_turn", failing_save)
+        await _send(loop, entry, chat_id, ANSWER, raises=True)
+    record = _first_line(loop.sessions, key)
+    assert "pending_user_turn" not in record["metadata"]
+    after = _assert_waiting(loop, key)
+    assert _by_id(after)["call_a"]["state"] == "answered"
+    # A typed reply now answers the older question.
+    await _send(loop, entry, chat_id, "Green-invented-reply")
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == ["Green-invented-reply"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_direct_turn_closes_the_turn(tmp_path: Path) -> None:
+    """A caller giving up on ``process_direct`` (a heartbeat or Work timeout)."""
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "direct-cancel")
+    task = asyncio.create_task(
+        loop.process_direct(ANSWER, session_key=key, channel="websocket", chat_id="direct-cancel")
+    )
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    model.release.set()
+    assert "pending_user_turn" not in _first_line(loop.sessions, key)["metadata"]
+    _assert_waiting(loop, key)
+
+
+# -- the accept save holds what a restart needs (MIT-2369, review 2) --------
+
+
+def _responses_state() -> Any:
+    from nanobot.providers.base import ProviderConversationState
+
+    return ProviderConversationState(
+        kind="openai_responses", provider="openai:test", model="test-model", version=1, payload={"items": ["invented"]}
+    )
+
+
+def _sent_loop(tmp_path: Path, model: _Model, *, responses_style: bool, sent: list[list[dict[str, Any]]]) -> AgentLoop:
+    """A loop whose provider records what it would put on the wire.
+
+    A Responses-style provider resumes its stored state: it sends only the
+    state's pending messages. A chat-completions one sends every message.
+    """
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.can_resume_conversation_state = lambda state, model_name: responses_style
+
+    async def chat(**kwargs: Any) -> Any:
+        context = kwargs.get("provider_context")
+        state = getattr(context, "conversation_state", None)
+        sent.append([dict(m) for m in (state.pending_messages if state is not None else kwargs["messages"])])
+        return await model.chat(**kwargs)
+
+    provider.chat_stream_with_retry = chat
+    return AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses_style", [False, True], ids=["chat_completions", "responses"])
+async def test_continue_after_a_crash_before_the_first_checkpoint_sends_the_answer_once(
+    tmp_path: Path, responses_style: bool
+) -> None:
+    from nanobot.session.recovery import RecoveryCoordinator
+
+    asking = LLMResponse(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=[ToolCallRequest(id="call_a", name="ask_user", arguments={"question": QUESTION, "options": ["Blue", "Green"]})],
+        provider_state=_responses_state() if responses_style else None,
+    )
+    model = _Model([asking, HOLD])
+    loop = _sent_loop(tmp_path, model, responses_style=responses_style, sent=[])
+    await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id="cont", content="go"))
+    key = "websocket:cont"
+    if responses_style:
+        assert loop.sessions.get_or_create(key).provider_state is not None
+    task = asyncio.create_task(loop._dispatch_one(_answer("cont"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    loop.preserve_inflight_turns_on_shutdown()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    model.release.set()
+
+    sent: list[list[dict[str, Any]]] = []
+    model2 = _Model([LLMResponse(content="continued", finish_reason="stop")])
+    restarted = _sent_loop(tmp_path, model2, responses_style=responses_style, sent=sent)
+    on_disk = restarted.sessions.get_or_create(key)
+    assert RUNTIME_CHECKPOINT_KEY not in on_disk.metadata  # crashed before the first checkpoint
+    coordinator = RecoveryCoordinator(restarted.sessions, restarted.bus)
+    restarted._recovery_admission = coordinator  # pyright: ignore[reportPrivateUsage]
+    await coordinator.scan()
+    state = on_disk.metadata["webui_recovery"]
+    await coordinator.handle_action("continue", {"chat_id": "cont", "recovery_id": state["recovery_id"]})
+    continuation = await asyncio.wait_for(restarted.bus.consume_inbound(), timeout=5)
+    await restarted._dispatch_one(continuation, asyncio.Queue())
+    assert len(sent) == 1
+    answers = [m for m in sent[0] if m.get("role") == "tool" and m.get("tool_call_id") == "call_a"]
+    assert [m.get("content") for m in answers] == [ANSWER]
+
+
+# -- a redelivered answer is consumed once (MIT-2369, review 3) -------------
+
+
+async def _answer_then_fail(loop: AgentLoop, chat_id: str, metadata: dict[str, Any]) -> InboundMessage:
+    """Answer the newer question; the turn raises before its first checkpoint."""
+    reply = InboundMessage(channel="websocket", sender_id="user", chat_id=chat_id, content=ANSWER, metadata=dict(metadata))
+    await loop._dispatch_one(reply, asyncio.Queue())
+    key = f"websocket:{chat_id}"
+    _assert_waiting(loop, key)  # the cleanup released the older question
+    assert _ask_results(loop.sessions.get_or_create(key), "call_a") == [ANSWER]
+    return reply
+
+
+def _fail_then_thanks() -> list[Any]:
+    return [_ask("call_b"), RuntimeError("invented provider failure"), LLMResponse(content="thanks", finish_reason="stop")]
+
+
+@pytest.mark.asyncio
+async def test_startup_replay_of_an_accepted_answer_is_dropped(tmp_path: Path) -> None:
+    from nanobot.channels.websocket.chat_inbox import ChatInboxStore
+
+    model = _Model(_fail_then_thanks())
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "replay")
+    inbox = ChatInboxStore(loop.sessions.workspace)
+    reply = InboundMessage(channel="websocket", sender_id="user", chat_id="replay", content=ANSWER, metadata={"client_message_id": "cm-invented-1"})
+    assert (await inbox.accept(reply, "cm-invented-1"))[0] == "inserted"
+    assert await inbox.claim_for_enqueue("replay", "cm-invented-1")
+    await _answer_then_fail(loop, "replay", reply.metadata)
+    assert [r.client_message_id for r in await inbox.recoverable()] == ["cm-invented-1"]
+
+    # The restarted gateway replays the receipt through the bus.
+    model2 = _Model([LLMResponse(content="should not run", finish_reason="stop")])
+    restarted = _model_loop(tmp_path, model2)
+    for record in await inbox.recoverable():
+        await restarted.bus.publish_inbound(record.message)
+    runner = asyncio.create_task(restarted.run())
+    try:
+        for _ in range(200):
+            if not await inbox.recoverable():
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        restarted._running = False  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(runner, timeout=10)
+    assert await inbox.recoverable() == []  # marked processed
+    assert model2.requests == []  # no turn
+    session = restarted.sessions.get_or_create(key)
+    assert _ask_results(session, "call_b") == []
+    assert _ask_results(session, "call_a") == [ANSWER]
+    _assert_waiting(restarted, key)
+
+
+@pytest.mark.asyncio
+async def test_a_client_resend_of_an_accepted_answer_is_dropped(tmp_path: Path) -> None:
+    model = _Model(_fail_then_thanks())
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "resend")
+    await _answer_then_fail(loop, "resend", {"client_message_id": "cm-invented-2"})
+    requests_before = len(model.requests)
+    resend = InboundMessage(channel="websocket", sender_id="user", chat_id="resend", content=ANSWER, metadata={"client_message_id": "cm-invented-2"})
+    await loop._dispatch_one(resend, asyncio.Queue())
+    assert len(model.requests) == requests_before
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
+    _assert_waiting(loop, key)
+    # A different message still answers the older question.
+    await loop._dispatch_one(_answer("resend", "Green-invented-reply"), asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == ["Green-invented-reply"]
+
+
+@pytest.mark.asyncio
+async def test_a_requeued_follow_up_that_was_accepted_as_the_answer_is_dropped(tmp_path: Path) -> None:
+    from nanobot.session.recovery import (
+        PENDING_FOLLOWUP_ID_KEY,
+        pending_followups,
+        record_pending_followup,
+    )
+
+    model = _Model(_fail_then_thanks())
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "requeue")
+    session = loop.sessions.get_or_create(key)
+    journaled = InboundMessage(channel="websocket", sender_id="user", chat_id="requeue", content=ANSWER)
+    followup_id = record_pending_followup(session, journaled)
+    loop.sessions.save(session)
+    assert followup_id is not None
+    await _answer_then_fail(loop, "requeue", {PENDING_FOLLOWUP_ID_KEY: followup_id})
+    # Acknowledged in the accept save: a restart has nothing to requeue.
+    restarted = _model_loop(tmp_path, _Model([]))
+    assert pending_followups(restarted.sessions.get_or_create(key)) == []
+    # And a requeue that raced the accept is still recognised.
+    requests_before = len(model.requests)
+    again = InboundMessage(channel="websocket", sender_id="user", chat_id="requeue", content=ANSWER, metadata={PENDING_FOLLOWUP_ID_KEY: followup_id})
+    await loop._dispatch_one(again, asyncio.Queue())
+    assert len(model.requests) == requests_before
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
+
+
+# -- report and routing agree from crash to recovery decision (review 4) ----
+
+
+async def _crash_with_checkpoint(tmp_path: Path, chat_id: str) -> str:
+    """The answering turn ran a tool and was cut off while another one ran."""
+    held = _HeldTool()
+    model = _Model([_ask("call_b"), _tool_step("call_q", "quick"), _tool_step("call_held", "held")])
+    loop = _model_loop(tmp_path, model)
+    loop.tools.register(held)
+    key = await _parked_behind(loop, chat_id)
+    task = asyncio.create_task(loop._dispatch_one(_answer(chat_id), asyncio.Queue()))
+    await asyncio.wait_for(held.started.wait(), timeout=5)
+    loop.preserve_inflight_turns_on_shutdown()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    held.release.set()
+    return key
+
+
+async def _restart_with_recovery(tmp_path: Path, steps: list[Any]) -> tuple[AgentLoop, _Model, Any]:
+    from nanobot.session.recovery import RecoveryCoordinator
+
+    model = _Model(steps)
+    loop = _model_loop(tmp_path, model)
+    loop.tools.register(_HeldTool())
+    coordinator = RecoveryCoordinator(loop.sessions, loop.bus)
+    loop._recovery_admission = coordinator  # pyright: ignore[reportPrivateUsage]
+    await coordinator.scan()
+    return loop, model, coordinator
+
+
+def _recovery(loop: AgentLoop, key: str) -> dict[str, Any]:
+    return loop.sessions.get_or_create(key).metadata["webui_recovery"]
+
+
+@pytest.mark.asyncio
+async def test_crash_after_a_tool_checkpoint_keeps_the_older_question_parked(tmp_path: Path) -> None:
+    key = await _crash_with_checkpoint(tmp_path, "ckpt")
+    loop, _, _ = await _restart_with_recovery(tmp_path, [LLMResponse(content="fresh", finish_reason="stop")])
+    session = loop.sessions.get_or_create(key)
+    # Startup recovery materialised the checkpoint, which ends the marker;
+    # the pending decision still holds the reply back.
+    assert "pending_user_turn" not in session.metadata
+    assert _recovery(loop, key)["status"] == "awaiting_user"
+    _assert_held(loop, key)
+    await loop._dispatch_one(_answer("ckpt", "Green-invented-reply"), asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
+    assert _recovery(loop, key)["status"] == "recovered"
+    _assert_waiting(loop, key)
+
+
+@pytest.mark.asyncio
+async def test_during_a_continue_run_a_reply_supersedes_it_and_is_no_answer(tmp_path: Path) -> None:
+    await _crash_mid_answer(tmp_path, "cont-run")
+    key = "websocket:cont-run"
+    loop, model, coordinator = await _restart_with_recovery(tmp_path, [HOLD, LLMResponse(content="fresh", finish_reason="stop")])
+    await coordinator.handle_action("continue", {"chat_id": "cont-run", "recovery_id": _recovery(loop, key)["recovery_id"]})
+    assert _recovery(loop, key)["status"] == "resuming"
+    _assert_held(loop, key)
+    continuation = await asyncio.wait_for(loop.bus.consume_inbound(), timeout=5)
+    running = asyncio.create_task(loop._dispatch_one(continuation, asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    _assert_held(loop, key)
+    await loop._dispatch_one(_answer("cont-run", "Green-invented-reply"), asyncio.Queue())
+    model.release.set()
+    await asyncio.gather(running, return_exceptions=True)
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
+    _assert_waiting(loop, key)
+
+
+@pytest.mark.asyncio
+async def test_after_a_continue_run_completes_the_older_question_is_waiting(tmp_path: Path) -> None:
+    await _crash_mid_answer(tmp_path, "cont-done")
+    key = "websocket:cont-done"
+    loop, _, coordinator = await _restart_with_recovery(
+        tmp_path, [LLMResponse(content="continued", finish_reason="stop"), LLMResponse(content="thanks", finish_reason="stop")]
+    )
+    await coordinator.handle_action("continue", {"chat_id": "cont-done", "recovery_id": _recovery(loop, key)["recovery_id"]})
+    continuation = await asyncio.wait_for(loop.bus.consume_inbound(), timeout=5)
+    await loop._dispatch_one(continuation, asyncio.Queue())
+    _assert_held(loop, key)  # still resuming until the run is reported committed
+    await coordinator.turn_completed(key)
+    assert _recovery(loop, key)["status"] == "recovered"
+    _assert_waiting(loop, key)
+    await loop._dispatch_one(_answer("cont-done", "Green-invented-reply"), asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == ["Green-invented-reply"]
+
+
+@pytest.mark.asyncio
+async def test_after_dismiss_the_older_question_is_waiting_and_a_reply_answers_it(tmp_path: Path) -> None:
+    await _crash_mid_answer(tmp_path, "dismiss")
+    key = "websocket:dismiss"
+    loop, _, coordinator = await _restart_with_recovery(tmp_path, [LLMResponse(content="thanks", finish_reason="stop")])
+    _assert_held(loop, key)
+    await coordinator.handle_action("dismiss", {"chat_id": "dismiss", "recovery_id": _recovery(loop, key)["recovery_id"]})
+    _assert_waiting(loop, key)
+    await loop._dispatch_one(_answer("dismiss", "Green-invented-reply"), asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == ["Green-invented-reply"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_queued_behind_a_held_turn_is_no_answer_when_it_runs(tmp_path: Path) -> None:
+    """Typed while the answering turn ran (report: parked), run after it ended."""
+    model = _Model([_ask("call_b"), HOLD, LLMResponse(content="fresh", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "queued-held")
+    pending: asyncio.Queue[InboundMessage] = asyncio.Queue()
+    loop._pending_queues[key] = pending  # pyright: ignore[reportPrivateUsage]
+    try:
+        task = asyncio.create_task(loop._dispatch_one(_answer("queued-held"), pending))
+        await asyncio.wait_for(model.started.wait(), timeout=5)
+        _assert_held(loop, key)
+        loop._enqueue_session_message(_answer("queued-held", "Green-invented-reply"))  # pyright: ignore[reportPrivateUsage]
+        queued = pending.get_nowait()
+        model.release.set()
+        await task
+    finally:
+        loop._pending_queues.pop(key, None)  # pyright: ignore[reportPrivateUsage]
+    _assert_waiting(loop, key)
+    await loop._dispatch_one(queued, asyncio.Queue())
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
 
 
 @pytest.mark.asyncio

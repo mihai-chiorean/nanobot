@@ -100,7 +100,9 @@ class Row:
     sender_id: str = "user"
     input_role: Literal["user", "system"] | None = None
     # The turn closed an earlier turn still pending on disk (MIT-2369).
-    closed_interrupted_turn: bool = False
+    answer_held_at_arrival: bool = False
+    # Session metadata at the time the reply is routed (MIT-2369).
+    session_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
@@ -453,21 +455,42 @@ ROWS: list[Row] = [
         metadata={"_heartbeat_turn": True},
     ),
     Row(
-        # MIT-2369: a reply arriving while an earlier turn is still pending on
-        # disk (a crash cut it off) closes that turn. No question was reported
-        # waiting while the marker was there, so the reply is no answer.
-        "reply_closes_interrupted_turn",
+        # MIT-2369: the reply arrived while a turn or a recovery decision was
+        # pending (``ask_ledger.answer_held``); by the time its own turn is
+        # built, that turn was closed or the recovery superseded. The ledger
+        # reported no question waiting when it arrived, so it is no answer.
+        "reply_arrived_while_answer_held",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
         None,
-        closed_interrupted_turn=True,
+        answer_held_at_arrival=True,
     ),
     Row(
-        # The same reply on the WebUI path, where it first supersedes the
-        # recovery offer (``RecoveryCoordinator.admit`` stamps it).
-        "reply_supersedes_recovery",
+        # The session still has a turn pending when the reply is routed.
+        "session_turn_pending",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
         None,
-        metadata={"_superseded_recovery": True},
+        session_metadata={"pending_user_turn": True},
+    ),
+    Row(
+        # A WebUI recovery decision is pending (Continue or Dismiss not chosen).
+        "session_recovery_decision_pending",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        session_metadata={"webui_recovery": {"status": "awaiting_user", "recovery_id": "rec_1"}},
+    ),
+    Row(
+        # A Continue run is going on.
+        "session_recovery_resuming",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        session_metadata={"webui_recovery": {"status": "resuming", "recovery_id": "rec_1"}},
+    ),
+    Row(
+        # The decision was taken (Continue finished, Dismiss, or superseded).
+        "session_recovery_settled",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        "call_a",
+        session_metadata={"webui_recovery": {"status": "recovered", "recovery_id": "rec_1"}},
     ),
 ]
 
@@ -482,6 +505,7 @@ def _context(row: Row) -> SimpleNamespace:
         messages=[dict(m) for m in row.messages],
         policy=SessionPolicy(persist=row.persist),
     )
+    session.metadata.update(row.session_metadata)
     session.last_archived = row.last_archived
     msg = InboundMessage(
         channel=row.channel,
@@ -497,7 +521,7 @@ def _context(row: Row) -> SimpleNamespace:
         session=session,
         msg=msg,
         history=session.get_history(),
-        closed_interrupted_turn=row.closed_interrupted_turn,
+        answer_held_at_arrival=row.answer_held_at_arrival,
     )
 
 

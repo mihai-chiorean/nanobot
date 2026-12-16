@@ -58,6 +58,19 @@ ASK_STATE_WIRE_VERSION = 1
 # ledger can say which turn answered it. Rows written before MIT-2368 lack it.
 ASK_ANSWER_TURN_ID_KEY = "ask_answer_turn_id"
 
+# Stamped on the tool row of an accepted answer (MIT-2369): the identity of
+# the inbound message it consumed, so a redelivery of that same message (the
+# durable chat inbox replaying it after a restart, a client resending its
+# ``client_message_id``, a follow-up requeued after a restart) is recognised
+# as already consumed. Keys: ``chat_id`` and ``client_message_id`` (the
+# inbox receipt), ``followup_id`` (a requeued follow-up); only those known.
+ASK_ANSWER_SOURCE_KEY = "ask_answer_source"
+# Inbound-message metadata: the message arrived while ``answer_held`` was
+# true (stamped where the routing decision is taken before the turn starts:
+# recovery admission, and injection into a running turn), so it is never an
+# answer, whatever the state when its own turn starts.
+ASK_ANSWER_HELD_INBOUND_META = "_ask_answer_held"
+
 # Outbound-message metadata naming the parked call a question frame belongs to
 # (the WebSocket channel projects it as ``ask_call_id`` on the ``message``).
 ASK_USER_CALL_ID_OUTBOUND_META = "_ask_user_call_id"
@@ -66,8 +79,13 @@ _RECOVERY_INTERRUPTED_KEY = "_recovery_interrupted"
 # Session metadata set while a turn is pending: from the moment a user turn
 # (or an accepted answer) is stored until the save that ends the turn
 # (``nanobot.session.recovery.PENDING_USER_TURN_KEY``; that module imports the
-# session store, so the name is repeated here).
+# session store, so the names are repeated here).
 _PENDING_USER_TURN_KEY = "pending_user_turn"
+# The WebUI recovery state (``recovery.RECOVERY_METADATA_KEY``) and the
+# statuses in which the user still has to decide (Continue or Dismiss) or a
+# Continue run is going on.
+_RECOVERY_METADATA_KEY = "webui_recovery"
+_RECOVERY_DECISION_STATUSES = frozenset({"awaiting_user", "resuming", "failed"})
 
 
 def _utcnow() -> datetime:
@@ -184,6 +202,51 @@ def ask_user_call_is_expired(
     return _past_age(timestamp, now=now, max_age_s=max_age_s)
 
 
+def answer_held(metadata: Mapping[str, Any]) -> bool:
+    """Whether a typed reply sent now is held back from answering any call.
+
+    True while a turn is pending (its marker is on disk: the turn is running,
+    or the process stopped in it) and while a WebUI recovery decision is
+    pending (Continue or Dismiss not chosen yet, or a Continue run going on).
+    A reply sent then joins the running turn as a follow-up, or supersedes
+    the recovery and closes the interrupted turn; it answers nothing.
+    """
+    if metadata.get(_PENDING_USER_TURN_KEY) is True:
+        return True
+    state = metadata.get(_RECOVERY_METADATA_KEY)
+    if not isinstance(state, dict):
+        return False
+    recovery = cast(dict[str, Any], state)
+    return (
+        recovery.get("status") in _RECOVERY_DECISION_STATUSES
+        and isinstance(recovery.get("recovery_id"), str)
+    )
+
+
+def ask_answer_target(
+    messages: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    metadata: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """The call a typed reply sent now is taken as the answer to, or ``None``.
+
+    The one rule, shared by the runtime (``AgentLoop._detect_ask_user_resume``
+    reads it for the state the reply arrived in) and the ledger (``waiting``
+    is this call: :func:`build_ask_ledger` records the same parts, and
+    :func:`ask_state` applies the clock part when read). ``None`` in a shared
+    room, while :func:`answer_held`, when no ``ask_user`` call is open in
+    ``history``, and when the newest open one is older than 24 hours.
+    """
+    if not _session_answerable(metadata) or answer_held(metadata):
+        return None
+    call_id = pending_ask_user_id(history)
+    if call_id is None or ask_user_call_is_expired(messages, call_id, now=now):
+        return None
+    return call_id
+
+
 def _past_age(asked_at: datetime, *, now: datetime | None, max_age_s: float) -> bool:
     base = now if now is not None else datetime.now(timezone.utc)
     return (base - asked_at).total_seconds() > max_age_s
@@ -237,7 +300,7 @@ def build_ask_ledger(
     messages: list[dict[str, Any]],
     history: list[dict[str, Any]],
     *,
-    turn_pending: bool = False,
+    answer_held: bool = False,
 ) -> dict[str, Any]:
     """Scan the transcript into ask facts.
 
@@ -246,12 +309,11 @@ def build_ask_ledger(
     (``Session.get_history()``), exactly what ``_detect_ask_user_resume``
     reads.
 
-    ``turn_pending`` says the session has a turn pending (its marker is on
-    disk). A reply sent then is not an answer: while the turn runs it joins
-    that turn as a follow-up, and after a crash it closes the interrupted turn
-    (``AgentLoop._detect_ask_user_resume``). The fact is recorded only when it
-    holds back a call a reply would otherwise answer, so ordinary turns in a
-    chat with old asks change nothing here.
+    ``answer_held`` is :func:`answer_held` for the session: a turn or a
+    recovery decision is pending, so a reply sent now is not an answer
+    (:func:`ask_answer_target`). The fact is recorded only when it holds back
+    a call a reply would otherwise answer, so ordinary turns in a chat with
+    old asks change nothing here.
     """
     in_window: set[str] = set()
     for message in history:
@@ -323,8 +385,8 @@ def build_ask_ledger(
         "pending_call_id": pending_call_id,
         "asks": ordered,
     }
-    if turn_pending and pending_call_id is not None:
-        facts["turn_pending"] = True
+    if answer_held and pending_call_id is not None:
+        facts["answer_held"] = True
     return facts
 
 
@@ -351,9 +413,9 @@ def _record_result(entry: dict[str, Any], row: Mapping[str, Any]) -> None:
 
 def _digest(facts: Mapping[str, Any]) -> str:
     body = {key: facts.get(key) for key in ("v", "pending_call_id", "asks")}
-    if facts.get("turn_pending") is True:
+    if facts.get("answer_held") is True:
         # Only when set, so a ledger without it keeps its earlier digest.
-        body["turn_pending"] = True
+        body["answer_held"] = True
     raw = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -388,7 +450,7 @@ def compute_ask_facts(session: Any) -> dict[str, Any] | None:
     return build_ask_ledger(
         messages,
         session.get_history(),
-        turn_pending=metadata.get(_PENDING_USER_TURN_KEY) is True,
+        answer_held=answer_held(metadata),
     )
 
 
@@ -507,9 +569,9 @@ def _project_ask_state(
     pending_entry = next((e for e in entries if e.get("call_id") == pending), None)
     if pending_entry is not None and _entry_expired(pending_entry, current):
         pending_mode = "expired"
-    elif isinstance(pending, str) and ledger.get("turn_pending") is True:
-        # A turn is pending: a reply now is not an answer, so the call it
-        # would answer is reported parked until the turn ends.
+    elif isinstance(pending, str) and ledger.get("answer_held") is True:
+        # A turn or a recovery decision is pending (``answer_held``): a reply
+        # now is not an answer, so the call it would answer is parked.
         pending_mode = "held"
     elif isinstance(pending, str):
         pending_mode = "waiting"
@@ -616,6 +678,6 @@ def pending_only_ledger(ledger: Mapping[str, Any] | None) -> dict[str, Any] | No
         "pending_call_id": pending,
         "asks": [entry for entry in entries if entry.get("call_id") == pending],
     }
-    if ledger.get("turn_pending") is True:
-        kept["turn_pending"] = True
+    if ledger.get("answer_held") is True:
+        kept["answer_held"] = True
     return kept
