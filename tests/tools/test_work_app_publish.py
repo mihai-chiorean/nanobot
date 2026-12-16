@@ -1711,6 +1711,15 @@ def test_the_description_says_when_to_use_the_tool(tmp_path: Path) -> None:
     assert {"source_path", "source_dir", "data_path"} <= set(schema["parameters"]["properties"])
 
 
+def test_description_teaches_file_tools_not_scripts(tmp_path: Path) -> None:
+    schema = _make_tool(tmp_path).to_schema()["function"]
+
+    description = schema["description"].lower()
+    assert "write_file" in description
+    assert "edit_file" in description
+    assert "script" not in description
+
+
 # -- end to end: a 60 KB data file through a real MCP session -----------------
 
 
