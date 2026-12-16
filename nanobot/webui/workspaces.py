@@ -297,8 +297,8 @@ class WebUIWorkspaceController:
         can_use_full_access: bool,
     ) -> WorkspaceScope:
         # Operator config is the authority for a connection that may not select
-        # projects. An owner's draft, saved scope or UI preference never
-        # authorizes such a client.
+        # projects. An owner's UI preference never applies to such a client,
+        # and nothing it uses may exceed the operator ceiling.
         baseline = self.baseline_scope()
         default = self.default_scope() if can_change_project else baseline
         current = (
@@ -306,6 +306,12 @@ class WebUIWorkspaceController:
             if session_key
             else default
         )
+        if not workspace_scope_within_ceiling(
+            current,
+            default_workspace=self._default_workspace,
+            default_restrict_to_workspace=self._default_restrict_to_workspace,
+        ):
+            current = baseline
         raw = envelope.get(WORKSPACE_SCOPE_METADATA_KEY)
         if raw is None:
             scope = current
@@ -316,7 +322,11 @@ class WebUIWorkspaceController:
                 default_restrict_to_workspace=self._default_restrict_to_workspace,
                 source_channel=_WEBUI_SCOPE_CHANNEL,
             )
-        if not can_change_project and not _scope_change_is_non_escalating(baseline, scope):
+        # A connection that may not select projects works in the chat's current
+        # scope: the owner's saved choice when it is within the ceiling (so it
+        # is never above what the operator allows), otherwise the baseline. It
+        # may narrow access on that project but never move or widen it.
+        if not can_change_project and not _scope_change_is_non_escalating(current, scope):
             raise WorkspaceScopeError(
                 "project selection is unavailable for this connection",
                 status=403,

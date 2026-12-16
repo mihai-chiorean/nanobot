@@ -185,18 +185,20 @@ async def test_unrestricted_operator_keeps_owner_project_selection(tmp_path, aud
 
 @pytest.mark.parametrize("stored", ["draft", "persisted"])
 @pytest.mark.parametrize("restricted", [True, False])
-async def test_client_cannot_resume_owner_scope(tmp_path, stored, restricted):
+async def test_client_works_in_owner_scope_but_cannot_move_it(tmp_path, stored, restricted):
+    """A client on an owner's topic uses the topic's ceiling-bounded scope.
+
+    It is never rejected only because of what the owner saved, and it can
+    never move the project or raise access.
+    """
     async with _running_gateway(tmp_path, restricted=restricted) as (channel, uri, workspace, project, bus):
         gateway = channel.gateway
         owner_project = workspace / "inner" if restricted else project
+        owner_scope = {"project_path": str(owner_project.resolve()), "access_mode": "restricted"}
         token = gateway.tokens.issue_token(60, audience="webui")
         async with WsTestClient(uri, token=token) as owner:
             await owner.recv_ready()
-            await owner.send_json({
-                "type": "new_chat", "workspace_scope": {
-                    "project_path": str(owner_project), "access_mode": "restricted",
-                },
-            })
+            await owner.send_json({"type": "new_chat", "workspace_scope": owner_scope})
             attached = await _result(owner, "attached")
             assert attached["event"] == "attached"
             chat_id = attached["chat_id"]
@@ -204,25 +206,33 @@ async def test_client_cannot_resume_owner_scope(tmp_path, stored, restricted):
                 await owner.send_json({"type": "message", "chat_id": chat_id, "content": "hello"})
                 assert (await asyncio.wait_for(bus.consume_inbound(), timeout=5)).chat_id == chat_id
         saved = gateway.workspaces.scope_for_session_key(f"websocket:{chat_id}")
-        assert saved.project_path == owner_project.resolve()
+        assert saved.metadata() == owner_scope
         token = gateway.tokens.issue_token(60)
         async with WsTestClient(uri, token=token) as client:
             await client.recv_ready()
-            for entrypoint in ("set_workspace_scope", "message"):
-                await client.send_json({"type": entrypoint, "chat_id": chat_id, "content": "read canary"})
-                result = await _result(client, "error")
-                assert result["detail"] == "workspace_scope_rejected"
-                assert result["reason"] == _SELECTION_UNAVAILABLE
+            for moved in (
+                {"project_path": str(workspace), "access_mode": "restricted"},
+                {"project_path": str(owner_project), "access_mode": "full"},
+            ):
+                for entrypoint in ("set_workspace_scope", "message"):
+                    await client.send_json({
+                        "type": entrypoint, "chat_id": chat_id, "content": "x",
+                        "workspace_scope": moved,
+                    })
+                    result = await _result(client, "error")
+                    assert result["detail"] == "workspace_scope_rejected"
+            assert bus.inbound_size == 0
             assert gateway.workspaces.scope_for_session_key(f"websocket:{chat_id}") == saved
-            await client.send_json({"type": "message", "chat_id": "safe", "content": "hello"})
+            await client.send_json({"type": "message", "chat_id": chat_id, "content": "read canary"})
             msg = await asyncio.wait_for(bus.consume_inbound(), timeout=5)
-            assert msg.chat_id == "safe"
-            assert msg.metadata[WORKSPACE_SCOPE_METADATA_KEY]["project_path"] == str(workspace.resolve())
+            assert msg.chat_id == chat_id
+            assert msg.metadata[WORKSPACE_SCOPE_METADATA_KEY] == owner_scope
             if restricted:
                 await _check_file_authority(msg, workspace, project, allowed=False)
+            assert gateway.workspaces.scope_for_session_key(f"websocket:{chat_id}") == saved
 
 
-async def test_legacy_frames_cannot_inherit_owner_scope(tmp_path):
+async def test_legacy_frames_use_owner_scope_within_ceiling(tmp_path):
     async with _running_gateway(tmp_path) as (channel, uri, workspace, project, bus):
         gateway = channel.gateway
         token = gateway.tokens.issue_token(60)
@@ -236,22 +246,20 @@ async def test_legacy_frames_cannot_inherit_owner_scope(tmp_path):
                 "project_path": str(workspace.resolve()), "access_mode": "restricted",
             }
             # An owner may update a still-connected client's default chat.
+            inner = {"project_path": str((workspace / "inner").resolve()), "access_mode": "restricted"}
             owner_token = gateway.tokens.issue_token(60, audience="webui")
             async with WsTestClient(uri, token=owner_token) as owner:
                 await owner.recv_ready()
                 await owner.send_json({
-                    "type": "set_workspace_scope", "chat_id": chat_id,
-                    "workspace_scope": {
-                        "project_path": str(workspace / "inner"), "access_mode": "restricted",
-                    },
+                    "type": "set_workspace_scope", "chat_id": chat_id, "workspace_scope": inner,
                 })
                 assert (await _result(owner, "session_updated"))["event"] == "session_updated"
             for frame in ("read canary", '{"content":"read canary"}'):
                 await client.ws.send(frame)
-                assert (await _result(client, "error"))["detail"] == "workspace_scope_rejected"
-            await client.send_json({"type": "message", "chat_id": "safe", "content": "hello"})
-            msg = await asyncio.wait_for(bus.consume_inbound(), timeout=5)
-            assert msg.chat_id == "safe"
+                msg = await asyncio.wait_for(bus.consume_inbound(), timeout=5)
+                assert msg.chat_id == chat_id
+                assert msg.metadata[WORKSPACE_SCOPE_METADATA_KEY] == inner
+                await _check_file_authority(msg, workspace, project, allowed=False)
 
 
 async def test_legacy_frame_on_out_of_ceiling_stored_scope_is_clamped(tmp_path):

@@ -746,6 +746,14 @@ class WebUICommandRouter:
         if guest_credential is not None and guest_credential.chat_id != chat_id:
             await reject("access_denied")
             return
+        # A guest works in the room's scope and never changes it, not even to
+        # narrow it: the scope is saved for everyone in the room.
+        if guest_credential is not None and WORKSPACE_SCOPE_METADATA_KEY in envelope:
+            await reject(
+                "workspace_scope_rejected",
+                reason="project selection is unavailable for this connection",
+            )
+            return
         # Owners post into their own rooms through the same intent path as
         # guests, so a discussion or proposal frame is recorded and broadcast
         # the same way whoever sent it. ``effective_room_credential`` resolves

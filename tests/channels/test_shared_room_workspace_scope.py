@@ -144,3 +144,89 @@ async def test_room_guest_stale_stored_scope_is_clamped(
     assert msg.metadata[WORKSPACE_SCOPE_METADATA_KEY] == {
         "project_path": str(layout["workspace"].resolve()), "access_mode": "restricted",
     }
+
+
+class _OwnerConnection(_Connection):
+    pass
+
+
+async def _owner_sets_room_scope(channel: WebSocketChannel, scope: dict[str, str]) -> None:
+    """The owner picks the room's project through the real WebUI command."""
+    owner = _OwnerConnection()
+    channel.gateway.endpoint.webui_connections.add(owner)  # type: ignore[arg-type]
+    owner_events: list[dict[str, Any]] = []
+    capture = channel.webui_send_event
+
+    async def _owner_capture(conn: Any, event: str, **fields: Any) -> None:
+        if conn is owner:
+            owner_events.append({"event": event, **fields})
+        else:
+            await capture(conn, event, **fields)
+
+    channel.webui_send_event = _owner_capture  # type: ignore[assignment]
+    await channel._commands.dispatch(owner, "owner", {
+        "type": "set_workspace_scope", "chat_id": ROOM_CHAT, WORKSPACE_SCOPE_METADATA_KEY: scope,
+    })
+    channel.webui_send_event = capture  # type: ignore[assignment]
+    assert not [e for e in owner_events if e["event"] == "error"], owner_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", [True, False])
+async def test_room_guest_message_runs_in_owner_selected_room_project(
+    layout: dict[str, Path], restricted: bool,
+) -> None:
+    """A plain guest message is never rejected because of the owner's choice.
+
+    It runs in the room's saved project (inside the operator ceiling) and does
+    not change it.
+    """
+    channel = _channel(layout, restricted=restricted)
+    connection, sent = await _guest(channel)
+    room_scope = {"project_path": str(layout["inner"]), "access_mode": "restricted"}
+    await _owner_sets_room_scope(channel, room_scope)
+    saved_key = f"websocket:{ROOM_CHAT}"
+    saved = channel.gateway.workspaces.scope_for_session_key(saved_key)
+    assert saved.project_path == layout["inner"].resolve()
+
+    for content in ("first", "second"):
+        await channel._commands.dispatch(connection, "guest", {
+            "type": "message", "chat_id": ROOM_CHAT, "content": content,
+        })
+        assert not [e for e in sent if e["event"] == "error"], sent
+        msg = await channel.bus.consume_inbound()
+        assert msg.metadata.get("shared_room") is True
+        assert msg.metadata[WORKSPACE_SCOPE_METADATA_KEY] == {
+            "project_path": str(layout["inner"].resolve()), "access_mode": "restricted",
+        }
+    assert channel.gateway.workspaces.scope_for_session_key(saved_key) == saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["workspace", "inner-full", "outside", "same"])
+async def test_room_guest_cannot_change_owner_selected_room_project(
+    layout: dict[str, Path], requested: str,
+) -> None:
+    channel = _channel(layout, restricted=False)
+    connection, sent = await _guest(channel)
+    await _owner_sets_room_scope(
+        channel, {"project_path": str(layout["inner"]), "access_mode": "restricted"},
+    )
+    saved_key = f"websocket:{ROOM_CHAT}"
+    saved = channel.gateway.workspaces.scope_for_session_key(saved_key)
+    scope = {
+        "workspace": {"project_path": str(layout["workspace"]), "access_mode": "full"},
+        "inner-full": {"project_path": str(layout["inner"]), "access_mode": "full"},
+        "outside": {"project_path": str(layout["outside"]), "access_mode": "restricted"},
+        # Even restating the room's own scope is refused: guests never send one.
+        "same": {"project_path": str(layout["inner"]), "access_mode": "restricted"},
+    }[requested]
+
+    await channel._commands.dispatch(connection, "guest", {
+        "type": "message", "chat_id": ROOM_CHAT, "content": "x", WORKSPACE_SCOPE_METADATA_KEY: scope,
+    })
+
+    errors = [e for e in sent if e["event"] == "error"]
+    assert errors and errors[0]["detail"] == "workspace_scope_rejected", sent
+    assert channel.bus.inbound_size == 0
+    assert channel.gateway.workspaces.scope_for_session_key(saved_key) == saved
