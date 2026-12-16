@@ -2240,6 +2240,50 @@ def _media_from_signed_urls(value: Any) -> list[dict[str, Any]]:
     return media
 
 
+# Ziggy-local (MIT-2285 / UX2-14): bounds for the ask-the-user choice buttons
+# the projection copies from persisted assistant rows. ``send_projected_message``
+# writes what the message tool produced; a hostile or corrupt journal record
+# must not be able to blow up a client's render through history, so oversized
+# shapes are dropped row-by-row (and the key omitted when nothing survives).
+_PROJECTION_BUTTON_MAX_ROWS = 5
+_PROJECTION_BUTTON_MAX_PER_ROW = 8
+_PROJECTION_BUTTON_MAX_LABEL = 64
+_PROJECTION_BUTTON_PROMPT_MAX = 4_000
+
+
+def _normalize_projection_buttons(value: Any) -> list[list[str]]:
+    """Validate one persisted ``buttons`` value for the events projection.
+
+    A list of lists of non-empty strings, at most 5 rows × 8 labels, labels
+    ≤ 64 chars. Invalid rows are dropped individually; the field is omitted
+    upstream when no valid row remains.
+    """
+    rows = cast(list[Any], value) if isinstance(value, list) else []
+    normalized: list[list[str]] = []
+    for row in rows:
+        if not isinstance(row, list):
+            continue
+        labels = cast(list[Any], row)
+        if not labels or len(labels) > _PROJECTION_BUTTON_MAX_PER_ROW:
+            continue
+        if any(
+            not isinstance(label, str) or not label or len(label) > _PROJECTION_BUTTON_MAX_LABEL
+            for label in labels
+        ):
+            continue
+        normalized.append(list(labels))
+        if len(normalized) >= _PROJECTION_BUTTON_MAX_ROWS:
+            break
+    return normalized
+
+
+def _normalize_projection_button_prompt(value: Any) -> str | None:
+    """Validate one persisted ``button_prompt`` for the events projection."""
+    if not isinstance(value, str) or not value or len(value) > _PROJECTION_BUTTON_PROMPT_MAX:
+        return None
+    return value
+
+
 def _trace_detail_ref(message_id: str, record: Mapping[str, Any]) -> str | None:
     if record.get(_WEBUI_TRACE_DETAIL_UNSAFE_KEY) is True:
         return None
@@ -3123,6 +3167,16 @@ def replay_transcript_to_ui_messages(
             lat = rec.get("latency_ms")
             if isinstance(lat, (int, float)) and lat >= 0:
                 extra["latencyMs"] = int(lat)
+            # Ziggy-local (MIT-2285 / UX2-14): the legacy ``messages`` replay
+            # keeps the ask-the-user fields under the wire names, same
+            # validation as the events projection. Clients that read the
+            # numbered fallback text ignore them.
+            legacy_buttons = _normalize_projection_buttons(rec.get("buttons"))
+            if legacy_buttons:
+                extra["buttons"] = legacy_buttons
+            legacy_button_prompt = _normalize_projection_button_prompt(rec.get("button_prompt"))
+            if legacy_button_prompt is not None:
+                extra["button_prompt"] = legacy_button_prompt
             extra.update(_turn_fields(rec, "answer"))
             extra.update(_source_fields(rec))
             absorb_complete(extra, idx, _created_at_ms(rec, idx))
@@ -3516,6 +3570,19 @@ def _client_projection_event(
         latency_ms = record.get("latency_ms")
         if isinstance(latency_ms, int | float) and latency_ms >= 0:
             projected["latency_ms"] = int(latency_ms)
+        # Ziggy-local (MIT-2285 / UX2-14): ask-the-user choice buttons ride
+        # the persisted row too. ``send_projected_message`` stores them, but
+        # this projection used to drop both fields, so a reload, a reopen or
+        # a second device fell back to the numbered text. Copied leniently:
+        # malformed rows are dropped (not the whole field), and the keys are
+        # omitted when nothing valid remains — rows written before this
+        # change carry neither key and stay untouched here.
+        buttons = _normalize_projection_buttons(record.get("buttons"))
+        if buttons:
+            projected["buttons"] = buttons
+        button_prompt = _normalize_projection_button_prompt(record.get("button_prompt"))
+        if button_prompt is not None:
+            projected["button_prompt"] = button_prompt
         # Ziggy-local (TP-10 / MIT-1873): the "Used:" line fields ride the
         # final assistant row of turns that ran tools. Rows written before
         # this change carry none of these keys and stay untouched here.
