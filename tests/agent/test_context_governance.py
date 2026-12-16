@@ -4,7 +4,7 @@ import random
 import pytest
 
 from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, ContextGovernor
-from nanobot.session.ask_ledger import pending_ask_user_id
+from nanobot.session.ask_ledger import open_ask_call
 
 
 def _assistant_tool_call(call_id: str) -> dict:
@@ -86,11 +86,23 @@ def _answer(call_id: str, text: str) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "name": "ask_user", "content": text}
 
 
-def model_request_copy(messages: list[dict]) -> list[dict]:
+def model_request_copy(messages: list[dict], *, open_ask_call_id: str | None = None) -> list[dict]:
     # The two repairs ``prepare_for_model`` applies, in its order.
     return ContextGovernor.backfill_missing_tool_results(
-        ContextGovernor.drop_orphan_tool_results(messages)
+        ContextGovernor.drop_orphan_tool_results(messages),
+        open_ask_call_id=open_ask_call_id,
     )
+
+
+def _open_request(stored: list[dict]) -> tuple[list[dict], str | None]:
+    """The request a turn builds over ``stored``, with the open call carried in.
+
+    The loop decides the open call with ``open_ask_call`` from the stored
+    rows (``AgentLoop._build_turn``); rows here have no timestamps, so no
+    ask is expired.
+    """
+    open_call_id = open_ask_call(stored, stored, {})
+    return model_request_copy(stored, open_ask_call_id=open_call_id), open_call_id
 
 
 _GAPS = {
@@ -142,7 +154,7 @@ def test_the_real_answer_is_carried_in_later_turns(shape: str) -> None:
 
 
 def test_an_open_call_still_gets_the_filler_once() -> None:
-    from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT
+    from nanobot.agent.context_governance import BACKFILL_CONTENT
 
     request = model_request_copy([
         {"role": "user", "content": "go"},
@@ -150,7 +162,8 @@ def test_an_open_call_still_gets_the_filler_once() -> None:
         {"role": "user", "content": "Scheduled cron job triggered: invented reminder"},
     ])
     assert_strict_tool_pairing(request)
-    assert [m.get("content") for m in request if m.get("role") == "tool"] == [ASK_USER_WAITING_CONTENT]
+    # Nothing carried in (a run without a session): the base filler.
+    assert [m.get("content") for m in request if m.get("role") == "tool"] == [BACKFILL_CONTENT]
 
 
 def test_the_open_question_is_shown_as_waiting_for_the_user() -> None:
@@ -158,7 +171,7 @@ def test_the_open_question_is_shown_as_waiting_for_the_user() -> None:
     from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, BACKFILL_CONTENT
 
     exec_call = {"id": "call_exec", "type": "function", "function": {"name": "exec", "arguments": "{}"}}
-    request = model_request_copy([
+    request, _ = _open_request([
         {"role": "user", "content": "go"},
         _ask_call("call_old"),
         {"role": "user", "content": "something else"},
@@ -182,7 +195,7 @@ def test_the_open_question_is_shown_as_waiting_for_the_user() -> None:
 def test_only_the_newest_ask_reusing_an_open_id_is_waiting() -> None:
     from nanobot.agent.context_governance import ASK_USER_WAITING_CONTENT, BACKFILL_CONTENT
 
-    request = model_request_copy([
+    request, _ = _open_request([
         {"role": "user", "content": "go"},
         _ask_call("call_q"),
         {"role": "user", "content": "more"},
@@ -193,6 +206,29 @@ def test_only_the_newest_ask_reusing_an_open_id_is_waiting() -> None:
         BACKFILL_CONTENT,
         ASK_USER_WAITING_CONTENT,
     ]
+
+
+def test_an_answered_reused_id_is_never_shown_waiting() -> None:
+    """MIT-2370 review: ``ask(q), answer(q), ask(q), answer(q)``: nothing is open.
+
+    Orphan cleanup drops the second answer (results are unique by id there),
+    so the second ask gets a filler; it is the lost filler, not "waiting".
+    """
+    from nanobot.agent.context_governance import BACKFILL_CONTENT
+
+    stored = [
+        {"role": "user", "content": "go"},
+        _ask_call("call_q"),
+        _answer("call_q", "Blue"),
+        {"role": "user", "content": "more"},
+        _ask_call("call_q"),
+        _answer("call_q", "Green"),
+        {"role": "user", "content": "thanks"},
+    ]
+    request, open_call_id = _open_request(stored)
+    assert open_call_id is None
+    assert_strict_tool_pairing(request)
+    assert [m.get("content") for m in request if m.get("role") == "tool"] == ["Blue", BACKFILL_CONTENT]
 
 
 def test_a_reused_call_id_pairs_each_call_with_its_own_result() -> None:
@@ -355,9 +391,14 @@ def test_generated_histories_are_well_formed_and_unchanged_without_late_results(
     for _ in range(3000):
         stored, has_late, late_contents = _generated_history(rng)
         snapshot = json.dumps(stored, sort_keys=True)
-        request = model_request_copy(stored)
+        request, open_call_id = _open_request(stored)
         assert json.dumps(stored, sort_keys=True) == snapshot  # never reordered on disk
         assert_strict_tool_pairing(request)
+        # MIT-2370: exactly the open call (the rule reply routing uses, over
+        # the stored rows) is shown waiting, in every history.
+        waiting = [m["tool_call_id"] for m in request if m.get("content") == ASK_USER_WAITING_CONTENT]
+        assert waiting == ([open_call_id] if open_call_id is not None else [])
+        checked_open += bool(waiting)
         if has_late:
             checked_late += 1
             continue
@@ -369,12 +410,7 @@ def test_generated_histories_are_well_formed_and_unchanged_without_late_results(
             # counted the older call's result for it). Only that case differs.
             base_invalid += 1
             continue
-        # MIT-2370: the open question's filler says it waits for the user;
-        # every other filler is the base's.
-        open_call_id = pending_ask_user_id(stored)
-        waiting = [m["tool_call_id"] for m in request if m.get("content") == ASK_USER_WAITING_CONTENT]
-        assert waiting == ([open_call_id] if open_call_id is not None else [])
-        checked_open += bool(waiting)
+        # Every other filler is the base's.
         request = [
             {**m, "content": _BASE_BACKFILL_CONTENT} if m.get("content") == ASK_USER_WAITING_CONTENT else m
             for m in request

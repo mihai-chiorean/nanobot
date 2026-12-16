@@ -36,7 +36,7 @@ from nanobot.runtime_context import (
     detach_runtime_context,
     reattach_runtime_context,
 )
-from nanobot.session.ask_ledger import ASK_USER_TOOL_NAME, pending_ask_user_id
+from nanobot.session.ask_ledger import ASK_USER_TOOL_NAME
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
@@ -133,6 +133,9 @@ class ContextGovernanceConfig:
     max_tool_result_chars: int
     context_window_tokens: int | None = None
     max_tokens: int | None = None
+    # MIT-2370: the open ``ask_user`` call (``ask_ledger.open_ask_call``),
+    # decided from the stored session where its timestamps are known.
+    open_ask_call_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -344,7 +347,10 @@ class ContextGovernor:
         updated = self.strip_placeholder_assistant_messages(messages)
         updated = self.strip_malformed_tool_calls(updated)
         updated = self.drop_orphan_tool_results(updated)
-        updated = self.backfill_missing_tool_results(updated)
+        updated = self.backfill_missing_tool_results(
+            updated,
+            open_ask_call_id=config.open_ask_call_id,
+        )
         return self.apply_tool_result_budget(config, updated)
 
     def fit_to_budget(
@@ -362,7 +368,10 @@ class ContextGovernor:
             force=True,
         )
         updated = self.drop_orphan_tool_results(updated)
-        updated = self.backfill_missing_tool_results(updated)
+        updated = self.backfill_missing_tool_results(
+            updated,
+            open_ask_call_id=config.open_ask_call_id,
+        )
         return self.ensure_request_fits(
             config,
             updated,
@@ -954,6 +963,8 @@ class ContextGovernor:
     def backfill_missing_tool_results(
         cls,
         messages: list[dict[str, Any]],
+        *,
+        open_ask_call_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Give every assistant tool call one result directly after it.
 
@@ -964,8 +975,9 @@ class ContextGovernor:
         ran (a reminder, a captionless image; MIT-2369); the answer stays the
         newest input the model reads. A call with no result anywhere gets a
         synthetic error result, except the open ``ask_user`` question
-        (``pending_ask_user_id``, MIT-2370), which is shown as waiting for
-        the user. The stored transcript is never reordered.
+        (``open_ask_call_id``: ``ask_ledger.open_ask_call``, the rule reply
+        routing and the ask ledger use; MIT-2370), shown as waiting for the
+        user at its newest ask. The stored transcript is never reordered.
 
         After a move the scan resumes where the moved block was, so every
         message that shifted up into that place is still repaired. Blocks
@@ -975,16 +987,15 @@ class ContextGovernor:
         updated = list(messages)
         changed = False
         moves_left = len(updated) * len(updated) + 1
-        open_call_id = pending_ask_user_id(messages)
         # The newest message asking it: an older ask reusing the id is not open.
         open_ask = next(
             (
                 message
                 for message in reversed(messages)
-                if (open_call_id, ASK_USER_TOOL_NAME) in cls._declared_tool_calls(message)
+                if (open_ask_call_id, ASK_USER_TOOL_NAME) in cls._declared_tool_calls(message)
             ),
             None,
-        )
+        ) if open_ask_call_id is not None else None
         index = 0
         while index < len(updated):
             calls = cls._declared_tool_calls(updated[index])
@@ -1025,7 +1036,7 @@ class ContextGovernor:
                 # need checking.
                 continue
             for call_id, name in missing:
-                waiting = updated[index] is open_ask and call_id == open_call_id
+                waiting = open_ask is not None and updated[index] is open_ask and call_id == open_ask_call_id
                 updated.insert(end, {
                     "role": "tool",
                     "tool_call_id": call_id,

@@ -539,6 +539,9 @@ class AgentRunSpec:
     # per-call observers (TP-05) can key their rows on the same id the
     # provenance record and the wire frames use.
     turn_id: str | None = None
+    # MIT-2370: the open ``ask_user`` call, shown to the model as waiting for
+    # the user (``ask_ledger.open_ask_call``, decided by the loop).
+    open_ask_call_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -827,6 +830,7 @@ class AgentRunner:
             max_tool_result_chars=spec.max_tool_result_chars,
             context_window_tokens=spec.runtime.context_window_tokens,
             max_tokens=spec.runtime.generation.max_tokens,
+            open_ask_call_id=spec.open_ask_call_id,
         )
         request_state = ModelRequestState(
             config=governance_config,
