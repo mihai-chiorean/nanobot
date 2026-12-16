@@ -99,6 +99,8 @@ class Row:
     channel: str = "websocket"
     sender_id: str = "user"
     input_role: Literal["user", "system"] | None = None
+    # The turn closed an earlier turn still pending on disk (MIT-2369).
+    closed_interrupted_turn: bool = False
 
 
 # What ``detect`` returns when the detector itself raises (recorded as-is).
@@ -450,6 +452,23 @@ ROWS: list[Row] = [
         content="You are executing periodic heartbeat tasks.",
         metadata={"_heartbeat_turn": True},
     ),
+    Row(
+        # MIT-2369: a reply arriving while an earlier turn is still pending on
+        # disk (a crash cut it off) closes that turn. No question was reported
+        # waiting while the marker was there, so the reply is no answer.
+        "reply_closes_interrupted_turn",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        closed_interrupted_turn=True,
+    ),
+    Row(
+        # The same reply on the WebUI path, where it first supersedes the
+        # recovery offer (``RecoveryCoordinator.admit`` stamps it).
+        "reply_supersedes_recovery",
+        [_user("go", 2), _ask_row(1, _call("call_a"))],
+        None,
+        metadata={"_superseded_recovery": True},
+    ),
 ]
 
 
@@ -478,6 +497,7 @@ def _context(row: Row) -> SimpleNamespace:
         session=session,
         msg=msg,
         history=session.get_history(),
+        closed_interrupted_turn=row.closed_interrupted_turn,
     )
 
 

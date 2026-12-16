@@ -34,6 +34,10 @@ RUNTIME_CHECKPOINT_KEY = "runtime_checkpoint"
 PENDING_USER_TURN_KEY = "pending_user_turn"
 RECOVERY_METADATA_KEY = "webui_recovery"
 RECOVERY_INBOUND_METADATA_KEY = "_webui_recovery_id"
+# Stamped on a new message that superseded a pending recovery (``admit``):
+# it closed the interrupted turn, so it is never an ``ask_user`` answer
+# (MIT-2369; no question was reported waiting while that turn was pending).
+RECOVERY_SUPERSEDED_INBOUND_META = "_superseded_recovery"
 PENDING_FOLLOWUPS_KEY = "pending_user_followups"
 PENDING_FOLLOWUP_ID_KEY = "_recovery_followup_id"
 PROVIDER_STATE_CHECKPOINT_VERSION_KEY = "provider_state_checkpoint_version"
@@ -586,6 +590,8 @@ class RecoveryCoordinator:
         state = recovery_state_from_metadata(session.metadata)
         if state and state["status"] in {"resuming", "awaiting_user", "failed"}:
             await self._cancel_active_recovery(message.session_key)
+            if session.metadata.get(PENDING_USER_TURN_KEY) is True:
+                message.metadata[RECOVERY_SUPERSEDED_INBOUND_META] = True
             restore_runtime_checkpoint(session)
             if not restore_pending_interruption(session, superseded=True):
                 append_recovery_interruption(session, superseded=True)

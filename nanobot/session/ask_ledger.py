@@ -63,6 +63,11 @@ ASK_ANSWER_TURN_ID_KEY = "ask_answer_turn_id"
 ASK_USER_CALL_ID_OUTBOUND_META = "_ask_user_call_id"
 
 _RECOVERY_INTERRUPTED_KEY = "_recovery_interrupted"
+# Session metadata set while a turn is pending: from the moment a user turn
+# (or an accepted answer) is stored until the save that ends the turn
+# (``nanobot.session.recovery.PENDING_USER_TURN_KEY``; that module imports the
+# session store, so the name is repeated here).
+_PENDING_USER_TURN_KEY = "pending_user_turn"
 
 
 def _utcnow() -> datetime:
@@ -231,6 +236,8 @@ def has_ask_user_call(messages: list[dict[str, Any]]) -> bool:
 def build_ask_ledger(
     messages: list[dict[str, Any]],
     history: list[dict[str, Any]],
+    *,
+    turn_pending: bool = False,
 ) -> dict[str, Any]:
     """Scan the transcript into ask facts.
 
@@ -238,6 +245,13 @@ def build_ask_ledger(
     ``history`` is the replay window the runtime answers from
     (``Session.get_history()``), exactly what ``_detect_ask_user_resume``
     reads.
+
+    ``turn_pending`` says the session has a turn pending (its marker is on
+    disk). A reply sent then is not an answer: while the turn runs it joins
+    that turn as a follow-up, and after a crash it closes the interrupted turn
+    (``AgentLoop._detect_ask_user_resume``). The fact is recorded only when it
+    holds back a call a reply would otherwise answer, so ordinary turns in a
+    chat with old asks change nothing here.
     """
     in_window: set[str] = set()
     for message in history:
@@ -304,11 +318,14 @@ def build_ask_ledger(
                 kept = [pending_entry, *kept[1:]]
         ordered = kept
 
-    return {
+    facts: dict[str, Any] = {
         "v": ASK_LEDGER_VERSION,
         "pending_call_id": pending_call_id,
         "asks": ordered,
     }
+    if turn_pending and pending_call_id is not None:
+        facts["turn_pending"] = True
+    return facts
 
 
 def _record_result(entry: dict[str, Any], row: Mapping[str, Any]) -> None:
@@ -334,6 +351,9 @@ def _record_result(entry: dict[str, Any], row: Mapping[str, Any]) -> None:
 
 def _digest(facts: Mapping[str, Any]) -> str:
     body = {key: facts.get(key) for key in ("v", "pending_call_id", "asks")}
+    if facts.get("turn_pending") is True:
+        # Only when set, so a ledger without it keeps its earlier digest.
+        body["turn_pending"] = True
     raw = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -365,7 +385,11 @@ def compute_ask_facts(session: Any) -> dict[str, Any] | None:
     metadata = cast(dict[str, Any], session.metadata)
     if not _session_answerable(metadata) or not has_ask_user_call(messages):
         return None
-    return build_ask_ledger(messages, session.get_history())
+    return build_ask_ledger(
+        messages,
+        session.get_history(),
+        turn_pending=metadata.get(_PENDING_USER_TURN_KEY) is True,
+    )
 
 
 def refresh_ask_ledger(session: Any) -> bool:
@@ -483,6 +507,10 @@ def _project_ask_state(
     pending_entry = next((e for e in entries if e.get("call_id") == pending), None)
     if pending_entry is not None and _entry_expired(pending_entry, current):
         pending_mode = "expired"
+    elif isinstance(pending, str) and ledger.get("turn_pending") is True:
+        # A turn is pending: a reply now is not an answer, so the call it
+        # would answer is reported parked until the turn ends.
+        pending_mode = "held"
     elif isinstance(pending, str):
         pending_mode = "waiting"
     else:
@@ -515,7 +543,7 @@ def _project_ask_state(
                 "asked_at": entry.get("asked_at"),
                 "expires_at": entry.get("expires_at"),
             }
-        elif call_id == pending:
+        elif call_id == pending and pending_mode == "expired":
             item["state"] = "expired"
             item["reason"] = "age"
         elif not entry.get("in_window"):
@@ -582,9 +610,12 @@ def pending_only_ledger(ledger: Mapping[str, Any] | None) -> dict[str, Any] | No
         return None
     pending = ledger.get("pending_call_id")
     entries = cast(list[dict[str, Any]], ledger.get("asks") or [])
-    return {
+    kept: dict[str, Any] = {
         "v": ledger.get("v"),
         "rev": ledger.get("rev", 0),
         "pending_call_id": pending,
         "asks": [entry for entry in entries if entry.get("call_id") == pending],
     }
+    if ledger.get("turn_pending") is True:
+        kept["turn_pending"] = True
+    return kept

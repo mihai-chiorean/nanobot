@@ -227,6 +227,10 @@ def test_resume_detection_matches_ledger() -> None:
         "producer_session_message",
         "producer_session_reply_timeout",
         "producer_heartbeat",
+        # MIT-2369: the ledger held these back while the earlier turn was
+        # pending (test_after_a_crash_the_older_question_stays_parked...).
+        "reply_closes_interrupted_turn",
+        "reply_supersedes_recovery",
     }
     for row in ROWS:
         assert detect(row) == row.expected, row.name
@@ -408,16 +412,20 @@ async def test_save_paths_keep_the_ledger_in_step(tmp_path: Path) -> None:
     session = loop.sessions.get_or_create(key)
     accepted = ask_state(during, session_key=key)
     assert _by_id(accepted)["call_q2"]["state"] == "answered"
-    # The older question is now the newest open one.
-    assert accepted["waiting"]["call_id"] == "call_q1"
+    # The older question is the newest open one, but the turn is pending:
+    # a reply now is a follow-up, so nothing is waiting until the turn ends.
+    assert accepted["waiting"] is None
+    assert _by_id(accepted)["call_q1"]["state"] == "parked"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     held.release.set()
     after_stop = _assert_in_step(loop.sessions, key)  # checkpoint restore + save
-    assert _by_id(ask_state(after_stop, session_key=key))["call_q2"]["state"] == "answered"
-    # Stop changed no ask: the restore save keeps the rev (no frame is sent).
-    assert after_stop["rev"] == during["rev"]
+    stopped = ask_state(after_stop, session_key=key)
+    assert _by_id(stopped)["call_q2"]["state"] == "answered"
+    # The save that ends the turn releases the older question (one frame).
+    assert stopped["waiting"]["call_id"] == "call_q1"
+    assert after_stop["rev"] > during["rev"]
 
     session.commit_summary_checkpoint("summary")  # compaction / idle archive
     loop.sessions.save(session)
@@ -827,7 +835,10 @@ ANSWER = "Blue-invented-answer"
 
 
 class _Model:
-    """Scripted model; a ``HOLD`` step streams a delta (when streaming) and waits."""
+    """Scripted model; a ``HOLD`` step streams a delta (when streaming) and waits.
+
+    A ``(HOLD, step)`` pair waits for the release, then plays ``step``.
+    """
 
     def __init__(self, steps: list[Any]) -> None:
         self.steps = list(steps)
@@ -847,6 +858,10 @@ class _Model:
             self.started.set()
             await self.release.wait()
             return LLMResponse(content="late", finish_reason="stop")
+        if isinstance(step, tuple) and step[0] == HOLD:
+            self.started.set()
+            await self.release.wait()
+            step = step[1]
         if isinstance(step, BaseException):
             raise step
         return step
@@ -1143,6 +1158,229 @@ async def test_the_answer_text_is_never_logged_on_accept_or_stop(tmp_path: Path)
         logger.remove(sink)
     assert logged
     assert not any(ANSWER in line for line in _own_logs(logged))
+
+
+# -- no question is waiting while a turn is pending (MIT-2369) --------------
+#
+# ``waiting`` means a plain reply now answers the question. While a turn is
+# pending (its marker on disk) a reply is not an answer: it joins the running
+# turn as a follow-up, or, after a crash, closes the interrupted turn.
+
+
+def _now_asked(call_id: str) -> dict[str, Any]:
+    return {"role": "assistant", "content": "", "tool_calls": [_call(call_id)], "timestamp": datetime.now().isoformat()}
+
+
+async def _parked_behind(loop: AgentLoop, chat_id: str) -> str:
+    """``call_b`` asked by the model, then a newer ``call_a``: a reply answers ``call_a``."""
+    await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id=chat_id, content="go"))
+    key = f"websocket:{chat_id}"
+    session = loop.sessions.get_or_create(key)
+    session.messages.append(_now_asked("call_a"))
+    loop.sessions.save(session)
+    blob = ask_state(_first_line(loop.sessions, key)[ASK_LEDGER_RECORD_FIELD], session_key=key)
+    assert blob["waiting"]["call_id"] == "call_a"
+    assert _by_id(blob)["call_b"]["state"] == "parked"
+    return key
+
+
+def _on_disk(loop: AgentLoop, key: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """``ask_state`` of the stored record, and the list row's ``pending_ask``."""
+    from nanobot.webui.session_list_index import ASK_PENDING_INDEX_FIELD, list_webui_sessions
+
+    stored = _first_line(loop.sessions, key)[ASK_LEDGER_RECORD_FIELD]
+    blob = ask_state(stored, session_key=key)
+    rows = [row for row in list_webui_sessions(SessionManager(loop.sessions.workspace)) if row.get("key") == key]
+    assert len(rows) == 1
+    pending_ask = ask_ledger.pending_ask_summary(rows[0].get(ASK_PENDING_INDEX_FIELD), session_key=key)
+    return blob, pending_ask
+
+
+def _assert_held(loop: AgentLoop, key: str, call_id: str = "call_b") -> dict[str, Any]:
+    blob, pending_ask = _on_disk(loop, key)
+    assert blob["waiting"] is None
+    assert _by_id(blob)[call_id]["state"] == "parked"
+    assert pending_ask is None
+    return blob
+
+
+def _assert_waiting(loop: AgentLoop, key: str, call_id: str = "call_b") -> dict[str, Any]:
+    blob, pending_ask = _on_disk(loop, key)
+    assert blob["waiting"] is not None and blob["waiting"]["call_id"] == call_id
+    assert _by_id(blob)[call_id]["state"] == "waiting"
+    assert pending_ask is not None and pending_ask["call_id"] == call_id
+    return blob
+
+
+def _answer(chat_id: str, content: str = ANSWER) -> InboundMessage:
+    return InboundMessage(channel="websocket", sender_id="user", chat_id=chat_id, content=content)
+
+
+@pytest.mark.asyncio
+async def test_while_the_answering_turn_runs_the_older_question_is_parked(tmp_path: Path) -> None:
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "held")
+    task = asyncio.create_task(loop._dispatch_one(_answer("held"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    blob = _assert_held(loop, key)
+    assert _by_id(blob)["call_a"]["state"] == "answered"
+    model.release.set()
+    await task
+
+
+@pytest.mark.asyncio
+async def test_after_the_answering_turn_ends_the_older_question_is_waiting(tmp_path: Path) -> None:
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "finish")
+    seen = _states_seen(loop, key)
+    task = asyncio.create_task(loop._dispatch_one(_answer("finish"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    during = _assert_held(loop, key)
+    frames_during = len(seen)
+    model.release.set()
+    await task
+    after = _assert_waiting(loop, key)
+    assert after["rev"] > during["rev"]
+    # One frame for the change, carrying the question now waiting.
+    assert len(seen) == frames_during + 1
+    last = seen[-1]
+    assert last is not None and last["waiting"]["call_id"] == "call_b" and last["rev"] == after["rev"]
+
+
+@pytest.mark.asyncio
+async def test_after_stop_the_older_question_is_waiting(tmp_path: Path) -> None:
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "stop")
+    task = asyncio.create_task(loop._dispatch_one(_answer("stop"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    during = _assert_held(loop, key)
+    loop._stopping_sessions.add(key)  # pyright: ignore[reportPrivateUsage]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    loop._stopping_sessions.discard(key)  # pyright: ignore[reportPrivateUsage]
+    model.release.set()
+    after = _assert_waiting(loop, key)
+    assert after["rev"] > during["rev"]
+    assert _by_id(after)["call_a"]["state"] == "answered"
+
+
+@pytest.mark.asyncio
+async def test_after_a_failed_answering_turn_the_older_question_is_waiting(tmp_path: Path) -> None:
+    model = _Model([_ask("call_b"), (HOLD, RuntimeError("invented provider failure"))])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "failed")
+    task = asyncio.create_task(loop._dispatch_one(_answer("failed"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    during = _assert_held(loop, key)
+    model.release.set()
+    await task  # the turn raised; the loop reported it failed
+    after = _assert_waiting(loop, key)
+    assert after["rev"] > during["rev"]
+    assert _by_id(after)["call_a"]["state"] == "answered"
+    assert "pending_user_turn" not in _first_line(loop.sessions, key)["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_asked_in_the_answering_turn_is_the_one_waiting(tmp_path: Path) -> None:
+    model = _Model([_ask("call_b"), (HOLD, _ask("call_c"))])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, "again")
+    task = asyncio.create_task(loop._dispatch_one(_answer("again"), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    _assert_held(loop, key)
+    model.release.set()
+    await task
+    after = _assert_waiting(loop, key, "call_c")
+    states = _by_id(after)
+    assert states["call_b"]["state"] == "parked"
+    assert states["call_a"]["state"] == "answered"
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_pending_turn_holds_the_open_question(tmp_path: Path) -> None:
+    """A reminder turn running while a question is open: the question is parked until it ends."""
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    await loop._process_message(InboundMessage(channel="websocket", sender_id="user", chat_id="cron", content="go"))
+    key = "websocket:cron"
+    before = _assert_waiting(loop, key)
+    task = asyncio.create_task(
+        loop._dispatch_one(
+            InboundMessage(
+                channel="websocket",
+                sender_id="cron",
+                chat_id="cron",
+                content="Reminder: invented plants",
+                metadata={"_cron_trigger": {"job_id": "job_1", "run_id": "run_1"}},
+            ),
+            asyncio.Queue(),
+        )
+    )
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    during = _assert_held(loop, key)
+    assert during["rev"] > before["rev"]
+    model.release.set()
+    await task
+    after = _assert_waiting(loop, key)
+    assert after["rev"] > during["rev"]
+    assert _ask_results(loop.sessions.get_or_create(key), "call_b") == []
+
+
+async def _crash_mid_answer(tmp_path: Path, chat_id: str) -> tuple[str, _Model]:
+    """The answering turn is cut off by a shutdown: its marker stays on disk."""
+    model = _Model([_ask("call_b"), HOLD])
+    loop = _model_loop(tmp_path, model)
+    key = await _parked_behind(loop, chat_id)
+    task = asyncio.create_task(loop._dispatch_one(_answer(chat_id), asyncio.Queue()))
+    await asyncio.wait_for(model.started.wait(), timeout=5)
+    loop.preserve_inflight_turns_on_shutdown()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    model.release.set()
+    record = _first_line(loop.sessions, key)
+    assert record["metadata"].get("pending_user_turn") is True
+    return key, model
+
+
+@pytest.mark.asyncio
+async def test_after_a_crash_the_older_question_stays_parked_and_a_reply_is_no_answer(tmp_path: Path) -> None:
+    key, _ = await _crash_mid_answer(tmp_path, "crash")
+    model = _Model([LLMResponse(content="fresh", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)  # the restarted process
+    _assert_held(loop, key)
+    await loop._dispatch_one(_answer("crash", "Green-invented-reply"), asyncio.Queue())
+    session = loop.sessions.get_or_create(key)
+    # The reply closed the interrupted turn and ran as an ordinary message.
+    assert _ask_results(session, "call_b") == []
+    assert _ask_results(session, "call_a") == [ANSWER]
+    assert any(m.get("role") == "user" and "Green-invented-reply" in _text(m) for m in session.messages)
+    _assert_waiting(loop, key)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_supersedes_a_crashed_turn_is_no_answer(tmp_path: Path) -> None:
+    """The WebUI path: the reply first supersedes the recovery offer."""
+    from nanobot.session.recovery import RecoveryCoordinator
+
+    key, _ = await _crash_mid_answer(tmp_path, "offer")
+    model = _Model([LLMResponse(content="fresh", finish_reason="stop")])
+    loop = _model_loop(tmp_path, model)
+    coordinator = RecoveryCoordinator(loop.sessions, loop.bus)
+    await coordinator.scan()
+    assert loop.sessions.get_or_create(key).metadata["webui_recovery"]["status"] == "awaiting_user"
+    _assert_held(loop, key)
+    reply = _answer("offer", "Green-invented-reply")
+    assert await coordinator.admit(reply) is True
+    await loop._dispatch_one(reply, asyncio.Queue())
+    session = loop.sessions.get_or_create(key)
+    assert _ask_results(session, "call_b") == []
+    assert any(m.get("role") == "user" and "Green-invented-reply" in _text(m) for m in session.messages)
+    _assert_waiting(loop, key)
 
 
 @pytest.mark.asyncio

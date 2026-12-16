@@ -15,7 +15,8 @@ running invented chats through the real serializers:
 The chats cover every state (``waiting``, ``parked``, ``answered`` with and
 without the answering turn, ``not_asked`` interrupted and error, ``expired``
 age, archived and superseded), an answer accepted while its turn still runs
-(stored at once, so the question parked behind it is already waiting), a record written by
+(stored at once; the question parked behind it stays parked until that turn
+ends, since a reply meanwhile joins the turn), a record written by
 an older runtime (``rev`` 0), a chat that never asked anything, and a call id
 the model reused (one entry per call id: the latest ask).
 
@@ -154,8 +155,8 @@ TRANSCRIPTS: dict[str, tuple[list[dict[str, Any]], int]] = {
         0,
     ),
     # A reply was accepted as the answer and its turn is still running. The
-    # answer is already stored (MIT-2369), so the question parked behind it is
-    # now the one a reply answers.
+    # answer is already stored (MIT-2369); the question parked behind it stays
+    # parked while the turn is pending (a reply now joins that turn).
     CHAT_ANSWERING: (
         [
             _user("Pick the invented colour", 2),
@@ -247,11 +248,13 @@ async def _build_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         manager.save(session)
         append_transcript_object(key, {"event": "user", "chat_id": chat_id, "text": "invented", "turn_id": "turn-00", "created_at_ms": 1_893_456_000_000})
     # The runtime stores an accepted answer with a full save before the
-    # answering turn's model call (MIT-2369): the same save, after the others.
+    # answering turn's model call (MIT-2369): the answer row and the pending
+    # turn marker, the same save, after the others.
     answering = manager.get_or_create(f"websocket:{CHAT_ANSWERING}")
     answering.messages.append(
         {**_result("call_being_answered", "Blue", 0), ASK_ANSWER_TURN_ID_KEY: "turn-23"}
     )
+    answering.metadata["pending_user_turn"] = True
     manager.save(answering)
     # Make the older-runtime record look like one written before the ledger.
     older_path = manager._get_session_path(f"websocket:{CHAT_OLDER_RUNTIME}")  # pyright: ignore[reportPrivateUsage]

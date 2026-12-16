@@ -149,6 +149,7 @@ from nanobot.session.model_selection import (
 from nanobot.session.recovery import (
     PENDING_FOLLOWUP_ID_KEY,
     RECOVERY_INBOUND_METADATA_KEY,
+    RECOVERY_SUPERSEDED_INBOUND_META,
     RecoveryAdmission,
     acknowledge_pending_followups,
     pending_followups,
@@ -312,6 +313,11 @@ class TurnContext:
     # of the pending tool call. The answer is stored as that call's tool
     # result before the model runs (MIT-2369), never as a fresh user message.
     ask_user_resume_id: str | None = None
+    # Set when this turn found an earlier turn still pending (its marker on
+    # disk: the process stopped mid-turn) and closed it. Its text is then not
+    # an answer: the ask ledger reported no question waiting while that turn
+    # was pending (MIT-2369).
+    closed_interrupted_turn: bool = False
     initial_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     request_context: RequestContext | None = None
@@ -1535,6 +1541,11 @@ class AgentLoop:
             or not ctx.session.policy.persist
             or self._shared_room_turn(ctx.msg)
             or turn_continuation.internal_continuation_inbound(ctx.msg.metadata)
+            # A reply sent while an earlier turn was still pending (after a
+            # crash, before Continue or Dismiss) closes that turn and runs as
+            # an ordinary message: no question was reported waiting then.
+            or ctx.closed_interrupted_turn
+            or ctx.msg.metadata.get(RECOVERY_SUPERSEDED_INBOUND_META) is True
         ):
             return None
         if not ctx.msg.content.strip():
@@ -2747,6 +2758,27 @@ class AgentLoop:
                 else:
                     await self._mark_chat_message_processed(msg)
 
+    def _close_failed_turn(self, msg: InboundMessage) -> None:
+        """End a turn that raised as a stopped turn ends: its pending marker goes.
+
+        The failure is already reported to the client, so a restart must not
+        offer to continue it. The save that clears the marker also lets the
+        ask ledger report a question waiting again (MIT-2369): while the
+        marker was on disk, none was.
+        """
+        try:
+            session = self.sessions.get_or_create(self._effective_session_key(msg))
+            if restore_runtime_checkpoint(session) or restore_pending_interruption(session):
+                self._clear_pending_user_turn(session)
+                self.sessions.save(session)
+        except Exception as exc:
+            # No traceback: the session's frames hold the user's text.
+            logger.warning(
+                "Could not close the failed turn for {}: {}",
+                msg.session_key,
+                type(exc).__name__,
+            )
+
     def _cancellation_is_user_stop(self, session_key: str) -> bool:
         """Whether the cancellation unwinding now is an explicit ``/stop``.
 
@@ -2970,6 +3002,7 @@ class AgentLoop:
                         logger.warning("Turn failed for session {}: answer not stored", session_key)
                     else:
                         logger.exception("Error processing message for session {}", session_key)
+                    self._close_failed_turn(msg)
                     with suppress(Exception):
                         await self.record_work_status(
                             msg,
@@ -3468,6 +3501,7 @@ class AgentLoop:
         if ctx.kind is TurnKind.USER:
             self.workspace_scopes.persist_message_scope(session, msg)
 
+        had_pending_turn = session.metadata.get(self._PENDING_USER_TURN_KEY) is True
         if restore_runtime_checkpoint(session):
             self.sessions.save(session)
         if (
@@ -3475,6 +3509,9 @@ class AgentLoop:
             and restore_pending_interruption(session)
         ):
             self.sessions.save(session)
+        ctx.closed_interrupted_turn = (
+            had_pending_turn and self._PENDING_USER_TURN_KEY not in session.metadata
+        )
 
     async def _compact_session(self, ctx: TurnContext) -> None:
         session = ctx.require_session()
