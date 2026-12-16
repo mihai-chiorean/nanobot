@@ -441,12 +441,13 @@ ROWS: list[Row] = [
     ),
     Row(
         # The heartbeat job runs in its own ``heartbeat`` session through
-        # ``process_direct`` and carries no marker of its own. Not typed by
-        # the user, but unchanged by MIT-2369: nothing marks it yet.
+        # ``process_direct``; nobody can type into that session. Recorded with
+        # the marker the heartbeat producer stamps (``_heartbeat_turn``).
         "producer_heartbeat",
         [_user("go", 2), _ask_row(1, _call("call_a"))],
         "call_a",
         content="You are executing periodic heartbeat tasks.",
+        metadata={"_heartbeat_turn": True},
     ),
 ]
 
