@@ -1606,6 +1606,7 @@ async def test_webui_message_scope_inherits_persisted_session_scope(
         gateway=_basic_handler(bus, session_manager=sessions, workspace_path=default_workspace),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = ("127.0.0.1", 50123)
 
     await channel._dispatch_envelope(
@@ -1775,6 +1776,7 @@ async def test_webui_scope_expands_home_project_path(
         gateway=_basic_handler(bus, session_manager=SessionManager(tmp_path / "sessions"), workspace_path=default_workspace),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = ("127.0.0.1", 50123)
 
     await channel._dispatch_envelope(
@@ -1849,6 +1851,7 @@ async def test_webui_scope_rejects_running_scope_change(bus: MagicMock, tmp_path
         gateway=_basic_handler(bus, session_manager=sessions, workspace_path=default_workspace),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = ("127.0.0.1", 50123)
 
     await channel._dispatch_envelope(
@@ -1907,6 +1910,7 @@ async def test_webui_set_workspace_scope_rejects_running_chat(bus: MagicMock, tm
         gateway=_basic_handler(bus, session_manager=sessions, workspace_path=default_workspace),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = ("127.0.0.1", 50123)
 
     await channel._dispatch_envelope(
@@ -2093,6 +2097,7 @@ async def test_remote_webui_scope_rejects_full_access_for_custom_scope(
         gateway=_basic_handler(bus, session_manager=sessions, workspace_path=default_workspace),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = ("203.0.113.8", 50123)
 
     await channel._dispatch_envelope(
@@ -2137,6 +2142,7 @@ async def test_native_webui_scope_allows_custom_scope_without_loopback(
         ),
     )
     conn = AsyncMock()
+    channel._webui_connections.add(conn)
     conn.remote_address = None
 
     await channel._dispatch_envelope(

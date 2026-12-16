@@ -19,6 +19,7 @@ from nanobot.security.workspace_access import (
     build_workspace_scope,
     default_workspace_scope,
     validate_workspace_scope_payload,
+    workspace_scope_within_ceiling,
 )
 from nanobot.webui.session_identity import webui_session_key
 
@@ -137,14 +138,23 @@ def default_scope_for_webui(
     default_workspace: Path,
     default_restrict_to_workspace: bool,
 ) -> WorkspaceScope:
+    operator_default = default_workspace_scope(
+        default_workspace,
+        default_restrict_to_workspace,
+        source_channel=_WEBUI_SCOPE_CHANNEL,
+    )
     mode = read_webui_default_access_mode()
     if mode == "default":
-        return default_workspace_scope(
-            default_workspace,
-            default_restrict_to_workspace,
-            source_channel=_WEBUI_SCOPE_CHANNEL,
-        )
-    return build_workspace_scope(default_workspace, mode, source_channel=_WEBUI_SCOPE_CHANNEL)
+        return operator_default
+    preferred = build_workspace_scope(default_workspace, mode, source_channel=_WEBUI_SCOPE_CHANNEL)
+    # A UI preference cannot raise the operator-configured ceiling.
+    if not workspace_scope_within_ceiling(
+        preferred,
+        default_workspace=default_workspace,
+        default_restrict_to_workspace=default_restrict_to_workspace,
+    ):
+        return operator_default
+    return preferred
 
 
 def workspaces_payload(
@@ -156,22 +166,15 @@ def workspaces_payload(
     folder_picker_available: bool = False,
 ) -> dict[str, Any]:
     default_access_mode = read_webui_default_access_mode()
-    default_scope = (
-        default_workspace_scope(
-            default_workspace,
-            default_restrict_to_workspace,
-            source_channel=_WEBUI_SCOPE_CHANNEL,
-        )
-        if default_access_mode == "default"
-        else build_workspace_scope(default_workspace, default_access_mode, source_channel=_WEBUI_SCOPE_CHANNEL)
-    )
+    default_scope = default_scope_for_webui(default_workspace, default_restrict_to_workspace)
     return {
         "schema_version": WEBUI_WORKSPACE_STATE_SCHEMA_VERSION,
         "default_access_mode": default_access_mode,
         "default_scope": default_scope.payload(),
         "controls": {
             "can_change_project": can_change_project,
-            "can_use_full_access": can_use_full_access,
+            # The operator's workspace restriction is a ceiling, not a default.
+            "can_use_full_access": can_use_full_access and not default_restrict_to_workspace,
             "can_pick_folder": folder_picker_available,
         },
     }
@@ -196,6 +199,14 @@ class WebUIWorkspaceController:
         return default_scope_for_webui(
             self._default_workspace,
             self._default_restrict_to_workspace,
+        )
+
+    def baseline_scope(self) -> WorkspaceScope:
+        """Return the operator-configured scope, ignoring WebUI preferences."""
+        return default_workspace_scope(
+            self._default_workspace,
+            self._default_restrict_to_workspace,
+            source_channel=_WEBUI_SCOPE_CHANNEL,
         )
 
     def restricted_default_scope(self) -> WorkspaceScope:
@@ -234,22 +245,32 @@ class WebUIWorkspaceController:
             return default_scope
         return self._scope_from_metadata_value(raw_scope, default_scope=default_scope)
 
-    def scope_for_session_key(self, session_key: str) -> WorkspaceScope:
+    def scope_for_session_key(
+        self,
+        session_key: str,
+        *,
+        default_scope: WorkspaceScope | None = None,
+    ) -> WorkspaceScope:
+        if default_scope is None:
+            default_scope = self.default_scope()
         draft = self._draft_scopes.get(session_key)
         if draft is not None:
             self._draft_scopes.move_to_end(session_key)
             return draft
         if self._sessions is None:
-            return self.default_scope()
+            return default_scope
         data = self._sessions.read_session_metadata(session_key)
         if not isinstance(data, dict):
-            return self.default_scope()
+            return default_scope
         metadata = data.get("metadata", {})
         if not isinstance(metadata, dict) or WORKSPACE_SCOPE_METADATA_KEY not in metadata:
-            return self.default_scope()
+            return default_scope
         metadata_data = cast(dict[str, Any], metadata)
+        # A stored scope above the operator ceiling (for example one saved
+        # before the ceiling existed) fails validation and falls back here.
         return self._scope_from_metadata_value(
-            cast(object, metadata_data.get(WORKSPACE_SCOPE_METADATA_KEY))
+            cast(object, metadata_data.get(WORKSPACE_SCOPE_METADATA_KEY)),
+            default_scope=default_scope,
         )
 
     def payload(
@@ -275,7 +296,22 @@ class WebUIWorkspaceController:
         can_change_project: bool,
         can_use_full_access: bool,
     ) -> WorkspaceScope:
-        current = self.scope_for_session_key(session_key) if session_key else self.default_scope()
+        # Operator config is the authority for a connection that may not select
+        # projects. An owner's UI preference never applies to such a client,
+        # and nothing it uses may exceed the operator ceiling.
+        baseline = self.baseline_scope()
+        default = self.default_scope() if can_change_project else baseline
+        current = (
+            self.scope_for_session_key(session_key, default_scope=default)
+            if session_key
+            else default
+        )
+        if not workspace_scope_within_ceiling(
+            current,
+            default_workspace=self._default_workspace,
+            default_restrict_to_workspace=self._default_restrict_to_workspace,
+        ):
+            current = baseline
         raw = envelope.get(WORKSPACE_SCOPE_METADATA_KEY)
         if raw is None:
             scope = current
@@ -286,6 +322,10 @@ class WebUIWorkspaceController:
                 default_restrict_to_workspace=self._default_restrict_to_workspace,
                 source_channel=_WEBUI_SCOPE_CHANNEL,
             )
+        # A connection that may not select projects works in the chat's current
+        # scope: the owner's saved choice when it is within the ceiling (so it
+        # is never above what the operator allows), otherwise the baseline. It
+        # may narrow access on that project but never move or widen it.
         if not can_change_project and not _scope_change_is_non_escalating(current, scope):
             raise WorkspaceScopeError(
                 "project selection is unavailable for this connection",

@@ -452,15 +452,6 @@ class GatewayHTTPHandler:
             mcp_oauth_redirect_uri=self._mcp_oauth_redirect_uri,
         )
 
-    def workspace_project_selection_available(self, connection: Any) -> bool:
-        """Return whether an authenticated WebUI may submit a server path.
-
-        Project paths are interpreted by the gateway, not by the browser. The
-        WebUI route and WebSocket handshake already authenticate the caller,
-        so remote clients can use the manual server-path picker as well.
-        """
-        return True
-
     def workspace_full_access_available(
         self,
         connection: Any,
@@ -2051,7 +2042,7 @@ class GatewayHTTPHandler:
             return _http_error(401, "Unauthorized")
         return _http_json_response(
             self.workspaces.payload(
-                can_change_project=self.workspace_project_selection_available(connection),
+                can_change_project=True,  # This HTTP route requires owner API authentication.
                 can_use_full_access=self.workspace_full_access_available(
                     connection,
                     request.headers,

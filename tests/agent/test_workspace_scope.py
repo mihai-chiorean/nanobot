@@ -197,7 +197,7 @@ async def test_restricted_project_can_read_agent_skills_and_exact_history(tmp_pa
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "restricted"},
         default_workspace=agent_workspace,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
 
     token = bind_workspace_scope(scope)
@@ -248,7 +248,7 @@ async def test_restricted_project_reads_history_from_linked_agent_workspace(
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "restricted"},
         default_workspace=linked_agent_workspace,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
 
     token = bind_workspace_scope(scope)
@@ -274,7 +274,7 @@ async def test_filesystem_write_tool_full_scope_allows_outside_project(tmp_path:
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "full"},
         default_workspace=tmp_path,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
     token = bind_workspace_scope(scope)
     try:
@@ -358,7 +358,7 @@ async def test_exec_full_scope_allows_explicit_cwd_outside_project(
     scope = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "full"},
         default_workspace=tmp_path,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
     token = bind_workspace_scope(scope)
     try:
@@ -404,7 +404,7 @@ def test_image_reference_scope_restricted_blocks_outside_and_full_allows(tmp_pat
     full = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "full"},
         default_workspace=tmp_path,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
     token = bind_workspace_scope(full)
     try:
@@ -437,7 +437,7 @@ def test_message_media_scope_restricted_blocks_outside_and_full_allows(tmp_path:
     full = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "full"},
         default_workspace=tmp_path,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
     token = bind_workspace_scope(full)
     try:
@@ -520,7 +520,7 @@ async def test_cli_app_scope_controls_working_dir(
     full = validate_workspace_scope_payload(
         {"project_path": str(project), "access_mode": "full"},
         default_workspace=tmp_path,
-        default_restrict_to_workspace=True,
+        default_restrict_to_workspace=False,  # tool behaviour under a bound scope, not the ceiling
     )
     token = bind_workspace_scope(full)
     try:
