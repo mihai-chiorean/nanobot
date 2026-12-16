@@ -34,6 +34,7 @@ from nanobot.session.ask_ledger import (
     ask_state,
     build_ask_ledger,
     compute_ask_facts,
+    open_ask_call,
     stored_ask_ledger,
 )
 from nanobot.session.manager import Session, SessionManager
@@ -1958,6 +1959,16 @@ async def test_routing_ask_state_and_the_placeholder_agree(tmp_path: Path, case:
     assert routed == expected
     assert (waiting or {}).get("call_id") == expected
     assert shown_waiting == ([expected] if expected is not None else [])
+
+
+def test_a_shared_room_has_no_open_question() -> None:
+    """Room turns never answer a parked call, so none is shown as waiting there."""
+    rows, expected = _AGREEMENT_CASES["superseded"]
+    session = Session(key="websocket:room")
+    session.messages.extend(dict(m) for m in rows)
+
+    assert open_ask_call(session.messages, session.get_history(), {}) == expected
+    assert open_ask_call(session.messages, session.get_history(), {"shared_room": True}) is None
 
 
 def test_clearing_a_chat_empties_the_ledger_at_a_higher_rev(tmp_path: Path) -> None:
