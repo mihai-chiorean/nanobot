@@ -229,7 +229,10 @@ async def test_room_credential_is_401(env: Any) -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        "/api/webui/automations/delete",
+        # ``/api/webui/automations/delete`` is the second owner-bearer HTTP
+        # mutation since MIT-2367 (``test_automation_delete_http``); its
+        # siblings stay WS-only.
+        "/api/webui/automations/disable",
         "/api/webui/skills/delete",
         "/api/webui/sidebar-state/update",
         "/api/webui/recovery/dismiss",

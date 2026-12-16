@@ -157,6 +157,12 @@ _PUBLISHED_FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 _OWNER_HTTP_SESSION_DELETE_RE = re.compile(r"^/api/sessions/([^/]+)/delete$")
+# Owner-bearer automation delete over plain HTTP (MIT-2367). Matched by exact
+# string equality in ``dispatch``: the other automation actions on the same
+# prefix (enable, disable, run, update) stay WebSocket-only.
+_OWNER_HTTP_AUTOMATION_DELETE_PATH = "/api/webui/automations/delete"
+_OWNER_HTTP_AUTOMATION_DELETE_MAX_BODY = 4096
+_OWNER_HTTP_AUTOMATION_ID_MAX_LEN = 256
 
 
 def _quoted_etag(revision: str) -> str:
@@ -513,6 +519,14 @@ class GatewayHTTPHandler:
                     request, owner_delete.group(1)
                 )
                 return response
+            if (
+                got == _OWNER_HTTP_AUTOMATION_DELETE_PATH
+                and getattr(request, "method", "GET") == "POST"
+            ):
+                # Exact path, POST only. Any other method on this path falls
+                # through to the WS-mutation gate below and keeps its 405.
+                response = await self._handle_owner_http_automation_delete(request)
+                return response
             if got == "/api/settings/update":
                 # Plain-HTTP owner route (MIT-1431). The WebUI settings editor
                 # reaches this with an owner API bearer token, exactly as the
@@ -594,6 +608,45 @@ class GatewayHTTPHandler:
         if not self.tokens.check_api_token(request):
             return _http_error(401, "Unauthorized")
         return self._handle_session_delete(request, key)
+
+    async def _handle_owner_http_automation_delete(self, request: WsRequest) -> Response:
+        """Owner-bearer ``POST /api/webui/automations/delete`` (MIT-2367).
+
+        The app's token comes from ``/auth/token`` (``issue_client_token``), so
+        its WebSocket is a "client" socket and the WS ``automation.delete``
+        frame answers 403. This route lets that token delete one automation
+        over plain HTTP, exactly like ``_handle_owner_http_session_delete``:
+        the owner API token itself (``tokens.check_api_token``), never the
+        trusted-proxy shortcut, and no room credential. The other automation
+        actions stay WebSocket-only.
+
+        Body: ``{"id": "<automation id>"}``. Past the gate the request runs
+        the same ``delete`` action the WS frame reaches, so protected system
+        jobs are refused (403) and an unknown id is 404. Success is
+        ``{"deleted": true, "id": ...}``.
+        """
+        if not self.tokens.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        raw_body = getattr(request, "body", b"") or b""
+        if len(raw_body) > _OWNER_HTTP_AUTOMATION_DELETE_MAX_BODY:
+            return _http_error(413, "Payload Too Large")
+        body = request_json(request)
+        if body is None:
+            return _http_error(400, "invalid JSON body")
+        job_id = body.get("id")
+        if (
+            not isinstance(job_id, str)
+            or not job_id.strip()
+            or len(job_id) > _OWNER_HTTP_AUTOMATION_ID_MAX_LEN
+        ):
+            return _http_error(400, "missing or invalid automation id")
+        # Hand the id to the shared action through the mutation-payload slot,
+        # so a query string on this request can never select a different job.
+        setattr(request, _WEBUI_MUTATION_PAYLOAD_ATTR, {"id": job_id.strip()})
+        response = await self._handle_webui_automation_action(request, "delete")
+        if response.status_code != 200:
+            return response
+        return _http_json_response({"deleted": True, "id": job_id.strip()})
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if self.settings_routes.is_mutation_path(path):
