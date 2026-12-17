@@ -54,8 +54,13 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.providers.conversation_state import ProviderConversationStateController
-from nanobot.providers.inference_gateway import model_unavailable_message
+from nanobot.providers.inference_gateway import (
+    PromptTooLong,
+    model_unavailable_message,
+    prompt_too_long_message,
+)
 from nanobot.runtime_release import release_id
+from nanobot.session.chat_model import PROMPT_MARGIN
 from nanobot.session.summary import SessionSummaryCheckpoint
 from nanobot.utils.helpers import (
     build_assistant_message,
@@ -542,6 +547,10 @@ class AgentRunSpec:
     # MIT-2370: the open ``ask_user`` call, shown to the model as waiting for
     # the user (``ask_ledger.open_ask_call``, decided by the loop).
     open_ask_call_id: str | None = None
+    # MIT-2378: the prompt limit of the turn's model at an inference gateway,
+    # when it is below the configured context window. Requests are trimmed to
+    # it (with a margin) for that model only; compaction is unaffected.
+    max_prompt_tokens: int | None = None
 
 
 @dataclass(slots=True)
@@ -558,6 +567,9 @@ class AgentRunResult:
     stop_reason: str = "completed"
     error: str | None = None
     failure_error_kind: str | None = None
+    # MIT-2378: what the inference gateway said about a ``model_unavailable``
+    # or ``prompt_too_long`` failure (public fields only), for ``turn_end``.
+    failure_detail: dict[str, Any] | None = None
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     had_injections: bool = False
     # Terminal tail to emit when the preceding final-content prefix was already streamed.
@@ -565,6 +577,27 @@ class AgentRunResult:
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     summary_checkpoint: SessionSummaryCheckpoint | None = field(default=None, repr=False)
     provider_compaction_applied: bool = field(default=False, repr=False)
+
+
+def _gateway_failure_detail(response: LLMResponse) -> dict[str, Any] | None:
+    """The public fields of an inference gateway refusal, for ``turn_end``."""
+    unavailable = response.model_unavailable
+    if LLMProvider.is_model_unavailable_response(response) and unavailable is not None:
+        return {
+            "model": unavailable.model,
+            "status": unavailable.status,
+            "status_code": unavailable.status_code,
+            "status_reason": unavailable.status_reason,
+            "status_until": unavailable.status_until,
+        }
+    too_long = response.prompt_too_long
+    if LLMProvider.is_prompt_too_long_response(response) and too_long is not None:
+        return {
+            "model": too_long.model,
+            "max_prompt_tokens": too_long.max_prompt_tokens,
+            "prompt_tokens": too_long.prompt_tokens,
+        }
+    return None
 
 
 class AgentRunner:
@@ -797,6 +830,7 @@ class AgentRunner:
         round_usages: list[LLMUsage] = []
         error: str | None = None
         failure_error_kind: str | None = None
+        failure_detail: dict[str, Any] | None = None
         stop_reason = "completed"
         tool_events: list[dict[str, Any]] = []
         external_lookup_counts: dict[str, int] = {}
@@ -837,6 +871,11 @@ class AgentRunner:
             conversation=conversation_state,
             compaction=compaction,
             events=spec.events,
+            prompt_cap_tokens=(
+                max(1, int(spec.max_prompt_tokens * PROMPT_MARGIN))
+                if spec.max_prompt_tokens
+                else None
+            ),
         )
 
         async def end_length_segment(*, interrupted: bool) -> None:
@@ -1364,6 +1403,8 @@ class AgentRunner:
                         final_content = model_unavailable_message(
                             response.model_unavailable
                         )
+                    elif LLMProvider.is_prompt_too_long_response(response):
+                        final_content = prompt_too_long_message(response.prompt_too_long)
                     elif LLMProvider.is_arrearage_response(response):
                         final_content = _ARREARAGE_ERROR_MESSAGE
                     else:
@@ -1385,6 +1426,7 @@ class AgentRunner:
                         length_recovery_parts.clear()
                         continue
                     failure_error_kind = LLMProvider.public_error_kind(response)
+                    failure_detail = _gateway_failure_detail(response)
                     break
                 if is_blank_text(clean):
                     final_content = EMPTY_FINAL_RESPONSE_MESSAGE
@@ -1490,6 +1532,7 @@ class AgentRunner:
             stop_reason=stop_reason,
             error=error,
             failure_error_kind=failure_error_kind,
+            failure_detail=failure_detail,
             tool_events=tool_events,
             had_injections=had_injections,
             pending_stream_content=pending_stream_content,
@@ -1531,9 +1574,11 @@ class AgentRunner:
         request_state: ModelRequestState,
         malformed_retry: bool = False,
         transcript: list[dict[str, Any]] | None,
+        prompt_retry: bool = False,
     ) -> tuple[LLMResponse, LLMUsage]:
         tool_definitions = spec.tools.get_definitions()
         self._record_model_call(spec, context.iteration, tool_definitions)
+        source_messages = messages
         messages, provider_context = await self.context_governor.prepare_request(
             request_state,
             messages,
@@ -1676,6 +1721,39 @@ class AgentRunner:
         )
         request_state.provider_compaction_applied |= response.provider_compaction_applied
         round_usage = self._record_request_usage(spec, request_state, response)
+        too_long = response.prompt_too_long
+        if (
+            not prompt_retry
+            and LLMProvider.is_prompt_too_long_response(response)
+            and too_long is not None
+            and too_long.max_prompt_tokens is not None
+        ):
+            # MIT-2378: the gateway refused the prompt as over the model's
+            # limit. Trim this turn's requests to that limit (by our own
+            # estimate, scaled to the backend's count) and send the same model
+            # id once more; a second refusal ends the turn. The stored
+            # transcript is untouched and nothing is compacted or summarized.
+            cap = self._prompt_cap_after_refusal(spec, messages, tool_definitions, too_long)
+            current = request_state.prompt_cap_tokens
+            request_state.prompt_cap_tokens = cap if current is None else min(current, cap)
+            logger.info(
+                "Prompt over the limit of {} ({} > {}); retrying once trimmed to {} tokens",
+                spec.runtime.model,
+                too_long.prompt_tokens,
+                too_long.max_prompt_tokens,
+                request_state.prompt_cap_tokens,
+            )
+            retry_response, retry_usage = await self._request_model(
+                spec,
+                source_messages,
+                hook,
+                context,
+                request_state=request_state,
+                malformed_retry=malformed_retry,
+                transcript=transcript,
+                prompt_retry=True,
+            )
+            return retry_response, round_usage + retry_usage
         # chat_stream_with_retry may recover internally, so only fail unfinished
         # hosted calls after the provider returns its final error response.
         if response.finish_reason == "error":
@@ -1733,6 +1811,33 @@ class AgentRunner:
             )
             return fallback_response, round_usage + fallback_usage
         return response, round_usage
+
+    @staticmethod
+    def _prompt_cap_after_refusal(
+        spec: AgentRunSpec,
+        refused_messages: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+        refusal: PromptTooLong,
+    ) -> int:
+        """The prompt budget, in our own estimate, for the trimmed retry.
+
+        ``max_prompt_tokens`` and ``prompt_tokens`` are the backend's own
+        counts. When the backend counted more than our estimate of the refused
+        request, the limit is scaled down by the same ratio, then a margin is
+        kept for the remaining difference between the two tokenizers.
+        """
+        limit = refusal.max_prompt_tokens or 1
+        target = limit * PROMPT_MARGIN
+        if refusal.prompt_tokens:
+            ours, _source = estimate_prompt_tokens_chain(
+                spec.runtime.provider,
+                spec.runtime.model,
+                refused_messages,
+                tool_definitions,
+            )
+            if 0 < ours < refusal.prompt_tokens:
+                target = target * ours / refusal.prompt_tokens
+        return max(1, int(target))
 
     @staticmethod
     def _drop_malformed_tool_calls(

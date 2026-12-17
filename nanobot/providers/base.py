@@ -20,7 +20,12 @@ import json_repair
 from loguru import logger
 
 from nanobot.events import NO_EVENTS, EventSink, RetryStatusEvent, RetryWaitEvent
-from nanobot.providers.inference_gateway import MODEL_UNAVAILABLE, ModelUnavailable
+from nanobot.providers.inference_gateway import (
+    MODEL_UNAVAILABLE,
+    PROMPT_TOO_LONG,
+    ModelUnavailable,
+    PromptTooLong,
+)
 from nanobot.utils.helpers import sanitize_surrogates_deep
 
 if TYPE_CHECKING:
@@ -608,6 +613,9 @@ class LLMResponse:
     # Inference gateway deployments only: details of a ``model_unavailable``
     # refusal (error_kind == "model_unavailable").
     model_unavailable: ModelUnavailable | None = field(default=None, repr=False)
+    # Inference gateway deployments only: details of a ``prompt_too_long``
+    # refusal (error_kind == "prompt_too_long", HTTP 413).
+    prompt_too_long: PromptTooLong | None = field(default=None, repr=False)
 
     @property
     def has_tool_calls(self) -> bool:
@@ -1045,7 +1053,7 @@ class LLMProvider(ABC):
     @classmethod
     def is_transient_response(cls, response: LLMResponse) -> bool:
         """Prefer structured error metadata, fallback to text markers for legacy providers."""
-        if cls.is_model_unavailable_response(response):
+        if cls.is_model_unavailable_response(response) or cls.is_prompt_too_long_response(response):
             return False
         if response.error_should_retry is not None:
             return bool(response.error_should_retry)
@@ -1071,6 +1079,16 @@ class LLMProvider(ABC):
         error kind, so other deployments never take this path.
         """
         return response.error_kind == MODEL_UNAVAILABLE
+
+    @staticmethod
+    def is_prompt_too_long_response(response: LLMResponse) -> bool:
+        """True when an inference gateway refused a prompt over the model's limit.
+
+        Only providers flagged as talking to an inference gateway set this
+        error kind. The runner owns the one trimmed retry; the provider never
+        retries it and fallback models never take it.
+        """
+        return response.error_kind == PROMPT_TOO_LONG
 
     @classmethod
     def is_arrearage_response(cls, response: LLMResponse) -> bool:
@@ -1770,6 +1788,8 @@ class LLMProvider(ABC):
         """Return a stable public category without exposing provider details."""
         if cls.is_model_unavailable_response(response):
             return MODEL_UNAVAILABLE
+        if cls.is_prompt_too_long_response(response):
+            return PROMPT_TOO_LONG
         if cls.is_arrearage_response(response):
             return "billing"
         kind = (response.error_kind or "").strip().lower()
@@ -1858,9 +1878,12 @@ class LLMProvider(ABC):
                 identical_error_count = 1 if error_key else 0
 
             if not self.is_transient_response(response):
-                if self.is_model_unavailable_response(response):
-                    # The gateway named the model as paused or down: another
-                    # attempt, with or without images, cannot succeed.
+                if self.is_model_unavailable_response(response) or self.is_prompt_too_long_response(
+                    response
+                ):
+                    # The gateway named the model as paused or down, or the
+                    # prompt as too long: the same request cannot succeed, and
+                    # the runner owns the trimmed retry of a long prompt.
                     await _finish_retry_status("cleared", response)
                     return response
                 stripped = self._strip_image_content(kw["messages"])

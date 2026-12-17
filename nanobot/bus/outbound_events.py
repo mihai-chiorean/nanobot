@@ -76,6 +76,10 @@ class TurnEndEvent(AgentEvent):
     # MIT-2368: the session's ``ask_state`` when the turn ended. Sent to the
     # owner's connections only and never written to the transcript journal.
     ask_state: dict[str, Any] | None = None
+    # MIT-2378: the inference gateway's public details of a
+    # ``model_unavailable`` or ``prompt_too_long`` failure, sent under the
+    # key named by ``failure_error_kind``.
+    failure_detail: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,10 @@ class TurnModelUpdatedEvent(AgentEvent):
     model_preset: str | None = None
     context_window_tokens: int | None = None
     fallback: bool = False
+    # MIT-2378: the chat's chosen model when this turn could not use it, and
+    # why (``model_removed``).
+    requested_model: str | None = None
+    fallback_reason: str | None = None
 
 
 def outbound_message_for_event(

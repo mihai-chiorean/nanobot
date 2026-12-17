@@ -223,3 +223,71 @@ async def test_the_owner_webui_new_still_clears_the_session(tmp_path: Path) -> N
     chat.assert_not_awaited()
     assert loop.sessions.get_or_create(f"websocket:{OWNER_CHAT}").messages == []
 
+
+
+# -- A guest can never set a chat's model (MIT-2378) ----------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"type": "chat_model", "chat_id": ROOM_CHAT, "model": "fast", "thinking": True},
+        {"type": "set_chat_model", "chat_id": ROOM_CHAT, "model": "fast"},
+        {"type": "chat_model", "chat_id": OWNER_CHAT, "model": "fast"},
+    ],
+)
+async def test_a_room_guest_chat_model_frame_is_refused(
+    channel: WebSocketChannel,
+    frame: dict[str, Any],
+) -> None:
+    from nanobot.session.chat_model import CHAT_MODEL_METADATA_KEY
+
+    connection = await _room_guest(channel)
+    sent: list[dict[str, Any]] = []
+
+    async def _capture(conn: Any, event: str, **fields: Any) -> None:
+        sent.append({"event": event, **fields})
+
+    channel.webui_send_event = _capture  # type: ignore[assignment]
+    await channel._commands.dispatch(connection, "client-1", frame)
+
+    assert sent and sent[0]["detail"] == "room scope violation"
+    assert channel.bus.inbound_size == 0
+    sessions = channel.gateway.session_manager
+    for chat_id in (ROOM_CHAT, OWNER_CHAT):
+        record = sessions.read_session_metadata(f"websocket:{chat_id}")
+        if record is not None:
+            assert CHAT_MODEL_METADATA_KEY not in record["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_model_fields_on_a_guest_message_change_nothing(
+    channel: WebSocketChannel,
+    tmp_path: Path,
+) -> None:
+    from nanobot.session.chat_model import CHAT_MODEL_METADATA_KEY
+
+    connection = await _room_guest(channel)
+    channel.webui_send_event = AsyncMock()  # type: ignore[assignment]
+    await channel._commands.dispatch(
+        connection,
+        "client-1",
+        {
+            "type": "message",
+            "chat_id": ROOM_CHAT,
+            "content": "hi",
+            "model": "fast",
+            "chat_model": {"model": "fast", "thinking": True},
+            CHAT_MODEL_METADATA_KEY: {"model": "fast", "thinking": True},
+        },
+    )
+    msg = await channel.bus.consume_inbound()
+    assert CHAT_MODEL_METADATA_KEY not in msg.metadata
+    loop, _chat = _loop(tmp_path)
+
+    await loop._process_message(msg)
+
+    for chat_id in (ROOM_CHAT, OWNER_CHAT):
+        session = loop.sessions.get_or_create(f"websocket:{chat_id}")
+        assert CHAT_MODEL_METADATA_KEY not in session.metadata

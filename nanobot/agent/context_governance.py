@@ -136,6 +136,10 @@ class ContextGovernanceConfig:
     # MIT-2370: the open ``ask_user`` call (``ask_ledger.open_ask_call``),
     # decided from the stored session where its timestamps are known.
     open_ask_call_id: str | None = None
+    # MIT-2378: an input budget that replaces the one derived from the
+    # context window. Only set on the derived config used to fit a request to
+    # a model's prompt limit (``fit_to_prompt_cap``); compaction never sees it.
+    input_budget_tokens: int | None = None
 
 
 @dataclass(slots=True)
@@ -219,6 +223,13 @@ class ModelRequestState:
     provider_compaction_applied: bool = False
     compacted_tool_results: set[str] = field(default_factory=set)
     events: EventSink = NO_EVENTS
+    # MIT-2378: the most prompt tokens (by the runtime's own estimate) any
+    # request of this turn may carry, for a model whose prompt limit is below
+    # the configured window. Requests over it are trimmed for the model only:
+    # the stored transcript, its compaction budget and any summary are left
+    # alone. ``prompt_trimmed`` records that a request was trimmed.
+    prompt_cap_tokens: int | None = None
+    prompt_trimmed: bool = False
 
 
 class ContextGovernor:
@@ -359,8 +370,13 @@ class ContextGovernor:
         messages: list[dict[str, Any]],
         *,
         tool_definitions: list[dict[str, Any]] | None,
+        strict: bool = True,
     ) -> list[dict[str, Any]]:
-        """Fit a model-facing copy while keeping the source transcript intact."""
+        """Fit a model-facing copy while keeping the source transcript intact.
+
+        ``strict=False`` returns the best fit even when the system prompt, the
+        tools and the newest turn alone are over budget, instead of raising.
+        """
         updated = self.snip_history(
             config,
             messages,
@@ -372,10 +388,45 @@ class ContextGovernor:
             updated,
             open_ask_call_id=config.open_ask_call_id,
         )
+        if not strict:
+            return updated
         return self.ensure_request_fits(
             config,
             updated,
             tool_definitions=tool_definitions,
+        )
+
+    def fit_to_prompt_cap(
+        self,
+        config: ContextGovernanceConfig,
+        messages: list[dict[str, Any]],
+        *,
+        tool_definitions: list[dict[str, Any]] | None,
+        cap_tokens: int,
+    ) -> list[dict[str, Any]] | None:
+        """Trim a request to ``cap_tokens`` for a model with a small prompt limit.
+
+        The same history snip as ``fit_to_budget`` (older turns go first, tool
+        calls stay paired with their results, the newest user turn is always
+        kept), against ``cap_tokens`` instead of the context window's budget.
+        Returns None when the request already fits. Never raises for size: when
+        even the newest turn is over the cap, the smallest legal request is
+        returned and the model decides.
+        """
+        estimated, _source = estimate_prompt_tokens_chain(
+            config.provider,
+            config.model,
+            messages,
+            tool_definitions,
+        )
+        if estimated <= cap_tokens:
+            return None
+        capped = replace(config, input_budget_tokens=max(1, cap_tokens))
+        return self.fit_to_budget(
+            capped,
+            messages,
+            tool_definitions=tool_definitions,
+            strict=False,
         )
 
     def ensure_request_fits(
@@ -725,6 +776,21 @@ class ContextGovernor:
                 )
                 model_messages = prepared
                 supplemental_messages = None
+        if state.prompt_cap_tokens is not None:
+            # MIT-2378: the turn's model accepts fewer prompt tokens than the
+            # configured window. Trim this request for it alone; compaction
+            # above kept working against the configured window, so nothing is
+            # summarized or persisted because of the smaller model.
+            capped = self.fit_to_prompt_cap(
+                state.config,
+                prepared,
+                tool_definitions=tool_definitions,
+                cap_tokens=state.prompt_cap_tokens,
+            )
+            if capped is not None:
+                prepared = capped
+                request_was_fitted = True
+                state.prompt_trimmed = True
         provider_context = (
             state.conversation.prepare_request(
                 transcript,
@@ -748,6 +814,8 @@ class ContextGovernor:
 
     @staticmethod
     def input_budget(config: ContextGovernanceConfig) -> int:
+        if config.input_budget_tokens is not None:
+            return config.input_budget_tokens
         if not config.context_window_tokens:
             return 0
 
@@ -1076,7 +1144,9 @@ class ContextGovernor:
         tool_definitions: list[dict[str, Any]] | None,
         force: bool = False,
     ) -> list[dict[str, Any]]:
-        if not messages or not config.context_window_tokens:
+        if not messages or (
+            not config.context_window_tokens and config.input_budget_tokens is None
+        ):
             return messages
 
         budget = self.input_budget(config)

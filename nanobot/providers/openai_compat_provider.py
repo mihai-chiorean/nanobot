@@ -38,9 +38,11 @@ from nanobot.providers.gateway_models import GatewayModelsClient, gateway_models
 from nanobot.providers.inference_gateway import (
     GATEWAY_VIRTUAL_MODEL_IDS,
     MODEL_UNAVAILABLE,
+    PROMPT_TOO_LONG,
     SCHEDULING_CLASS_HEADER,
     SESSION_HEADER,
     parse_model_unavailable,
+    parse_prompt_too_long,
     routed_model_from_headers,
     session_header_value,
 )
@@ -2161,6 +2163,14 @@ class OpenAICompatProvider(LLMProvider):
                 result.error_kind = MODEL_UNAVAILABLE
                 result.error_should_retry = False
                 result.model_unavailable = unavailable
+            else:
+                too_long = parse_prompt_too_long(OpenAICompatProvider._gateway_error_payload(e))
+                if too_long is not None:
+                    # Over the model's prompt limit: the runner trims and
+                    # sends to the same model id once; never retried here.
+                    result.error_kind = PROMPT_TOO_LONG
+                    result.error_should_retry = False
+                    result.prompt_too_long = too_long
         return result
 
     # ------------------------------------------------------------------

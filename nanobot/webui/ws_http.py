@@ -32,6 +32,11 @@ from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
 from nanobot.security.workspace_access import WorkspaceScope
 from nanobot.session.ask_ledger import ask_ledger_for_read, ask_state, pending_ask_summary
+from nanobot.session.chat_model import (
+    CHAT_MODEL_METADATA_KEY,
+    chat_model_from_metadata,
+    chat_model_metadata_value,
+)
 from nanobot.session.manager import (
     _PUBLISHED_GRANTS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLISHED_MESSAGE_ID_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -46,6 +51,16 @@ from nanobot.triggers.local_types import LocalTrigger
 from nanobot.utils.activity_history import project_activity_history
 from nanobot.utils.sensitive import redact_if_sensitive
 from nanobot.webui.automation_results import cron_run_response, trigger_run_response
+from nanobot.webui.chat_model_api import (
+    CHAT_MODEL_PATH,
+    ChatModelError,
+    apply_choice,
+    chat_model_payload,
+    parse_set_body,
+)
+from nanobot.webui.chat_model_api import (
+    MAX_BODY_BYTES as _CHAT_MODEL_MAX_BODY,
+)
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,
     file_preview_availability_payload,
@@ -121,7 +136,12 @@ from nanobot.webui.session_automations import (
     session_automations_payload,
 )
 from nanobot.webui.session_context import session_context_payload
-from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
+from nanobot.webui.session_identity import (
+    is_valid_webui_chat_id,
+    is_webui_session_key,
+    webui_chat_id,
+    webui_session_key,
+)
 from nanobot.webui.session_list_index import (
     ASK_PENDING_INDEX_FIELD,
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
@@ -535,6 +555,9 @@ class GatewayHTTPHandler:
             if got == MODELS_PATH:
                 response = await self._handle_owner_http_models(request)
                 return response
+            if got == CHAT_MODEL_PATH:
+                response = await self._handle_owner_http_chat_model(request)
+                return response
             if got == "/api/settings/update":
                 # Plain-HTTP owner route (MIT-1431). The WebUI settings editor
                 # reaches this with an owner API bearer token, exactly as the
@@ -714,6 +737,82 @@ class GatewayHTTPHandler:
             content_type="application/json; charset=utf-8",
             extra_headers=headers,
         )
+
+    async def _handle_owner_http_chat_model(self, request: WsRequest) -> Response:
+        """Owner-bearer ``GET``/``POST /api/webui/chat-model``: one chat's model.
+
+        Same gate as ``_handle_owner_http_models``: the owner API token
+        itself (``tokens.check_api_token``), never the trusted-proxy shortcut,
+        so a proxied room guest or a room credential gets 401; that check runs
+        before anything else. 404 when the active provider is not an
+        inference gateway. The chat id travels in the query (GET) or the body
+        (POST), never in the path. A shared-room chat cannot be set (409) and
+        always runs on the default. See ``nanobot.webui.chat_model_api``.
+        """
+        method = getattr(request, "method", "GET")
+        if method not in {"GET", "POST"}:
+            return _http_error(405, "Method Not Allowed")
+        if not self.tokens.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        resolve = self.gateway_models
+        client = resolve() if resolve is not None else None
+        if client is None or self.session_manager is None:
+            return _http_error(404, "API route not found")
+        try:
+            if method == "GET":
+                chat_id: object = _query_first(_parse_query(request.path), "chat_id")
+                model: object = None
+                thinking: object = None
+            else:
+                raw_body = getattr(request, "body", b"") or b""
+                if len(raw_body) > _CHAT_MODEL_MAX_BODY:
+                    return _http_error(413, "Payload Too Large")
+                try:
+                    body: Any = json.loads(raw_body) if raw_body else None
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                    raise ChatModelError(400, "invalid_request", "The body is not valid JSON.")
+                chat_id, model, thinking = parse_set_body(body)
+            if not is_valid_webui_chat_id(chat_id):
+                raise ChatModelError(400, "invalid_request", "chat_id is missing or invalid.")
+            key = webui_session_key(chat_id)
+            record = self.session_manager.read_session_metadata(key)
+            if record is None:
+                raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
+            metadata = record.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            room = metadata.get("shared_room") is True
+            if method == "POST" and room:
+                raise ChatModelError(
+                    409,
+                    "room_chat",
+                    "A shared room always uses the default model.",
+                )
+            try:
+                result = await client.get()
+            except Exception as exc:  # the client never raises; belt and braces
+                self._log.warning("chat model route: {}", type(exc).__name__)
+                result = client.snapshot()
+            choice = chat_model_from_metadata(metadata)
+            if method == "POST":
+                choice = apply_choice(choice, model, thinking, result.models)
+                if not self.session_manager.update_session_metadata(
+                    key,
+                    {CHAT_MODEL_METADATA_KEY: chat_model_metadata_value(choice)},
+                    fsync=True,
+                ):
+                    raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
+                choice = None if choice.empty else choice
+            configured = self.runtime_model_name() if self.runtime_model_name else None
+            payload = chat_model_payload(
+                chat_id,
+                choice,
+                result.models,
+                configured_model=configured,
+                room=room,
+            )
+        except ChatModelError as exc:
+            return _http_json_response(exc.body(), status=exc.status)
+        return _http_json_response(payload, extra_headers=[("Cache-Control", "no-store")])
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if self.settings_routes.is_mutation_path(path):

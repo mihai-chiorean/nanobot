@@ -24,6 +24,7 @@ from loguru import logger
 from nanobot.agent import context as agent_context
 from nanobot.agent import model_presets as preset_helpers
 from nanobot.agent.autocompact import AutoCompact
+from nanobot.agent.chat_model import apply_chat_thinking
 from nanobot.agent.context import ContextBuilder, PersistedPromptContextResolver, TranscriptInput
 from nanobot.agent.cron_turns import CronTurnCoordinator
 from nanobot.agent.hook import (
@@ -111,6 +112,7 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.providers.factory import ProviderSnapshot
+from nanobot.providers.gateway_models import find_gateway_models
 from nanobot.providers.request_context import (
     reset_scheduling_class,
     scheduling_class_for_turn,
@@ -141,6 +143,14 @@ from nanobot.session.ask_ledger import (
     open_ask_call,
 )
 from nanobot.session.automation_turns import automation_history_overrides
+from nanobot.session.chat_model import (
+    REASON_MODEL_REMOVED,
+    ChatModelResolution,
+    Scope,
+    chat_model_from_metadata,
+    prompt_cap_tokens,
+    resolve_chat_model,
+)
 from nanobot.session.goal_state import goal_state_runtime_lines, sustained_goal_active
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.keys import UNIFIED_SESSION_KEY, remember_last_channel
@@ -335,10 +345,15 @@ class TurnContext:
     runtime_context_blocks: list[RuntimeContextBlock] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
 
+    # MIT-2378: the gateway model this turn resolved to (None without an
+    # inference gateway). Lives on the turn, never on the shared loop.
+    chat_model: ChatModelResolution | None = None
+
     final_content: str | None = None
     all_messages: list[dict[str, Any]] = field(default_factory=list)
     stop_reason: str = ""
     failure_error_kind: str | None = None
+    failure_detail: dict[str, Any] | None = None
     streamed_content: bool = False
 
     input_persisted_early: bool = False
@@ -1234,6 +1249,99 @@ class AgentLoop:
             self.sessions.save(session)
             return self.llm_runtime()
 
+    def _chat_model_scope(self, ctx: TurnContext, session: Session) -> Scope:
+        """Whether a chat's model choice may apply to this turn (MIT-2378).
+
+        Only the owner's interactive chat turns: a WebSocket user turn in its
+        own chat session, not in a shared room, not scheduled (cron or local
+        trigger), not a Work run and not background work.
+        """
+        msg = ctx.msg
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        if self._shared_room_turn(msg) or session.metadata.get("shared_room") is True:
+            return Scope.ROOM
+        if (
+            ctx.kind is not TurnKind.USER
+            or msg.channel != "websocket"
+            or ctx.session_key != f"websocket:{msg.chat_id}"
+            or msg.sender_id in {"cron", "subagent"}
+            or automation_history_overrides(metadata)[1]
+            or work_task_id(metadata) is not None
+            or scheduling_class_for_turn(metadata) != "foreground"
+        ):
+            return Scope.OTHER
+        return Scope.INTERACTIVE
+
+    def _apply_chat_model(
+        self,
+        ctx: TurnContext,
+        session: Session,
+        runtime: LLMRuntime,
+    ) -> LLMRuntime:
+        """Resolve this turn's gateway model and return the turn's runtime.
+
+        Inert without an inference gateway: the runtime is returned as is and
+        the chat's stored choice is not read. Otherwise the model comes from
+        ``resolve_chat_model`` over the gateway's cached list (no network
+        call). The result is a derived copy of the frozen runtime held by this
+        turn only; the loop's shared provider and default runtime never change,
+        so concurrent turns cannot see each other's model.
+        """
+        client = find_gateway_models(runtime.provider)
+        if client is None:
+            return runtime
+        scope = self._chat_model_scope(ctx, session)
+        choice = chat_model_from_metadata(session.metadata) if scope is Scope.INTERACTIVE else None
+        resolution = resolve_chat_model(
+            choice,
+            client.snapshot().models,
+            configured_model=runtime.model,
+            scope=scope,
+        )
+        ctx.chat_model = resolution
+        if resolution.reason == REASON_MODEL_REMOVED:
+            logger.info(
+                "Session '{}' chose model '{}', which the gateway no longer lists; "
+                "this turn uses '{}'",
+                session.key,
+                resolution.requested_model,
+                resolution.model,
+            )
+        if resolution.model and resolution.model != runtime.model:
+            return dataclasses.replace(runtime, model=resolution.model)
+        return runtime
+
+    @staticmethod
+    def _turn_model_note(ctx: TurnContext) -> dict[str, Any] | None:
+        """Extra ``turn_model_updated`` fields when the chat's choice was not used."""
+        resolution = ctx.chat_model
+        if resolution is None or resolution.reason != REASON_MODEL_REMOVED:
+            return None
+        return {
+            "fallback": True,
+            "requested_model": resolution.requested_model,
+            "fallback_reason": REASON_MODEL_REMOVED,
+        }
+
+    @staticmethod
+    def _public_failure_detail(
+        runtime: LLMRuntime,
+        detail: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """A gateway refusal's public fields plus the model's display name."""
+        if detail is None:
+            return None
+        public = dict(detail)
+        display_name = None
+        client = find_gateway_models(runtime.provider)
+        model = public.get("model") or runtime.model
+        if client is not None and isinstance(model, str):
+            entry = client.model_entry(model)
+            if entry is not None:
+                display_name = entry.get("display_name")
+        public["display_name"] = display_name if isinstance(display_name, str) else None
+        return public
+
     def set_session_model_preset(
         self,
         session_key: str,
@@ -2058,6 +2166,7 @@ class AgentLoop:
         injected_messages_sink: list[InboundMessage] | None = None,
         turn_id: str | None = None,
         open_ask_call_id: str | None = None,
+        chat_model: ChatModelResolution | None = None,
     ) -> AgentRunResult:
         """Run the agent iteration loop.
 
@@ -2374,6 +2483,14 @@ class AgentLoop:
                 initial_messages,
             )
         )
+        # MIT-2378: behind an inference gateway, the chat's thinking switch
+        # (owner chat turns only) replaces the per-message profile decision.
+        turn_runtime, turn_reasoning_profile, turn_allow_escalation = apply_chat_thinking(
+            runtime,
+            (turn_runtime, turn_reasoning_profile, turn_allow_escalation),
+            chat_model,
+            request_metadata,
+        )
         # Ziggy-local (TP-02 / MIT-1853): the turn's provenance record takes
         # the model, preset and resolved reasoning profile from this decision
         # (design section 2) — the same values that ride the run spec below.
@@ -2449,6 +2566,10 @@ class AgentLoop:
                 allow_reasoning_escalation=turn_allow_escalation,
                 turn_id=turn_id,
                 open_ask_call_id=open_ask_call_id,
+                max_prompt_tokens=prompt_cap_tokens(
+                    chat_model,
+                    turn_runtime.context_window_tokens,
+                ),
                 max_iterations=self.max_iterations,
                 max_tool_result_chars=self.max_tool_result_chars,
                 transcript_input=None if initial_messages is not None else transcript_input,
@@ -3692,7 +3813,7 @@ class AgentLoop:
         session = ctx.require_session()
         runtime = ctx.runtime
         if runtime is None:
-            runtime = self.runtime_for_session(session)
+            runtime = self._apply_chat_model(ctx, session, self.runtime_for_session(session))
             ctx.runtime = runtime
         if ctx.session_key.startswith("dream:"):
             logger.info(
@@ -3750,7 +3871,7 @@ class AgentLoop:
                 session.provider_state = None
                 self.sessions.save(session)
             ctx.input_persisted_early = True
-        await ctx.delivery.runtime_admitted(runtime)
+        await ctx.delivery.runtime_admitted(runtime, model_note=self._turn_model_note(ctx))
 
         ctx.request_context = self._request_context_for_turn(ctx)
         if ctx.kind is TurnKind.USER:
@@ -4017,6 +4138,7 @@ class AgentLoop:
                 injected_messages_sink=ctx.injected_messages,
                 turn_id=ctx.effective_turn_id or ctx.turn_id,
                 open_ask_call_id=ctx.open_ask_call_id,
+                chat_model=ctx.chat_model,
             )
         ctx.final_content = result.final_content
         ctx.all_messages = result.messages
@@ -4024,6 +4146,7 @@ class AgentLoop:
         ctx.provider_compaction_applied = result.provider_compaction_applied
         ctx.stop_reason = result.stop_reason
         ctx.failure_error_kind = result.failure_error_kind
+        ctx.failure_detail = self._public_failure_detail(runtime, result.failure_detail)
         if (
             ctx.kind is TurnKind.USER
             and (ctx.delivery.route.channel, ctx.delivery.route.chat_id) in message_sends
@@ -4147,6 +4270,7 @@ class AgentLoop:
         ctx.delivery.record_stop_reason(
             ctx.stop_reason,
             failure_error_kind=ctx.failure_error_kind,
+            failure_detail=ctx.failure_detail,
         )
         if ctx.suppress_response:
             ctx.outbound = None

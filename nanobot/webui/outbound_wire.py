@@ -108,6 +108,20 @@ class TurnEndWirePayload(_ChatWirePayload):
     other_steps: NotRequired[int]
     # MIT-2368: owner connections only; stripped before the transcript write.
     ask_state: NotRequired[dict[str, Any]]
+    # MIT-2378: present with ``failure_error_kind`` of the same name.
+    model_unavailable: NotRequired[dict[str, Any]]
+    prompt_too_long: NotRequired[dict[str, Any]]
+
+
+class TurnModelUpdatedWirePayload(_ChatWirePayload):
+    event: Literal["turn_model_updated"]
+    model_name: str
+    model_preset: NotRequired[str]
+    context_window_tokens: NotRequired[int]
+    fallback: NotRequired[bool]
+    # MIT-2378: the chat's chosen model, when this turn could not use it.
+    requested_model: NotRequired[str]
+    fallback_reason: NotRequired[str]
 
 
 class ContextCompactionWirePayload(_ChatWirePayload):
@@ -258,4 +272,59 @@ def encode_turn_end(
         payload["other_steps"] = int(event.other_steps)
     if event.ask_state is not None:
         payload["ask_state"] = event.ask_state
+    detail = event.failure_detail
+    if detail is not None and event.failure_error_kind in _GATEWAY_FAILURE_FIELDS:
+        fields = _GATEWAY_FAILURE_FIELDS[event.failure_error_kind]
+        payload[event.failure_error_kind] = {key: detail.get(key) for key in fields}  # type: ignore[literal-required]
+    return payload
+
+
+_GATEWAY_FAILURE_FIELDS: dict[str, tuple[str, ...]] = {
+    "model_unavailable": (
+        "model",
+        "display_name",
+        "status",
+        "status_code",
+        "status_reason",
+        "status_until",
+    ),
+    "prompt_too_long": ("model", "display_name", "max_prompt_tokens", "prompt_tokens"),
+}
+"""The public fields ``turn_end`` carries for each inference gateway refusal."""
+
+
+def encode_turn_model_updated(
+    chat_id: str,
+    *,
+    model_name: str,
+    model_preset: Any = None,
+    context_window_tokens: Any = None,
+    fallback: bool = False,
+    requested_model: Any = None,
+    fallback_reason: Any = None,
+) -> TurnModelUpdatedWirePayload:
+    """Project which model handles one chat's current request.
+
+    Every field past ``model_name`` is optional and omitted when unset, so a
+    client that knows only the original fields sees exactly what it did.
+    """
+    payload: TurnModelUpdatedWirePayload = {
+        "event": "turn_model_updated",
+        "chat_id": chat_id,
+        "model_name": model_name.strip(),
+    }
+    if isinstance(model_preset, str) and model_preset.strip():
+        payload["model_preset"] = model_preset.strip()
+    if (
+        isinstance(context_window_tokens, int)
+        and not isinstance(context_window_tokens, bool)
+        and context_window_tokens > 0
+    ):
+        payload["context_window_tokens"] = context_window_tokens
+    if fallback:
+        payload["fallback"] = True
+    if isinstance(requested_model, str) and requested_model:
+        payload["requested_model"] = requested_model
+    if isinstance(fallback_reason, str) and fallback_reason:
+        payload["fallback_reason"] = fallback_reason
     return payload

@@ -692,6 +692,9 @@ class FallbackProvider(LLMProvider):
             # The inference gateway already decided what this model id may
             # route to; another configured model would hide that decision.
             return False
+        if LLMProvider.is_prompt_too_long_response(response):
+            # The runner trims and retries the same model id once.
+            return False
         if LLMProvider.is_arrearage_response(response):
             return True
         status = response.error_status_code

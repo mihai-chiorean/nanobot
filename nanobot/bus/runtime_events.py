@@ -47,6 +47,10 @@ class TurnRuntimeAdmitted(AgentEvent):
 
     context: RuntimeEventContext
     runtime: LLMRuntime
+    # MIT-2378: extra ``turn_model_updated`` fields (``fallback``,
+    # ``requested_model``, ``fallback_reason``) when the chat's chosen model
+    # could not be used for this turn.
+    model_note: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,9 @@ class TurnCompleted(AgentEvent):
     # unlisted built-in steps, lifted from the turn's provenance record.
     used: list[dict[str, Any]] | None = None
     other_steps: int | None = None
+    # MIT-2378: the inference gateway's public details of a
+    # ``model_unavailable`` or ``prompt_too_long`` failure.
+    failure_detail: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +225,8 @@ class RuntimeEventPublisher:
         msg: InboundMessage,
         session_key: str,
         runtime: LLMRuntime,
+        *,
+        model_note: dict[str, Any] | None = None,
     ) -> None:
         """Record and publish the runtime selected for one turn."""
         self.record_turn_runtime(session_key, runtime)
@@ -230,6 +239,7 @@ class RuntimeEventPublisher:
                     metadata=msg.metadata,
                 ),
                 runtime=runtime,
+                model_note=dict(model_note) if model_note else None,
             )
         )
 
@@ -287,6 +297,7 @@ class RuntimeEventPublisher:
         failure_kind: str | None = None,
         failure_error_kind: str | None = None,
         failure_attempts: int | None = None,
+        failure_detail: dict[str, Any] | None = None,
     ) -> None:
         provenance = self._turn_provenance.pop(session_key, None)
         await self.bus.publish(
@@ -307,6 +318,7 @@ class RuntimeEventPublisher:
                 failure_kind=failure_kind,
                 failure_error_kind=failure_error_kind,
                 failure_attempts=failure_attempts,
+                failure_detail=dict(failure_detail) if failure_detail else None,
             )
         )
 
