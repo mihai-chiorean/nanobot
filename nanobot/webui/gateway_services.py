@@ -56,6 +56,11 @@ class GatewayServices:
     # Active session's context window in tokens, so upload-time PDF sizing can
     # respect a 65k session instead of assuming the served model's window.
     session_context_window: Callable[[str], int | None] | None = None
+    # Whether the gateway's tool registry offers split_document right now
+    # (file tools enabled and the tool registered). Upload-time PDF notes
+    # only recommend the tool when the coming turn can actually call it;
+    # None means the caller cannot know, and no guidance is added.
+    split_document_available: Callable[[], bool] | None = None
 
 
 def build_gateway_services(
@@ -77,6 +82,7 @@ def build_gateway_services(
     cron_pending_job_ids: Callable[[str], set[str]] | None = None,
     local_trigger_pending_ids: Callable[[str], set[str]] | None = None,
     session_context_window: Callable[[str], int | None] | None = None,
+    split_document_available: Callable[[], bool] | None = None,
     channel_feature_action: Callable[..., Any] | None = None,
     channel_runtime_status: Callable[[], dict[str, Any]] | None = None,
     mcp_runtime_status: Callable[[], Mapping[str, str]] | None = None,
@@ -177,4 +183,5 @@ def build_gateway_services(
         cron_pending_job_ids=cron_pending_job_ids,
         local_trigger_pending_ids=local_trigger_pending_ids,
         session_context_window=session_context_window,
+        split_document_available=split_document_available,
     )

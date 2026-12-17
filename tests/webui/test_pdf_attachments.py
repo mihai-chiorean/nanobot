@@ -108,15 +108,17 @@ async def test_whole_document_loads_without_partial_notice(tmp_path: Path) -> No
     # Owner scope addition + MIT-1967 review: on the served model's 262k window
     # the 147-page fixture (~446k chars) is loaded whole, so no page is hidden
     # and no partial notice, path hint or paging instruction may appear.
-    # MIT-1968: a whole-loaded long PDF may still carry the split_document
-    # guidance (its read_file mention names document files, not page paging),
-    # so the partial-notice assertions below stay about paging, not about it.
+    # MIT-1968 (review item 6): the split_document guidance is added only when
+    # the caller says the turn can call the tool; this test does not pass the
+    # flag, so the note carries no tool recommendation at all — the restored
+    # read_file assertion holds again.
     assert UPLOAD_MAX_PAGES == 200 and UPLOAD_MAX_CHARS == 600_000
     path = tmp_path / "lease.pdf"
     make_long_pdf(path, 147, page_chars=3000)
     note, statuses = await prepare_pdfs([str(path)], ["lease.pdf"], context_window_tokens=262_144)
     assert statuses[0]["error"] is None
     assert "partial" not in statuses[0]
+    assert "read_file" not in note
     assert "pages=" not in note
     assert "read every remaining page range" not in note
     assert "were read" not in note

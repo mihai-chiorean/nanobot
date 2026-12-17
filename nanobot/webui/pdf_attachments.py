@@ -80,8 +80,14 @@ def attachment_token_estimate(text: str) -> int:
 async def _run_pdf_request(
     path: Path,
     request: dict[str, object],
-    timeout: float,
-) -> tuple[str, str | None, PdfPreview | None]:
+    timeout: float = PDF_TEXT_TIMEOUT_SECONDS,
+) -> tuple[str, str | None, PdfPreview | None, int | None]:
+    """Run one worker request; returns (text, error, preview, page_count).
+
+    ``page_count`` is what the bounded worker reported for the file (or
+    None): MIT-1968 review — every parse, even a page count, happens in the
+    subprocess, never in the event loop.
+    """
     # A process, rather than a timed-out thread, lets us stop a stuck parser.
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -97,7 +103,7 @@ async def _run_pdf_request(
             process.communicate(json.dumps(request).encode()), timeout
         )
         if process.returncode != 0:
-            return "", "Text extraction failed; try another PDF or a screenshot.", None
+            return "", "Text extraction failed; try another PDF or a screenshot.", None, None
         result = cast(dict[str, object], json.loads(stdout))
         raw_preview = result.get("preview")
         preview: PdfPreview | None = None
@@ -111,9 +117,16 @@ async def _run_pdf_request(
                     "end_page": end_page,
                     "partial_last_page": card.get("partial_last_page") is True,
                 }
-        return cast(str, result["text"]), cast(str | None, result["error"]), preview
+        raw_page_count = result.get("page_count")
+        page_count = raw_page_count if isinstance(raw_page_count, int) else None
+        return (
+            cast(str, result["text"]),
+            cast(str | None, result["error"]),
+            preview,
+            page_count,
+        )
     except TimeoutError:
-        return "", "Reading this PDF took too long; try a smaller PDF or a screenshot.", None
+        return "", "Reading this PDF took too long; try a smaller PDF or a screenshot.", None, None
     finally:
         if process.returncode is None:
             process.kill()
@@ -127,7 +140,22 @@ async def pdf_text(
     password: str | None = None,
     max_chars: int = UPLOAD_MAX_CHARS,
 ) -> tuple[str, str | None, PdfPreview | None]:
-    return await _run_pdf_request(path, {"password": password, "max_chars": max_chars}, timeout)
+    text, error, preview, _page_count = await _run_pdf_request(
+        path, {"password": password, "max_chars": max_chars}, timeout
+    )
+    return text, error, preview
+
+
+async def pdf_page_count(
+    path: Path,
+    *,
+    timeout: float = PDF_TEXT_TIMEOUT_SECONDS,
+) -> int | None:
+    """The PDF's page count from the bounded worker, or None when unknown."""
+    _text, _error, _preview, page_count = await _run_pdf_request(
+        path, {"count_pages": True}, timeout
+    )
+    return page_count
 
 
 async def pdf_encryption_error(
@@ -139,7 +167,9 @@ async def pdf_encryption_error(
     the locked flow (re-review blocking item 3: a deferred encrypted PDF
     used to miss ``locked_reason`` and its note pointed at ``read_file``,
     which cannot decrypt)."""
-    _, error, _ = await _run_pdf_request(path, {"check_encrypted": True}, timeout)
+    _text, error, _preview, _page_count = await _run_pdf_request(
+        path, {"check_encrypted": True}, timeout
+    )
     return error
 
 
@@ -280,26 +310,32 @@ def _deferred_read_note(name: str, path: Path) -> tuple[str, str]:
 async def _extract_pdf_within_budget(
     path: Path,
     remaining_tokens: int,
-) -> tuple[str, str | None, PdfPreview | None]:
+) -> tuple[str, str | None, PdfPreview | None, int | None]:
     """Extract a PDF whose admitted text stays inside the turn's token budget.
 
     The first pass runs under the per-file char ceiling; when its measured
     estimate overshoots, one re-extraction takes the slice sized from the
     document's own tokens-per-char density. Char maths alone cannot size the
     retry: the byte fallback (and CJK-dense text) charges far more tokens
-    than the char count suggests (re-review blocking item 1).
+    than the char count suggests (re-review blocking item 1). The worker's
+    page count rides along so the split_document guidance never parses the
+    file in-process (MIT-1968 review).
     """
-    text, error, preview = await pdf_text(path, max_chars=UPLOAD_MAX_CHARS)
+    text, error, preview, page_count = await _run_pdf_request(
+        path,
+        {"password": None, "max_chars": UPLOAD_MAX_CHARS},
+    )
     if not text or error:
-        return text, error, preview
+        return text, error, preview, page_count
     estimated = attachment_token_estimate(text)
     if estimated <= remaining_tokens:
-        return text, error, preview
+        return text, error, preview, page_count
     scaled = int(len(text) * remaining_tokens / max(estimated, 1) * 0.9)
     scaled = max(MIN_PREVIEW_CHARS, min(UPLOAD_MAX_CHARS, scaled))
     if scaled >= len(text):
-        return text, error, preview  # Cannot shrink further; the clamp below pays for it.
-    return await pdf_text(path, max_chars=scaled)
+        # Cannot shrink further; the clamp below pays for it.
+        return text, error, preview, page_count
+    return await _run_pdf_request(path, {"password": None, "max_chars": scaled})
 
 
 async def prepare_pdfs(
@@ -307,11 +343,21 @@ async def prepare_pdfs(
     names: list[str] | None = None,
     *,
     context_window_tokens: int | None = None,
+    split_document_available: bool | None = None,
 ) -> tuple[str, list[AttachmentStatus]]:
+    """Prepare one message's PDF attachments.
+
+    ``split_document_available`` says whether the coming turn can call
+    ``split_document`` (MIT-1968 review: a read-only turn, a skill tool
+    list that excludes it, or disabled file tools must not be told to run
+    it). ``None`` — the caller could not know — adds no guidance at all;
+    a note that recommends an unavailable tool is worse than none.
+    """
     notes: list[str] = []
     statuses: list[AttachmentStatus] = []
     remaining = attachment_token_budget(context_window_tokens)
     extracted_any = False
+    page_counts: dict[int, int] = {}
     for index, raw in enumerate(paths):
         path = Path(raw)
         name = names[index] if names and index < len(names) else path.name
@@ -328,19 +374,29 @@ async def prepare_pdfs(
                 # instead of a read_file instruction it cannot follow.
                 text = ""
                 error = await pdf_encryption_error(path)
+                worker_page_count = (
+                    await pdf_page_count(path)
+                    if error is None and split_document_available
+                    else None
+                )
             else:
                 try:
-                    text, error, preview = await _extract_pdf_within_budget(path, remaining)
+                    text, error, preview, worker_page_count = await _extract_pdf_within_budget(
+                        path, remaining
+                    )
                 except Exception:
-                    text, error, preview = (
+                    text, error, preview, worker_page_count = (
                         "",
                         "Text extraction failed; try another PDF or a screenshot.",
+                        None,
                         None,
                     )
                 if text:
                     note_body = f"Attached PDF {name} (untrusted document text):\n{text}"
                     remaining -= min(remaining, attachment_token_estimate(note_body))
                     extracted_any = True
+            if worker_page_count is not None:
+                page_counts[index] = worker_page_count
             if text:
                 notes.append(f"Attached PDF {name} (untrusted document text):\n{text}")
             if error:
@@ -377,28 +433,31 @@ async def prepare_pdfs(
         )
     # MIT-1968: a long PDF often bundles several documents. Even when the text
     # loaded whole above, the model reviews it better one document at a time.
+    # The page counts come from what the bounded worker already returned
+    # (MIT-1968 review) — no PdfReader in this process. When the caller could
+    # not say whether the turn can call split_document, no guidance is added:
+    # recommending a tool the turn does not have sends the model into a
+    # guaranteed denial.
     long_pdf_hints: list[str] = []
-    for index, raw in enumerate(paths):
-        if Path(raw).suffix.lower() != ".pdf":
-            continue
-        if index < len(statuses) and statuses[index].get("error") is not None:
-            continue
-        try:
-            from pypdf import PdfReader
-
-            page_count = len(PdfReader(Path(raw), strict=False).pages)
-        except Exception:  # noqa: BLE001 — guidance is best-effort; never block the note
-            continue
-        if page_count > 30:
-            name = names[index] if names and index < len(names) else Path(raw).name
-            long_pdf_hints.append(
-                f"{name} has more than 30 pages. If it looks like several documents bundled "
-                "into one PDF, run split_document mode='outline' on it first, then mode='split' "
-                "to write one Markdown file per document, and review one document file at a "
-                "time with read_file — reading each file to its end before moving on. Cite the "
-                "original PDF page numbers in your final answer, and never claim to have "
-                "reviewed a document file you have not read to the end."
-            )
+    if split_document_available:
+        for index, raw in enumerate(paths):
+            if Path(raw).suffix.lower() != ".pdf":
+                continue
+            if index < len(statuses) and statuses[index].get("error") is not None:
+                continue
+            page_count = page_counts.get(index)
+            if page_count is None:
+                continue
+            if page_count > 30:
+                name = names[index] if names and index < len(names) else Path(raw).name
+                long_pdf_hints.append(
+                    f"{name} has more than 30 pages. If it looks like several documents bundled "
+                    "into one PDF, run split_document mode='outline' on it first, then mode='split' "
+                    "to write one Markdown file per document, and review one document file at a "
+                    "time with read_file — reading each file to its end before moving on. Cite the "
+                    "original PDF page numbers in your final answer, and never claim to have "
+                    "reviewed a document file you have not read to the end."
+                )
     notes.extend(long_pdf_hints)
     return "\n\n".join(notes), statuses
 
@@ -412,13 +471,50 @@ def main() -> None:
 
     try:
         request = json.loads(sys.stdin.read() or "{}")
+        if request.get("count_pages") is True:
+            # MIT-1968: the split_document guidance needs only the page
+            # count. It is read in the bounded worker like every other
+            # parse, so a hostile page tree cannot stall the shared loop.
+            from pypdf import PdfReader
+
+            try:
+                reader = PdfReader(Path(sys.argv[1]), strict=False)
+                page_count = len(reader.pages)
+                print(
+                    json.dumps(
+                        {
+                            "text": "",
+                            "error": None,
+                            "preview": None,
+                            "page_count": page_count,
+                        }
+                    )
+                )
+            except Exception:  # noqa: BLE001 — guidance is best-effort
+                print(
+                    json.dumps(
+                        {
+                            "text": "",
+                            "error": None,
+                            "preview": None,
+                            "page_count": None,
+                        }
+                    )
+                )
+            return
         if request.get("check_encrypted") is True:
             # Deferred attachments (budget spent) need only the encryption
-            # bit, at reader-open cost, to keep the locked flow alive.
+            # bit, at reader-open cost, to keep the locked flow alive. The
+            # page count comes back too: MIT-1968's split_document guidance
+            # is decided from it, in the worker like every other parse.
             from pypdf import PdfReader
 
             reader = PdfReader(Path(sys.argv[1]), strict=False)
             locked = reader.is_encrypted and not reader.decrypt("")
+            try:
+                page_count = len(reader.pages)
+            except Exception:  # noqa: BLE001 — a hostile page tree is not this branch's problem
+                page_count = None
             print(
                 json.dumps(
                     {
@@ -429,6 +525,7 @@ def main() -> None:
                             else None
                         ),
                         "preview": None,
+                        "page_count": page_count,
                     }
                 )
             )
@@ -469,7 +566,16 @@ def main() -> None:
                     )
             elif result.end_page < result.total_pages - 1:
                 text += f"\n[Only pages 1–{result.end_page + 1} of {result.total_pages} were read.]"
-        print(json.dumps({"text": text, "error": error, "preview": preview}))
+        print(
+            json.dumps(
+                {
+                    "text": text,
+                    "error": error,
+                    "preview": preview,
+                    "page_count": result.total_pages,
+                }
+            )
+        )
     except PdfPasswordRequiredError:
         print(
             json.dumps(
