@@ -389,6 +389,72 @@ async def test_cancelled_runtime_tasks_gather_does_not_raise() -> None:
     assert provider.close_calls == 1
 
 
+async def test_stalled_title_backfill_does_not_hold_shutdown(tmp_path, monkeypatch) -> None:
+    """A title backfill whose provider ignores cancellation is waited on only
+    up to the task bound; shutdown goes on to close (and flush) underneath it,
+    and the model answer that arrives afterwards commits nothing."""
+    from types import SimpleNamespace
+
+    from nanobot.providers.base import LLMResponse
+    from nanobot.session.manager import SessionManager
+    from nanobot.webui.title_backfill_runner import TitleBackfillRunner
+
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "nanobot.webui.session_list_index.get_webui_dir", lambda: tmp_path / "webui"
+    )
+    sessions = SessionManager(tmp_path / "ws")
+    session = sessions.get_or_create("websocket:a")
+    session.add_message("user", "hello there")
+    session.add_message("assistant", "answer")
+    sessions.save(session)
+
+    release = asyncio.Event()
+    called = asyncio.Event()
+
+    class _StubbornProvider:
+        async def chat_stream_with_retry(self, messages: Any, **kwargs: Any) -> Any:
+            called.set()
+            while not release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
+            return LLMResponse(content="A late title", tool_calls=[], finish_reason="stop")
+
+    runtime = SimpleNamespace(provider=_StubbornProvider(), model="m")
+    runner = TitleBackfillRunner(sessions, lambda _s: runtime, sleep_s=0)
+    assert runner.start(limit=10, dry_run=False) is True
+    await asyncio.wait_for(called.wait(), timeout=5.0)
+
+    agent = _FakeAgent()
+    provider = _FakeMCPProvider()
+    channels = _FakeChannels()
+    channels.channels = {  # type: ignore[attr-defined]
+        "websocket": SimpleNamespace(gateway=SimpleNamespace(title_backfill=runner))
+    }
+
+    start = time.monotonic()
+    await asyncio.wait_for(
+        _close_gateway_runtime(
+            agent, provider, channels, [], None, task_wait_timeout=0.05
+        ),
+        timeout=5.0,
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 1.0
+    assert agent.close_calls == 1
+    assert provider.close_calls == 1
+
+    release.set()
+    for _ in range(200):
+        if not runner.running:
+            break
+        await asyncio.sleep(0.005)
+    stored = sessions.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    assert "title" not in stored["metadata"]
+
+
 async def test_dream_cron_job_records_provenance_off_the_event_loop(tmp_path) -> None:
     """Coverage asked for in the MIT-1441 re-review (MIT-1591): the cron Dream
     call site must hand the blocking provenance write to a worker thread.

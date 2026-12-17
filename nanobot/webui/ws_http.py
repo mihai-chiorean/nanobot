@@ -861,8 +861,10 @@ class GatewayHTTPHandler:
         ``POST`` with ``{"limit": 200, "dry_run": false}`` starts one
         background task and answers ``202 {"state": "running"}``; a second
         ``POST`` while one runs answers ``409``. ``GET`` answers the current
-        or last run as ``{"state": "idle"|"running", "scanned", "candidates",
-        "titled", "rejected", "failed", "skipped"}`` — counts only, never
+        or last run as ``{"state": "idle"|"running", "last_outcome":
+        "completed"|"failed"|"cancelled"|null, "scanned", "candidates",
+        "titled", "rejected", "failed", "skipped"}`` — counters update live
+        during a run and survive a failed or cancelled one; counts only, never
         keys, titles or message text.
         """
         if not self.tokens.check_api_token(request):

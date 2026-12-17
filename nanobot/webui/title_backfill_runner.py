@@ -16,8 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
@@ -27,21 +26,19 @@ if TYPE_CHECKING:
     from nanobot.session.manager import Session, SessionManager
     from nanobot.utils.llm_runtime import LLMRuntime
 
+RunOutcome = Literal["completed", "failed", "cancelled"]
 
-@dataclass
-class _RunState:
-    """The last (or current) run's progress, for the status route."""
-
-    state: str = "idle"
-    result: TitleBackfillResult = field(default_factory=TitleBackfillResult)
+# Same bound as the gateway's other shutdown steps (``task_wait_timeout``).
+DEFAULT_STOP_TIMEOUT_S = 15.0
 
 
 class TitleBackfillRunner:
     """Own the single in-process title backfill task and its visible counts.
 
     ``POST`` while a run is active is refused (409 at the route); ``GET``
-    reports the current run's counters live and the finished run's counters
-    until the next run replaces them. Counts only.
+    reports the current run's counters live, and the last run's counters and
+    terminal outcome (``completed``, ``failed`` or ``cancelled``) until the
+    next run replaces them. Counts only.
     """
 
     def __init__(
@@ -55,7 +52,10 @@ class TitleBackfillRunner:
         self._resolve_runtime = resolve_runtime
         self._sleep_s = sleep_s
         self._task: asyncio.Task[TitleBackfillResult] | None = None
-        self._state = _RunState()
+        # The engine updates this object in place, so status reads it live.
+        self._result = TitleBackfillResult()
+        self._outcome: RunOutcome | None = None
+        self._stopped = False
 
     @property
     def running(self) -> bool:
@@ -63,10 +63,12 @@ class TitleBackfillRunner:
         return task is not None and not task.done()
 
     def status(self) -> dict[str, Any]:
-        """The status payload: ``state`` plus counters only."""
-        result = self._state.result
+        """The status payload: ``state``, ``last_outcome`` and counters only."""
+        result = self._result
+        running = self.running
         return {
-            "state": "running" if self.running else "idle",
+            "state": "running" if running else "idle",
+            "last_outcome": None if running else self._outcome,
             "scanned": result.scanned,
             "candidates": result.candidates,
             "titled": result.titled,
@@ -76,47 +78,68 @@ class TitleBackfillRunner:
         }
 
     def start(self, *, limit: int, dry_run: bool) -> bool:
-        """Start one run; return ``False`` when one is already active."""
-        if self.running:
+        """Start one run; return ``False`` when one is active or after ``stop``."""
+        if self.running or self._stopped:
             return False
-        self._state = _RunState(state="running")
+        self._result = TitleBackfillResult()
+        self._outcome = None
         self._task = asyncio.create_task(
-            self._run(limit=limit, dry_run=dry_run),
+            self._run(self._result, limit=limit, dry_run=dry_run),
             name="nanobot-webui-title-backfill",
         )
         return True
 
-    async def stop(self) -> None:
-        """Cancel an active run and wait for it to unwind (gateway shutdown)."""
+    async def stop(self, *, timeout: float = DEFAULT_STOP_TIMEOUT_S) -> None:
+        """Stop for gateway shutdown: cancel the run and wait at most ``timeout``.
+
+        The stopped flag is set first, so a model answer that still arrives
+        (a provider that ignores cancellation) commits nothing, and no new run
+        can start. If the task has not unwound within ``timeout`` it is left
+        behind and shutdown goes on.
+        """
+        self._stopped = True
         task = self._task
         if task is None or task.done():
             return
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.warning("Title backfill: run ended with {}", type(e).__name__)
-        self._task = None
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            logger.warning(
+                "Title backfill: run did not stop within {}s; leaving it behind",
+                timeout,
+            )
+            return
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.warning("Title backfill: run ended with {}", type(exc).__name__)
 
-    async def _run(self, *, limit: int, dry_run: bool) -> TitleBackfillResult:
+    async def _run(
+        self,
+        result: TitleBackfillResult,
+        *,
+        limit: int,
+        dry_run: bool,
+    ) -> TitleBackfillResult:
         try:
-            result = await backfill_titles(
+            await backfill_titles(
                 self._sessions,
                 self._resolve_runtime,
                 limit=limit,
                 dry_run=dry_run,
                 sleep_s=self._sleep_s,
+                result=result,
+                should_stop=lambda: self._stopped,
             )
         except asyncio.CancelledError:
             logger.info("Title backfill: cancelled")
+            self._outcome = "cancelled"
             raise
         except Exception as e:
             logger.warning(
                 "Title backfill: run failed: {}",
                 type(e).__name__,
             )
-            result = TitleBackfillResult()
-        self._state = _RunState(state="idle", result=result)
+            # Partial counts stay visible next to the failed outcome.
+            self._outcome = "failed"
+            return result
+        self._outcome = "cancelled" if self._stopped else "completed"
         return result

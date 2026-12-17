@@ -633,3 +633,197 @@ async def test_delete_during_generation_is_not_recreated(
 
     path = manager._get_session_path("websocket:a")
     assert not path.exists()
+
+
+# -- Review 2, P1: a stale session object commits only title keys -------------
+#
+# Idle compaction can invalidate the object the title call holds (A) and load
+# a new one (B) while the model runs. A must never be saved afterwards: the
+# commit goes through the stored metadata only.
+
+
+def _reload(manager: SessionManager, key: str) -> Any:
+    """What compaction does: drop the cached object and load a fresh one."""
+    manager.invalidate(key)
+    return manager.get_or_create(key)
+
+
+async def _wait_for_call(provider: _BlockingProvider) -> None:
+    while not provider.calls:
+        await asyncio.sleep(0)
+
+
+async def test_reload_then_delete_during_generation_is_not_recreated(
+    manager: SessionManager,
+) -> None:
+    release = asyncio.Event()
+    provider = _BlockingProvider(release)
+    _add_session(manager, "websocket:a")
+
+    task = await _run_blocked_backfill(manager, provider)
+    await _wait_for_call(provider)
+    _reload(manager, "websocket:a")
+    # Deletion retires the reloaded object; the backfill's object is not it.
+    assert manager.delete_session("websocket:a") is True
+    release.set()
+    result = await task
+
+    assert not manager._get_session_path("websocket:a").exists()
+    assert manager.read_session_metadata("websocket:a") is None
+    assert manager.get_cached("websocket:a") is None
+    assert result.titled == 0
+
+
+async def test_reload_append_and_evict_during_generation_keeps_messages(
+    manager: SessionManager,
+) -> None:
+    release = asyncio.Event()
+    provider = _BlockingProvider(release)
+    _add_session(manager, "websocket:a")
+
+    task = await _run_blocked_backfill(manager, provider)
+    await _wait_for_call(provider)
+    reloaded = _reload(manager, "websocket:a")
+    reloaded.add_message("user", "message added after the reload")
+    reloaded.add_message("assistant", "answer added after the reload")
+    manager.save(reloaded, fsync=True)
+    manager.invalidate("websocket:a")
+    release.set()
+    result = await task
+
+    stored = manager.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    contents = [m.get("content") for m in stored.get("messages", [])]
+    assert "message added after the reload" in contents
+    assert "answer added after the reload" in contents
+    assert stored["metadata"]["title"] == TITLED_TEXT
+    assert result.titled == 1
+
+
+async def test_rename_through_a_reloaded_object_wins(manager: SessionManager) -> None:
+    release = asyncio.Event()
+    provider = _BlockingProvider(release)
+    _add_session(manager, "websocket:a")
+
+    task = await _run_blocked_backfill(manager, provider)
+    await _wait_for_call(provider)
+    _reload(manager, "websocket:a")
+    assert manager.set_session_title("websocket:a", "Owner's name") == "updated"
+    manager.invalidate("websocket:a")
+    release.set()
+    result = await task
+
+    stored = manager.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    assert stored["metadata"]["title"] == "Owner's name"
+    assert stored["metadata"].get("title_user_defined") is True
+    assert result.titled == 0
+
+
+async def test_rejected_answer_after_reload_counts_the_attempt_on_disk(
+    manager: SessionManager,
+) -> None:
+    release = asyncio.Event()
+    provider = _BlockingProvider(release, content="Can you help me with ATR")
+    _add_session(manager, "websocket:a", metadata={"title_generation_attempts": 1})
+
+    task = await _run_blocked_backfill(manager, provider)
+    await _wait_for_call(provider)
+    reloaded = _reload(manager, "websocket:a")
+    reloaded.add_message("user", "message added after the reload")
+    manager.save(reloaded, fsync=True)
+    release.set()
+    result = await task
+
+    stored = manager.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    assert stored["metadata"]["title_generation_attempts"] == 2
+    assert "title" not in stored["metadata"]
+    contents = [m.get("content") for m in stored.get("messages", [])]
+    assert "message added after the reload" in contents
+    # The live (reloaded) object carries the same counter, so its next save
+    # cannot write the old value back.
+    assert reloaded.metadata["title_generation_attempts"] == 2
+    assert result.rejected == 1
+
+
+# -- Review 2, P2: the scan never blocks the gateway's event loop --------------
+
+
+def _add_many(manager: SessionManager, count: int, *, titled: bool) -> list[str]:
+    keys: list[str] = []
+    for index in range(count):
+        key = f"websocket:{'titled' if titled else 'open'}-{index:04d}"
+        session = manager.get_or_create(key)
+        if titled:
+            session.metadata["title"] = f"Existing name {index}"
+        session.add_message("user", USER_TEXT)
+        session.add_message("assistant", "answer")
+        manager.save(session)
+        keys.append(key)
+    # The backfill must find these on disk, not in the cache.
+    for key in keys:
+        manager.invalidate(key)
+    return keys
+
+
+async def _run_with_ticker(coro: Any) -> tuple[Any, int]:
+    """Run *coro* next to a ticker; return its result and the ticks it saw."""
+    ticks = 0
+    done = False
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await asyncio.sleep(0)
+
+    ticker_task = asyncio.create_task(ticker())
+    await asyncio.sleep(0)
+    before = ticks
+    try:
+        result = await coro
+    finally:
+        done = True
+    during = ticks - before
+    await ticker_task
+    return result, during
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_scan_yields_to_the_loop_and_skips_titled_transcripts(
+    manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+    dry_run: bool,
+) -> None:
+    titled_keys = set(_add_many(manager, 300, titled=True))
+    _add_many(manager, 2, titled=False)
+
+    transcript_reads: list[str] = []
+    for name in ("read_session_file", "get_or_create", "read_session_snapshot"):
+        original = getattr(manager, name)
+
+        def spy(key: str, *args: Any, _original: Any = original, **kwargs: Any) -> Any:
+            transcript_reads.append(key)
+            return _original(key, *args, **kwargs)
+
+        monkeypatch.setattr(manager, name, spy)
+
+    provider = _FakeTitleProvider()
+    result, ticks = await _run_with_ticker(
+        backfill_titles(
+            manager,
+            _default_runtime({None: _Runtime(provider, "test-model")}),
+            limit=200,
+            dry_run=dry_run,
+            sleep_s=0,
+        )
+    )
+
+    assert result.scanned == 302
+    assert result.candidates == 2
+    assert result.titled == (0 if dry_run else 2)
+    # The loop got a turn on every row, not once at the end of the scan.
+    assert ticks >= 302
+    # An already-titled chat is decided from its metadata alone.
+    assert titled_keys.isdisjoint(transcript_reads)

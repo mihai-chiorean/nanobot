@@ -598,14 +598,15 @@ async def _close_gateway_runtime(
     # Close channel transports before waiting for their runners to exit.
     await channels.stop_all()
     # The title backfill writes sessions through the gateway's own manager;
-    # cancel it before the session flush below (MIT-2256).
+    # cancel it before the session flush below (MIT-2256). The wait is bounded
+    # like the task wait below; a run left behind commits nothing once stopped.
     websocket_channel = getattr(channels, "channels", {}).get("websocket")
     title_backfill = getattr(
         getattr(websocket_channel, "gateway", None), "title_backfill", None
     )
     if title_backfill is not None:
         try:
-            await title_backfill.stop()
+            await title_backfill.stop(timeout=task_wait_timeout)
         except Exception as exc:  # noqa: BLE001 - shutdown must proceed
             logger.warning("Title backfill stop failed: {}", type(exc).__name__)
     for task in tasks:

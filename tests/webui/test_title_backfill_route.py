@@ -201,6 +201,7 @@ async def test_post_starts_run_and_get_reports_counts_only(env2: Any) -> None:
     status = await _wait_idle(env2)
     assert status == {
         "state": "idle",
+        "last_outcome": "completed",
         "scanned": 3,
         "candidates": 2,
         "titled": 2,
@@ -218,6 +219,7 @@ async def test_post_starts_run_and_get_reports_counts_only(env2: Any) -> None:
     payload = _json(get_response)
     assert set(payload) == {
         "state",
+        "last_outcome",
         "scanned",
         "candidates",
         "titled",
@@ -262,7 +264,66 @@ async def test_post_twice_is_202_then_409(env2: Any) -> None:
     await _wait_idle(env2)
 
 
+@pytest.mark.asyncio
+async def test_post_after_a_completed_run_starts_another(env2: Any) -> None:
+    _add_session(env2.sessions, "websocket:a")
+
+    first = await _dispatch(env2, _request(method="POST", body={}, token=env2.token))
+    assert first.status_code == 202
+    assert (await _wait_idle(env2))["titled"] == 1
+
+    _add_session(env2.sessions, "websocket:b")
+    second = await _dispatch(env2, _request(method="POST", body={}, token=env2.token))
+    assert second.status_code == 202, second.body
+    status = await _wait_idle(env2)
+    # The second run's own counts: "a" is titled already, "b" is new.
+    assert status["candidates"] == 1
+    assert status["titled"] == 1
+    assert status["last_outcome"] == "completed"
+
+
 # -- Credentials ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_errors_are_401_not_404_405_413(
+    env2: Any, tmp_path: Path
+) -> None:
+    """The credential check comes first: an unauthenticated caller learns
+    nothing about methods, body limits or whether a runner is wired."""
+    oversized = b"{" + b" " * 8192 + b"}"
+    requests = [
+        _request(method="DELETE"),
+        _request(method="PUT", body={}),
+        _request(method="POST", body=oversized),
+        _request(method="DELETE", proxied=True),
+        _request(method="POST", body=oversized, proxied=True),
+        _request(method="DELETE", token="nbwt_not-issued"),
+        _request(method="POST", body=oversized, token="nbwt_not-issued"),
+    ]
+    for request in requests:
+        response = await _dispatch(env2, request)
+        assert response.status_code == 401, (request.method, response.status_code)
+
+    gateway = build_gateway_services(
+        config=_config(),
+        bus=MessageBus(),
+        session_manager=SessionManager(tmp_path / "no-runner"),
+        static_dist_path=None,
+        workspace_path=tmp_path,
+        default_restrict_to_workspace=False,
+        runtime_model_name=None,
+        runtime_surface="browser",
+        runtime_capabilities_overrides=None,
+    )
+    channel = WebSocketChannel(_config(), MessageBus(), gateway=gateway)
+    for request in (
+        _request(method="GET"),
+        _request(method="POST", body={}),
+        _request(method="DELETE", proxied=True),
+    ):
+        response = await channel._dispatch_http(_Connection(), request)
+        assert response.status_code == 401, (request.method, response.status_code)
 
 
 @pytest.mark.asyncio

@@ -65,6 +65,7 @@ async def test_status_is_counts_only_and_starts_idle(
 
     assert runner.status() == {
         "state": "idle",
+        "last_outcome": None,
         "scanned": 0,
         "candidates": 0,
         "titled": 0,
@@ -113,11 +114,15 @@ async def test_stop_cancels_a_running_task(
     provider.release.set()
 
 
-async def test_a_run_failure_reports_zeroed_counts_not_a_crash(
+async def test_a_run_failure_reports_failed_with_partial_counts(
     sessions: SessionManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def boom(*_args: Any, **_kwargs: Any) -> TitleBackfillResult:
+    async def boom(*_args: Any, result: TitleBackfillResult, **_kwargs: Any) -> TitleBackfillResult:
+        # Progress made before the failure must stay visible.
+        result.scanned = 5
+        result.candidates = 2
+        result.titled = 1
         raise RuntimeError("engine exploded")
 
     monkeypatch.setattr("nanobot.webui.title_backfill_runner.backfill_titles", boom)
@@ -128,10 +133,186 @@ async def test_a_run_failure_reports_zeroed_counts_not_a_crash(
 
     assert status == {
         "state": "idle",
-        "scanned": 0,
-        "candidates": 0,
-        "titled": 0,
+        "last_outcome": "failed",
+        "scanned": 5,
+        "candidates": 2,
+        "titled": 1,
         "rejected": 0,
         "failed": 0,
         "skipped": 0,
     }
+
+
+async def test_status_counts_update_live_during_a_run(
+    sessions: SessionManager,
+) -> None:
+    provider = _Provider()
+    _add_session(sessions, "websocket:a")
+    _add_session(sessions, "websocket:b")
+    runner = TitleBackfillRunner(sessions, lambda _s: _Runtime(provider), sleep_s=0)
+
+    assert runner.start(limit=10, dry_run=False) is True
+    await _wait_for_calls(provider, 1)
+    status = runner.status()
+
+    # Blocked inside the first model call: the scan and that candidate show.
+    assert status["state"] == "running"
+    assert status["scanned"] == 2
+    assert status["candidates"] == 1
+    assert status["last_outcome"] is None
+    provider.release.set()
+    final = await _wait_idle(runner)
+    assert final["last_outcome"] == "completed"
+    assert final["titled"] == 2
+
+
+async def test_completed_run_reports_completed(sessions: SessionManager) -> None:
+    provider = _Provider()
+    provider.release.set()
+    _add_session(sessions, "websocket:a")
+    runner = TitleBackfillRunner(sessions, lambda _s: _Runtime(provider), sleep_s=0)
+
+    assert runner.start(limit=10, dry_run=False) is True
+    status = await _wait_idle(runner)
+
+    assert status["last_outcome"] == "completed"
+    assert status["titled"] == 1
+
+
+# -- Shutdown: cancellation during the model call, bounded wait, late answers --
+
+
+class _CooperativeProvider:
+    """Waits for ``release``; records a cancellation delivered during the wait."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.cancelled = False
+        self.release = asyncio.Event()
+
+    async def chat_stream_with_retry(self, messages: Any, **kwargs: Any) -> Any:
+        from nanobot.providers.base import LLMResponse
+
+        self.calls += 1
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return LLMResponse(content="A title", tool_calls=[], finish_reason="stop")
+
+
+class _StubbornProvider:
+    """Swallows cancellation and keeps waiting (a stalled provider cleanup)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.cancellations = 0
+        self.release = asyncio.Event()
+
+    async def chat_stream_with_retry(self, messages: Any, **kwargs: Any) -> Any:
+        from nanobot.providers.base import LLMResponse
+
+        self.calls += 1
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancellations += 1
+        return LLMResponse(content="A late title", tool_calls=[], finish_reason="stop")
+
+
+class _AnswersDespiteCancelProvider:
+    """Swallows the cancellation and answers at once (a late model answer)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.cancelled = False
+
+    async def chat_stream_with_retry(self, messages: Any, **kwargs: Any) -> Any:
+        from nanobot.providers.base import LLMResponse
+
+        self.calls += 1
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+        return LLMResponse(content="A late title", tool_calls=[], finish_reason="stop")
+
+
+async def _wait_for_calls(provider: Any, count: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while provider.calls < count:
+        if time.monotonic() > deadline:
+            raise AssertionError("provider was never called")
+        await asyncio.sleep(0.005)
+
+
+async def test_stop_cancels_during_the_model_call(sessions: SessionManager) -> None:
+    provider = _CooperativeProvider()
+    _add_session(sessions, "websocket:a")
+    runner = TitleBackfillRunner(sessions, lambda _s: _Runtime(provider), sleep_s=0)
+
+    assert runner.start(limit=10, dry_run=False) is True
+    await _wait_for_calls(provider, 1)
+    await asyncio.wait_for(runner.stop(), timeout=5.0)
+
+    assert provider.cancelled is True
+    assert runner.running is False
+    stored = sessions.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    assert "title" not in stored["metadata"]
+    status = runner.status()
+    # Partial counts survive the cancel, next to an explicit outcome.
+    assert status["scanned"] == 1
+    assert status["candidates"] == 1
+    assert status["last_outcome"] == "cancelled"
+
+
+async def test_stop_is_bounded_when_the_provider_ignores_cancellation(
+    sessions: SessionManager,
+) -> None:
+    provider = _StubbornProvider()
+    _add_session(sessions, "websocket:a")
+    runner = TitleBackfillRunner(sessions, lambda _s: _Runtime(provider), sleep_s=0)
+
+    assert runner.start(limit=10, dry_run=False) is True
+    await _wait_for_calls(provider, 1)
+    started = time.monotonic()
+    await asyncio.wait_for(runner.stop(timeout=0.05), timeout=5.0)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert provider.cancellations >= 1
+    # The model answers after the stop: nothing is committed.
+    provider.release.set()
+    for _ in range(200):
+        if not runner.running:
+            break
+        await asyncio.sleep(0.005)
+    assert runner.running is False
+    stored = sessions.read_session_file("websocket:a")
+    assert isinstance(stored, dict)
+    assert "title" not in stored["metadata"]
+    assert runner.status()["last_outcome"] == "cancelled"
+
+
+async def test_answer_arriving_after_stop_writes_no_title(
+    sessions: SessionManager,
+) -> None:
+    provider = _AnswersDespiteCancelProvider()
+    _add_session(sessions, "websocket:a")
+    _add_session(sessions, "websocket:b")
+    runner = TitleBackfillRunner(sessions, lambda _s: _Runtime(provider), sleep_s=0)
+
+    assert runner.start(limit=10, dry_run=False) is True
+    await _wait_for_calls(provider, 1)
+    await asyncio.wait_for(runner.stop(), timeout=5.0)
+
+    assert provider.cancelled is True
+    for key in ("websocket:a", "websocket:b"):
+        stored = sessions.read_session_file(key)
+        assert isinstance(stored, dict)
+        assert "title" not in stored["metadata"], key
+    # No further chat was started after the stop.
+    assert provider.calls == 1
