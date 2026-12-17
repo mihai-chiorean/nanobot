@@ -939,6 +939,60 @@ async def test_the_owner_socket_still_reaches_the_work_stream(
 
 
 @pytest.mark.asyncio
+async def test_a_skill_disabled_after_startup_is_unknown_to_the_next_create(
+    channel: WebSocketChannel,
+    tmp_path: Path,
+) -> None:
+    """Regression (PR review round two, MIT-1827 finding 3): the channel must
+    not freeze the disabled-skills snapshot it read at startup.
+
+    The skill exists and is enabled when the channel is built; disabling it
+    through the same live set the WebUI skill-state routes mutate must make
+    the next ``work.create`` answer ``unknown skill`` instead of silently
+    scoping (or unscoping) a run with a stale loader."""
+    skill_dir = tmp_path / "skills" / "fare-watch"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: fare-watch\ndescription: Watch fares.\n"
+        "allowed-tools: read_file message\n---\nbody",
+        encoding="utf-8",
+    )
+    assert channel.gateway.http.disabled_skills == set()
+    # Sanity: the loader resolves the skill before the state changes.
+    assert channel.skills_loader.skill_exists("fare-watch") is True
+
+    # The same mutation the WebUI skill-state routes perform.
+    channel.gateway.http.disabled_skills.add("fare-watch")
+
+    assert channel.skills_loader.skill_exists("fare-watch") is False
+
+    connection = _GuestConnection()
+    sent: list[dict[str, Any]] = []
+
+    async def _capture(conn: Any, event: str, **fields: Any) -> None:
+        sent.append({"event": event, **fields})
+
+    channel.webui_send_event = _capture  # type: ignore[assignment]
+    await channel._commands.dispatch(  # pyright: ignore[reportPrivateUsage]
+        connection,
+        "owner-1",
+        {
+            "type": "work.create",
+            "chat_id": CHAT_ID,
+            "content": "watch the fares",
+            "skill": "fare-watch",
+        },
+    )
+
+    errors = [f for f in sent if f["event"] == "error"]
+    assert errors
+    assert errors[-1]["detail"] == "unknown skill"
+    assert errors[-1]["skill"] == "fare-watch"
+    assert channel.work is not None
+    assert channel.work.store.list_tasks() == []
+
+
+@pytest.mark.asyncio
 async def test_the_channels_store_does_not_sweep_a_live_task(
     channel: WebSocketChannel,
     tmp_path: Path,

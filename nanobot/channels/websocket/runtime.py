@@ -515,8 +515,10 @@ class WebSocketChannel(BaseChannel):
             )
             # MIT-1827: resolve Work skills through the gateway's loader so a
             # skill the tenant disabled is an unknown skill, not an unscoped
-            # run. The loader is shared with the WebUI skill routes and
-            # updated in place by the same skill-state action.
+            # run. Kept as a startup snapshot only as a fallback; the
+            # ``skills_loader`` property rebuilds from the live disabled set
+            # on every access, so a skill disabled mid-run is unknown to the
+            # next ``work.create`` (PR review round two).
             self._work_skills_loader = self._build_skills_loader(gateway)
             gateway.http.work = WorkRouter(
                 hub=self.work,
@@ -1028,7 +1030,18 @@ class WebSocketChannel(BaseChannel):
 
     @property
     def skills_loader(self) -> Any:
-        """The disabled-skills-aware loader Work turn metadata is built with."""
+        """The disabled-skills-aware loader Work turn metadata is built with.
+
+        Read on every access rather than cached at startup (PR review round
+        two, MIT-1827): the gateway's own ``skills_loader`` property rebuilds
+        from the live ``disabled_skills`` set on each read, and the fallback
+        built here must track that set too -- a skill disabled after startup
+        has to be unknown to the next ``work.create``, not frozen at the
+        snapshot this channel was constructed with.
+        """
+        loader = self._build_skills_loader(self.gateway)
+        if loader is not None:
+            return loader
         return self._work_skills_loader
 
     async def handle_room_editorial(

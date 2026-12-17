@@ -22,6 +22,7 @@ from loguru import logger
 from websockets.http11 import Request as WsRequest
 from websockets.http11 import Response
 
+from nanobot.agent.tools.allowed_tools import AllowedToolsError
 from nanobot.channels.websocket.transport import TransportFileResponse
 from nanobot.channels.websocket.work_stream import (
     ARTIFACT_ID_RE,
@@ -190,6 +191,23 @@ class WorkRouter:
         )
         if profile is None:
             return http_error(400, "invalid reasoning_profile")
+        # MIT-1827 (PR review round two): a REST create naming a skill gets
+        # the same validation and persistence as the WebSocket envelope --
+        # unknown or unreadable names are rejected with no task row, a valid
+        # name is stored so every later turn re-resolves through the same
+        # fail-closed helper.
+        skill = body.get("skill")
+        if skill is not None:
+            if not isinstance(skill, str) or not skill.strip():
+                return http_error(400, "invalid skill")
+            skill = skill.strip()
+            try:
+                skill_resolves = self.hub._skills().skill_exists(skill)
+                self.hub._skills().build_skill_turn_metadata(skill)
+            except AllowedToolsError:
+                return http_error(400, f"invalid skill: {skill}")
+            if not skill_resolves:
+                return http_error(400, f"unknown skill: {skill}")
         title = body.get("title")
         read_only = body.get("read_only", False)
         store = self.hub.store
@@ -202,6 +220,7 @@ class WorkRouter:
             model=self.hub.runtime_model_name,
             reasoning_profile=profile,
             read_only=read_only,
+            skill=skill,
         )
         task_id = str(task["task_id"])
         try:

@@ -31,7 +31,11 @@ from urllib.parse import unquote
 
 from loguru import logger
 
-from nanobot.agent.tools.allowed_tools import AllowedToolsError
+from nanobot.agent.tools.allowed_tools import (
+    AllowedToolsError,
+    SkillResolutionError,
+    resolve_skill_turn_metadata,
+)
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY, read_only_value
 from nanobot.bus.events import InboundMessage
 from nanobot.webui.session_identity import is_valid_webui_chat_id
@@ -468,6 +472,13 @@ class WorkStreamHub:
                 content=content,
                 remote=getattr(connection, "remote_address", None),
             )
+        except (AllowedToolsError, SkillResolutionError) as exc:
+            # MIT-1827 (PR review round two): a stored skill that no longer
+            # resolves fails the turn closed. Distinguish that refusal from a
+            # bus failure so the client sees why nothing was enqueued.
+            logger.warning("skill refused for Work task {}: {}", task_id, exc)
+            await self._error(connection, f"invalid skill: {exc}")
+            return
         except Exception:
             logger.exception("failed to enqueue message for Work task {}", task_id)
             if command_id is not None:
@@ -549,7 +560,14 @@ class WorkStreamHub:
         if read_only_value(task.get("read_only", False)):
             metadata[READ_ONLY_META_KEY] = True
         if skill:
-            metadata.update(self._skills().build_skill_turn_metadata(skill))
+            # MIT-1827 (PR review round two): re-resolve at every admission.
+            # The stored skill wins, and it must still resolve *now*: a skill
+            # deleted, disabled or broken while the task waits raises instead
+            # of admitting an unscoped follow-up (the old path returned an
+            # empty dict and scoped nothing).
+            metadata.update(
+                resolve_skill_turn_metadata(self._skills(), skill)
+            )
         if remote is not None:
             metadata["remote"] = remote
         await self._bus.publish_inbound(
@@ -604,7 +622,47 @@ class WorkStreamHub:
             return "terminal"
         await self.broadcast_event(event)
         try:
-            await self.publish_work_inbound(task, sender_id=sender_id, content="/stop")
+            # MIT-1827 (PR review round two): cancellation must not depend on
+            # skill resolution. If the skill became unreadable while the task
+            # runs, building the turn metadata raises -- but the row is
+            # already cancelled and the model and its tools keep going until
+            # the /stop signal arrives, so the signal goes out with plain
+            # routing metadata and lets the loop's command short-circuit end
+            # the turn. The stored skill stays on the row; whatever the next
+            # admission resolves is a separate question.
+            skill = task.get("skill")
+            metadata: dict[str, Any] = {
+                "_wants_stream": True,
+                "work_task_id": task_id,
+                "work_mode": "background",
+                "reasoning_profile": str(
+                    task.get("reasoning_profile") or DEFAULT_REASONING_PROFILE
+                ),
+            }
+            if read_only_value(task.get("read_only", False)):
+                metadata[READ_ONLY_META_KEY] = True
+            if isinstance(skill, str) and skill.strip():
+                try:
+                    metadata.update(
+                        resolve_skill_turn_metadata(self._skills(), skill.strip())
+                    )
+                except Exception:
+                    # Scoped metadata is best-effort here; the stop is not.
+                    logger.warning(
+                        "cancelled Work task {} resolves no skill metadata; "
+                        "signalling /stop unscoped",
+                        task_id,
+                    )
+            await self._bus.publish_inbound(
+                InboundMessage(
+                    channel=self._transport.name,
+                    sender_id=sender_id,
+                    chat_id=str(task.get("chat_id") or ""),
+                    content="/stop",
+                    metadata=metadata,
+                    session_key_override=str(task.get("session_key") or ""),
+                )
+            )
         except Exception:
             # The row already reads cancelled; the running turn will finish
             # against a terminal row and its outcome write will no-op.

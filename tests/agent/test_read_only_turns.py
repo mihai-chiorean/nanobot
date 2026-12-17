@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from nanobot.agent.loop import AgentLoop
+from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
 from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.read_only import (
@@ -543,6 +544,91 @@ async def test_rest_work_create_accepts_read_only_and_publishes_metadata(
     assert store.get_task(task_id)["read_only"] is True
     assert bus.inbound
     assert bus.inbound[-1].metadata[READ_ONLY_META_KEY] is True
+
+
+def _write_skill(workspace: Path, name: str, *, lines: list[str]) -> None:
+    skill_dir = workspace / "skills" / name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "\n".join(["---", f"name: {name}", "description: A test skill.", *lines, "---", "", "Do it."]),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_rest_work_create_with_skill_validates_stores_and_scopes(
+    hub: WorkStreamHub,
+    store: WorkStore,
+    bus: _Bus,
+    tmp_path: Path,
+) -> None:
+    """Regression (PR review round two, MIT-1827 finding 5): a REST create
+    naming a skill must get the same treatment as the WebSocket envelope --
+    validated before the row exists, stored on it, and the first turn scoped.
+
+    The old handler ignored ``skill`` entirely: the task was created and ran
+    with the full registry no matter what the caller asked for."""
+    _write_skill(tmp_path, "fare-watch", lines=["allowed-tools: read_file message"])
+    body = json.dumps(
+        {"chat_id": CHAT_ID, "content": "watch the fares", "skill": "fare-watch"}
+    ).encode()
+    request = TransportRequest(
+        method="POST", path="/api/work", headers={}, body=body, raw_path="/api/work"
+    )
+    router = WorkRouter(hub=hub, check_api_token=lambda _request: True)
+
+    response = await router.dispatch(request, "/api/work")
+    assert response is not None
+    payload = json.loads(bytes(response.body).decode())
+    task_id = str(payload["task"]["task_id"])
+    assert payload["task"]["skill"] == "fare-watch"
+    assert store.get_task(task_id)["skill"] == "fare-watch"
+    [inbound] = bus.inbound
+    assert inbound.metadata[ALLOWED_TOOLS_META_KEY] == ["message", "read_file"]
+
+
+@pytest.mark.asyncio
+async def test_rest_work_create_rejects_an_unknown_skill_with_no_task_row(
+    hub: WorkStreamHub,
+    store: WorkStore,
+    bus: _Bus,
+) -> None:
+    body = json.dumps(
+        {"chat_id": CHAT_ID, "content": "watch", "skill": "no-such-skill-xyz"}
+    ).encode()
+    request = TransportRequest(
+        method="POST", path="/api/work", headers={}, body=body, raw_path="/api/work"
+    )
+    router = WorkRouter(hub=hub, check_api_token=lambda _request: True)
+
+    response = await router.dispatch(request, "/api/work")
+    assert response is not None
+    assert response.status_code == 400
+    assert b"unknown skill" in bytes(response.body)
+    assert store.list_tasks() == []
+    assert bus.inbound == []
+
+
+@pytest.mark.asyncio
+async def test_rest_work_create_rejects_a_malformed_skill_with_no_task_row(
+    hub: WorkStreamHub,
+    store: WorkStore,
+    bus: _Bus,
+    tmp_path: Path,
+) -> None:
+    _write_skill(tmp_path, "broken", lines=["allowed-tools: [unclosed"])
+    body = json.dumps({"chat_id": CHAT_ID, "content": "watch", "skill": "broken"}).encode()
+    request = TransportRequest(
+        method="POST", path="/api/work", headers={}, body=body, raw_path="/api/work"
+    )
+    router = WorkRouter(hub=hub, check_api_token=lambda _request: True)
+
+    response = await router.dispatch(request, "/api/work")
+    assert response is not None
+    assert response.status_code == 400
+    assert b"invalid skill" in bytes(response.body)
+    assert store.list_tasks() == []
+    assert bus.inbound == []
 
 
 class _CronAgent:
