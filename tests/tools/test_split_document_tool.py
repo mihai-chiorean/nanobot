@@ -357,6 +357,88 @@ class TestCoverageValidation:
 # ---------------------------------------------------------------------------
 
 
+class TestReadAuthorization:
+    """split_document runs read_file's full authorization chain (MIT-1968 review).
+
+    Before the fix the tool ran ``_resolve_read`` only: a PDF ``read_file``
+    refuses — a device path, a sensitive name like ``.env.pdf``, or a
+    per-instance read denial — was still extracted.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["outline", "split"])
+    async def test_sensitive_pdf_name_is_refused_like_read_file(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        from nanobot.agent.tools.filesystem import ReadFileTool
+
+        pdf = tmp_path / ".env.pdf"
+        make_bundle_pdf(pdf)
+        tool = _split_tool(tmp_path)
+        result = await tool.execute(mode=mode, path=str(pdf))
+        read_file = ReadFileTool(workspace=tmp_path, allowed_dir=tmp_path)
+        expected = await read_file.execute(path=str(pdf))
+        assert str(result) == expected
+        assert "sensitive path" in str(result)
+        # Nothing was written for split mode either.
+        assert not (tmp_path / "documents").exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["outline", "split"])
+    async def test_read_denied_file_is_refused_with_the_denial_reason(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        from nanobot.agent.tools.filesystem import ReadFileTool
+
+        pdf = tmp_path / "denied.pdf"
+        make_bundle_pdf(pdf)
+        reason = "The history entries to consolidate are already in your prompt."
+        tool = SplitDocumentTool(
+            workspace=tmp_path,
+            allowed_dir=tmp_path,
+            read_denied_files={pdf: reason},
+        )
+        result = await tool.execute(mode=mode, path=str(pdf))
+        assert "is not available here" in str(result)
+        assert reason in str(result)
+        read_file = ReadFileTool(
+            workspace=tmp_path,
+            allowed_dir=tmp_path,
+            read_denied_files={pdf: reason},
+        )
+        expected = await read_file.execute(path=str(pdf))
+        assert str(result) == expected
+
+    @pytest.mark.asyncio
+    async def test_device_path_is_refused_like_read_file(self, tmp_path: Path) -> None:
+        from nanobot.agent.tools.filesystem import ReadFileTool
+
+        tool = _split_tool(tmp_path)
+        result = await tool.execute(mode="outline", path="/dev/zero.pdf")
+        read_file = ReadFileTool(workspace=tmp_path, allowed_dir=tmp_path)
+        expected = await read_file.execute(path="/dev/zero.pdf")
+        assert str(result) == expected
+        assert "device path" in str(result)
+
+    @pytest.mark.asyncio
+    async def test_read_file_authorization_tests_still_pass_unchanged(self) -> None:
+        # Guard for the refactor itself: the shared chain is extracted from
+        # ReadFileTool.execute, so its suite must stay green.
+        result = __import__("subprocess").run(
+            [
+                ".venv/bin/python",
+                "-m",
+                "pytest",
+                "-q",
+                "tests/tools/test_filesystem_tools.py",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).parents[2],
+        )
+        assert result.returncode == 0, result.stdout[-2000:]
+
+
 class TestPathContainment:
     @pytest.mark.asyncio
     async def test_escaping_title_is_slugified_inside_the_workspace(
@@ -543,11 +625,74 @@ class TestAttachmentNoteGuidance:
 
         path = tmp_path / "bundle.pdf"
         self._make_pdf(path, 40)
-        note, statuses = await prepare_pdfs([str(path)], ["bundle.pdf"])
+        note, statuses = await prepare_pdfs(
+            [str(path)], ["bundle.pdf"], split_document_available=True
+        )
         assert statuses[0]["error"] is None
         assert "split_document" in note
         assert "one document file at a time" in note
         assert "original PDF page numbers" in note
+
+    @pytest.mark.asyncio
+    async def test_long_pdf_note_stays_silent_when_the_tool_is_unavailable(
+        self, tmp_path: Path
+    ) -> None:
+        """A read-only turn, a skill tool list that excludes it, or disabled
+        file tools must not be told to run split_document (MIT-1968 review).
+        When the caller cannot know (None), the note stays silent too."""
+        from nanobot.webui.pdf_attachments import prepare_pdfs
+
+        path = tmp_path / "bundle.pdf"
+        self._make_pdf(path, 40)
+        note, statuses = await prepare_pdfs(
+            [str(path)], ["bundle.pdf"], split_document_available=False
+        )
+        assert statuses[0]["error"] is None
+        assert "split_document" not in note
+        note, _ = await prepare_pdfs([str(path)], ["bundle.pdf"], split_document_available=None)
+        assert "split_document" not in note
+
+    @pytest.mark.asyncio
+    async def test_prepare_pdfs_never_parses_a_pdf_in_process(self, tmp_path: Path) -> None:
+        """The page count behind the guidance comes from the bounded worker;
+        prepare_pdfs itself must not construct a PdfReader in the event loop
+        (MIT-1968 review blocking item 3)."""
+        from unittest.mock import patch
+
+        from nanobot.webui.pdf_attachments import prepare_pdfs
+
+        path = tmp_path / "bundle.pdf"
+        self._make_pdf(path, 40)
+        with patch("pypdf.PdfReader", side_effect=AssertionError("in-process PdfReader")):
+            note, statuses = await prepare_pdfs(
+                [str(path)], ["bundle.pdf"], split_document_available=True
+            )
+        assert statuses[0]["error"] is None
+        assert "split_document" in note
+
+    @pytest.mark.asyncio
+    async def test_budget_deferred_pdf_gets_no_in_process_parse(self, tmp_path: Path) -> None:
+        """A budget-deferred PDF runs only the encryption check; the deferred
+        path must not add an in-process parse for the guidance either."""
+        from unittest.mock import patch
+
+        from nanobot.webui.pdf_attachments import prepare_pdfs
+
+        first = tmp_path / "first.pdf"
+        deferred = tmp_path / "deferred.pdf"
+        self._make_pdf(first, 40)
+        self._make_pdf(deferred, 40)
+        # A tiny window (100 tokens) makes the first PDF spend the whole
+        # budget before the second one is prepared.
+        with patch("pypdf.PdfReader", side_effect=AssertionError("in-process PdfReader")):
+            _note, statuses = await prepare_pdfs(
+                [str(first), str(deferred)],
+                ["first.pdf", "deferred.pdf"],
+                context_window_tokens=100,
+                split_document_available=True,
+            )
+        # The deferred one got the deferred card, not an in-process parse.
+        assert statuses[1].get("partial") == "Not yet read; Ziggy will read it on request"
 
     @pytest.mark.asyncio
     async def test_short_pdf_note_does_not_suggest_split_document(self, tmp_path: Path) -> None:
@@ -555,5 +700,9 @@ class TestAttachmentNoteGuidance:
 
         path = tmp_path / "short.pdf"
         self._make_pdf(path, 5)
-        note, _statuses = await prepare_pdfs([str(path)], ["short.pdf"])
+        note, statuses = await prepare_pdfs(
+            [str(path)], ["short.pdf"], split_document_available=True
+        )
+        assert statuses[0]["error"] is None  # extraction actually ran
+        assert "Attached PDF short.pdf" in note  # and produced text
         assert "split_document" not in note
