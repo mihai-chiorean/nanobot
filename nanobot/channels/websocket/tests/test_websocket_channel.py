@@ -398,6 +398,46 @@ async def test_temporary_chat_is_transient_and_discarded(bus, tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_temporary_chat_turn_never_carries_a_grant_or_spawns(bus, tmp_path) -> None:
+    """MIT-1827 step 4 precondition: a Temporary Chat turn is ephemeral and has a
+    pending queue, so it must never be restricted by a grant (its authority is
+    not stored, and a held follow-up would run wider). No grant reaches it, and
+    it cannot spawn a child whose result would come back into the chat."""
+    sessions = SessionManager(tmp_path)
+    channel = WebSocketChannel(
+        {"enabled": True, "allowFrom": ["*"]},
+        bus,
+        gateway=_basic_handler(bus, session_manager=sessions, workspace_path=tmp_path),
+    )
+    connection = AsyncMock()
+    connection.remote_address = ("127.0.0.1", 5000)
+    chat_id = await _new_temporary_chat(channel, connection)
+
+    await channel._dispatch_envelope(
+        connection,
+        "webui-client",
+        {
+            "type": "message",
+            "chat_id": chat_id,
+            "content": "hello",
+            "webui": True,
+            "turn_grant": {"allowed_tools": "read_file"},
+            "read_only": True,
+            "turn_authority": {"v": 1, "skill": None, "tools": ["read_file"]},
+            "metadata": {"turn_grant": {"allowed_tools": "read_file"}, "read_only": True},
+        },
+    )
+
+    inbound = bus.publish_inbound.await_args_list[0].args[0]
+    assert inbound.session_key == f"websocket:{chat_id}"
+    for key in ("turn_grant", "read_only", "turn_authority"):
+        assert key not in inbound.metadata
+    session = sessions.get_cached(inbound.session_key)
+    assert session is not None and session.policy.persist is False
+    assert "spawn" in session.policy.disabled_tools
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("content", ["/goal private", "/trigger later", "/dream"])
 async def test_temporary_chat_rejects_persistent_commands(bus, tmp_path, content) -> None:
     sessions = SessionManager(tmp_path)

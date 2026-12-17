@@ -30,6 +30,7 @@ from nanobot.agent.turn_authority import (
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.providers.base import GenerationSettings, LLMResponse, LLMUsage, ToolCallRequest
+from nanobot.session.keys import UNIFIED_SESSION_KEY
 from nanobot.session.manager import JsonlSessionStore, SessionManager
 
 SKILL = "fare-watch"
@@ -102,7 +103,7 @@ class _Model:
         return _llm(f"reply {len(self.calls)}")
 
 
-def _loop(workspace: Path, model: _Model) -> AgentLoop:
+def _loop(workspace: Path, model: Any, *, unified: bool = False) -> AgentLoop:
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
     provider.generation = GenerationSettings()
@@ -114,6 +115,7 @@ def _loop(workspace: Path, model: _Model) -> AgentLoop:
         model="test-model",
         session_manager=SessionManager(workspace),
         memory_index_enabled=False,
+        unified_session=unified,
     )
     loop.auto_compact.prepare_session = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda session, key: (session, None)
@@ -159,20 +161,30 @@ def _carries(call: dict[str, Any], text: str) -> bool:
     )
 
 
-def _stored(workspace: Path) -> Any:
-    record = SessionManager(workspace).read_session_metadata(KEY)
+def _stored(workspace: Path, key: str = KEY) -> Any:
+    record = SessionManager(workspace).read_session_metadata(key)
     assert record is not None
     return record["metadata"].get(TURN_AUTHORITY_METADATA_KEY)
 
 
-def _message(text: str, *, channel: str = "websocket", **metadata: Any) -> InboundMessage:
+def _message(
+    text: str,
+    *,
+    channel: str = "websocket",
+    sender_id: str | None = None,
+    input_role: str | None = None,
+    routed: bool = True,
+    **metadata: Any,
+) -> InboundMessage:
+    """A message into ``KEY``; ``routed=False`` leaves the key to unified routing."""
     return InboundMessage(
         channel=channel,
-        sender_id="subagent" if channel == "system" else "owner",
+        sender_id=sender_id or ("subagent" if channel == "system" else "owner"),
         chat_id=CHAT,
         content=text,
         metadata=metadata,
-        session_key_override=KEY,
+        session_key_override=KEY if routed else None,
+        input_role=input_role,
     )
 
 
@@ -190,6 +202,8 @@ async def _run_with_followups(
     followups: list[InboundMessage],
     *,
     while_held: Any = None,
+    first: InboundMessage | None = None,
+    key: str = KEY,
 ) -> list[str]:
     """Hold turn A's first request, queue *followups* behind it, then let it go.
 
@@ -199,7 +213,7 @@ async def _run_with_followups(
     runner = asyncio.create_task(loop.run())
     replies: list[str] = []
     try:
-        await loop.bus.publish_inbound(_message("question A"))
+        await loop.bus.publish_inbound(first or _message("question A"))
         await asyncio.wait_for(model.holding.wait(), timeout=10)
         if while_held is not None:
             while_held()
@@ -207,14 +221,14 @@ async def _run_with_followups(
             await loop.bus.publish_inbound(followup)
         await _until(
             lambda: (
-                (queue := loop._pending_queues.get(KEY)) is not None  # pyright: ignore[reportPrivateUsage]
+                (queue := loop._pending_queues.get(key)) is not None  # pyright: ignore[reportPrivateUsage]
                 and queue.qsize() == len(followups)
             ),
             "the follow-ups to wait behind turn A",
         )
         model.release.set()
         await _until(
-            lambda: KEY not in loop._pending_queues  # pyright: ignore[reportPrivateUsage]
+            lambda: key not in loop._pending_queues  # pyright: ignore[reportPrivateUsage]
             and loop.bus.inbound.qsize() == 0,
             "the session to go idle",
         )
@@ -299,10 +313,10 @@ async def test_an_unscoped_follow_up_still_joins_an_unscoped_turn(tmp_path: Path
 # -- the message's own authority is read fresh, for every kind of message -----------
 
 
-def _narrow_on_disk(workspace: Path) -> None:
+def _narrow_on_disk(workspace: Path, key: str = KEY) -> None:
     """Another manager (another process on the same directory) scopes the session."""
     assert SessionManager(workspace).update_session_metadata(
-        KEY, {TURN_AUTHORITY_METADATA_KEY: SPY_READ_ONLY}, fsync=True
+        key, {TURN_AUTHORITY_METADATA_KEY: SPY_READ_ONLY}, fsync=True
     )
 
 
@@ -326,30 +340,212 @@ async def test_a_follow_up_after_another_writer_narrowed_the_session_waits(
     assert _stored(tmp_path) == SPY_READ_ONLY
 
 
+SYSTEM_MESSAGES = {
+    "subagent result": {
+        "sender_id": "subagent",
+        "injected_event": "subagent_result",
+        "subagent_task_id": "sub-1",
+    },
+    # ``send_session_message`` and its reply timeout: system channel, user role.
+    "session message": {"sender_id": "session", "input_role": "user"},
+    "session reply timeout": {"sender_id": "session_timeout", "input_role": "user"},
+}
+
+
+@pytest.mark.parametrize("kind", list(SYSTEM_MESSAGES))
 @pytest.mark.asyncio
-async def test_a_subagent_result_after_another_writer_narrowed_the_session_waits(
-    tmp_path: Path,
+async def test_a_system_message_after_another_writer_narrowed_the_session_waits(
+    tmp_path: Path, kind: str
 ) -> None:
-    """Not only user input: a system message passes the same barrier."""
+    """Not only WebSocket input: system messages pass the same barrier."""
     model = _Model()
     loop = _loop(tmp_path, model)
     await loop.process_direct("set up", session_key=KEY, channel="websocket", chat_id=CHAT)
     model.calls.clear()
-    result = _message(
-        "subagent result R",
-        channel="system",
-        injected_event="subagent_result",
-        subagent_task_id="sub-1",
+    result = _message("system message R", channel="system", **SYSTEM_MESSAGES[kind])
+    # A user-role system message behind a WebSocket turn is already held by the
+    # workspace-scope check (scope is per channel); behind a turn that a session
+    # message started, only the authority barrier decides.
+    first = (
+        _message("question A", channel="system", sender_id="session", input_role="user")
+        if SYSTEM_MESSAGES[kind].get("input_role") == "user"
+        else None
     )
 
     await _run_with_followups(
-        loop, model, [result], while_held=lambda: _narrow_on_disk(tmp_path)
+        loop, model, [result], while_held=lambda: _narrow_on_disk(tmp_path), first=first
     )
 
     assert len(model.calls) >= 3
-    assert not _carries(model.calls[1], "subagent result R")
-    held = [call for call in model.calls[2:] if _carries(call, "subagent result R")]
+    assert not _carries(model.calls[1], "system message R")
+    held = [call for call in model.calls[2:] if _carries(call, "system message R")]
     assert held and all(_offered(call) == {"spy_read"} for call in held)
+
+
+def _other_chat(text: str) -> InboundMessage:
+    # Same channel as turn A, so the workspace-scope barrier (per channel)
+    # does not decide it; another chat, routed to the shared key.
+    return InboundMessage(channel="telegram", sender_id="owner", chat_id="4712", content=text)
+
+
+@pytest.mark.asyncio
+async def test_unified_routing_holds_a_message_from_another_channel_after_a_narrowing(
+    tmp_path: Path,
+) -> None:
+    """One shared key: a message from another chat behind a running turn meets the barrier."""
+    model = _Model()
+    loop = _loop(tmp_path, model, unified=True)
+    await loop.process_direct(
+        "set up", session_key=UNIFIED_SESSION_KEY, channel="telegram", chat_id="4711"
+    )
+    model.calls.clear()
+    telegram = InboundMessage(
+        channel="telegram", sender_id="owner", chat_id="4711", content="question A"
+    )
+
+    await _run_with_followups(
+        loop,
+        model,
+        [_other_chat("other chat B")],
+        while_held=lambda: _narrow_on_disk(tmp_path, UNIFIED_SESSION_KEY),
+        first=telegram,
+        key=UNIFIED_SESSION_KEY,
+    )
+
+    assert len(model.calls) == 4
+    assert not _carries(model.calls[1], "other chat B")
+    assert _carries(model.calls[2], "other chat B")
+    assert _offered(model.calls[2]) == {"spy_read"}
+
+
+@pytest.mark.asyncio
+async def test_under_unified_routing_an_equal_message_from_another_channel_joins(
+    tmp_path: Path,
+) -> None:
+    model = _Model()
+    loop = _loop(tmp_path, model, unified=True)
+    telegram = InboundMessage(
+        channel="telegram", sender_id="owner", chat_id="4711", content="question A"
+    )
+
+    await _run_with_followups(
+        loop, model, [_other_chat("other chat B")], first=telegram,
+        key=UNIFIED_SESSION_KEY,
+    )
+
+    assert len(model.calls) == 2
+    assert _carries(model.calls[1], "other chat B")
+
+
+# -- FIFO: a held message is never overtaken -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_joinable_message_behind_a_held_one_does_not_overtake_it(
+    tmp_path: Path,
+) -> None:
+    model = _Model()
+    loop = _loop(tmp_path, model)
+    held = _message("held H", **{TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}})
+
+    await _run_with_followups(loop, model, [held, _message("joinable J")])
+
+    # Neither reaches turn A; H runs first, J after it (it joins H's turn,
+    # whose authority is now its own), each delivered once.
+    assert not any(_carries(call, "held H") or _carries(call, "joinable J") for call in model.calls[:2])
+    first_h = next(i for i, call in enumerate(model.calls) if _carries(call, "held H"))
+    first_j = next(i for i, call in enumerate(model.calls) if _carries(call, "joinable J"))
+    assert first_h <= first_j
+    # In the request that carries both, H comes first.
+    user_text = "\n".join(
+        _text(m) for m in model.calls[first_j].get("messages") or [] if m.get("role") == "user"
+    )
+    assert user_text.index("held H") < user_text.index("joinable J")
+    assert all(_offered(call) == {"spy_read"} for call in model.calls[first_h:])
+    loop.sessions.invalidate(KEY)
+    users = [
+        _text(row)
+        for row in loop.sessions.get_or_create(KEY).messages
+        if row.get("role") == "user"
+    ]
+    assert [u for u in users if u.startswith(("question A", "held H", "joinable J"))] == [
+        "question A",
+        "held H",
+        "joinable J",
+    ]
+
+
+# -- a restricted parent: its real child's announcement joins at the terminal wait ----
+
+
+@pytest.mark.asyncio
+async def test_a_real_childs_announcement_joins_its_restricted_parent(tmp_path: Path) -> None:
+    child_may_finish = asyncio.Event()
+    calls: list[dict[str, Any]] = []
+
+    async def model(**kwargs: Any) -> LLMResponse:
+        calls.append(dict(kwargs))
+        messages = kwargs.get("messages") or []
+        if "spawn" not in _offered(kwargs):
+            # The child: its registry has no ``spawn``.
+            await child_may_finish.wait()
+            return _llm("child found three fares")
+        last = messages[-1] if messages else {}
+        if last.get("role") == "tool":
+            # The parent has the spawn result and is about to end its step:
+            # the runner waits at the terminal wait for the running child.
+            child_may_finish.set()
+            return _llm("waiting for the child")
+        if "child found three fares" in _text(last):
+            return _llm("parent done")
+        return _llm(
+            "",
+            [ToolCallRequest(id="call_spawn", name="spawn", arguments={"task": "find fares"})],
+        )
+
+    loop = _loop(tmp_path, model)
+    authority = TurnAuthority(tools=frozenset({"spy_read", "spawn"}))
+    session = loop.sessions.get_or_create(KEY)
+    session.metadata[TURN_AUTHORITY_METADATA_KEY] = authority.to_stored()
+    loop.sessions.save(session)
+    roots: list[str] = []
+    real_process = loop._process_message  # pyright: ignore[reportPrivateUsage]
+
+    async def process(msg: InboundMessage, *args: Any, **kwargs: Any) -> Any:
+        roots.append(msg.content)
+        return await real_process(msg, *args, **kwargs)
+
+    loop._process_message = process  # type: ignore[method-assign]
+    runner = asyncio.create_task(loop.run())
+    try:
+        await loop.bus.publish_inbound(_message("question A"))
+        await _until(
+            lambda: any(
+                "child found three fares" in _text((c.get("messages") or [{}])[-1])
+                and "spawn" in _offered(c)
+                for c in calls
+            ),
+            "the announcement to reach the parent",
+        )
+        await _until(
+            lambda: KEY not in loop._pending_queues  # pyright: ignore[reportPrivateUsage]
+            and loop.subagents.get_running_count_by_session(KEY) == 0,
+            "the session to go idle",
+        )
+    finally:
+        loop._running = False  # pyright: ignore[reportPrivateUsage]
+        runner.cancel()
+        with contextlib.suppress(BaseException):
+            await runner
+
+    parent = [call for call in calls if "spawn" in _offered(call)]
+    assert len(parent) == 3
+    # One turn: the announcement joined the parent's turn at the terminal wait.
+    assert roots == ["question A"]
+    assert _carries(parent[2], "child found three fares")
+    assert _offered(parent[2]) == {"spy_read", "spawn"}
+    child = [call for call in calls if "spawn" not in _offered(call)]
+    assert child and all(_offered(call) <= {"spy_read"} for call in child)
 
 
 # -- a refused authority holds the message without dropping what came before ---------
@@ -459,3 +655,20 @@ async def test_an_unscoped_join_reads_no_session_file_and_writes_as_before(
 # tool step, B joined into A's second request.
 BASE_JOIN_READS: list[str] = []
 BASE_JOIN_WRITES = (3, 0, 3)
+
+
+# -- why an ephemeral turn is never restricted (see the Temporary Chat ingress test) ---
+
+
+def test_the_grant_senders_use_their_own_session_keys(tmp_path: Path) -> None:
+    """The only senders of a grant or ``read_only`` key today run in their own
+    sessions (``work:`` and ``cron:``), never in a Temporary Chat's key, which is
+    the one ephemeral session with a pending queue."""
+    from nanobot.cron.types import CronJob
+    from nanobot.cron.work_runner import work_session_key
+    from nanobot.work.store import WorkStore
+
+    store = WorkStore(tmp_path)
+    task = store.create_task(chat_id="chat-1", content="watch fares", read_only=True)
+    assert task["session_key"].startswith("work:")
+    assert work_session_key(CronJob(id="job-1", name="fares")).startswith("cron:")
