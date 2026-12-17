@@ -36,6 +36,11 @@ from nanobot.cli.webui_support import (
 from nanobot.config.paths import is_default_workspace
 from nanobot.config.schema import Config
 from nanobot.gateway.runtime import GatewayInstance
+from nanobot.providers.gateway_models import (
+    GatewayModelsClient,
+    find_gateway_models,
+    run_gateway_models_refresher,
+)
 from nanobot.security.network import is_loopback_host
 from nanobot.session.keys import UNIFIED_SESSION_KEY, last_channel_from_metadata
 from nanobot.utils.cancellation import task_is_cancelling
@@ -964,6 +969,11 @@ def _run_gateway(
     def _webui_refresh_runtime_config() -> None:
         agent.refresh_runtime_config()
 
+    def _active_gateway_models() -> GatewayModelsClient | None:
+        # The model list of the provider future turns use; None unless that
+        # provider has the inferenceGateway flag.
+        return find_gateway_models(agent.provider)
+
     def _webui_skill_state_action(disabled_skills: set[str]) -> None:
         config.agents.defaults.disabled_skills = sorted(disabled_skills)
         agent.context.skills.disabled_skills = set(disabled_skills)
@@ -990,6 +1000,7 @@ def _run_gateway(
         webui_skill_state_action=_webui_skill_state_action,
         webui_recovery_action=recovery.handle_action,
         config_path=Path(config_path),
+        webui_gateway_models=_active_gateway_models,
     )
 
     def _pick_heartbeat_target() -> tuple[str, str]:
@@ -1255,6 +1266,12 @@ def _run_gateway(
                 asyncio.create_task(
                     _monitor_local_clients(),
                     name="nanobot-gateway-client-monitor",
+                ),
+                # Keeps the inference gateway's model list warm so a turn can
+                # read it from cache (no-op without the inferenceGateway flag).
+                asyncio.create_task(
+                    run_gateway_models_refresher(_active_gateway_models),
+                    name="nanobot-gateway-models-refresher",
                 ),
             ])
             if health_server_enabled:

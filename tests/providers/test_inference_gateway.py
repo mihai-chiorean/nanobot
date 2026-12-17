@@ -56,7 +56,9 @@ def _no_langfuse(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
 
 
-VIRTUAL_IDS = frozenset({"auto", "fast", "code"})
+# The names that take the thinking flag while no gateway model list is cached
+# (none is in these tests); ``auto`` is no longer a gateway name.
+VIRTUAL_IDS = frozenset({"chat", "fast", "code", "vision"})
 
 
 def _expected_thinking(scenario: Scenario) -> bool | None:
@@ -126,7 +128,7 @@ async def test_gate_on_adds_only_the_documented_fields(scenario: Scenario) -> No
     assert on_body == off_body
 
 
-@pytest.mark.parametrize("model", ["auto", "fast", "code"])
+@pytest.mark.parametrize("model", ["chat", "fast", "code", "vision"])
 @pytest.mark.parametrize(
     ("effort", "thinking"),
     [(None, None), ("none", False), ("minimal", False), ("low", True), ("high", True), ("max", True)],
@@ -169,6 +171,26 @@ def test_flag_leaves_the_body_of_concrete_ids_alone(base: str, effort: str | Non
             messages=[{"role": "user", "content": "hi"}],
             tools=None,
             model=model,
+            max_tokens=256,
+            temperature=0.3,
+            reasoning_effort=effort,
+            tool_choice=None,
+        )
+        kwargs.pop("extra_headers", None)
+        bodies.append(kwargs)
+    assert bodies[0] == bodies[1]
+
+
+@pytest.mark.parametrize("effort", [None, "none", "high"])
+def test_auto_is_a_plain_id_without_a_model_list(effort: str | None) -> None:
+    """The gateway has no ``auto`` name: it keeps the flag-off body."""
+    bodies = []
+    for flag in (False, True):
+        provider = make_provider(spec_name="custom", api_base=GATEWAY_BASE, model="auto", gateway=flag)
+        kwargs = provider._build_kwargs(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=None,
+            model="auto",
             max_tokens=256,
             temperature=0.3,
             reasoning_effort=effort,
