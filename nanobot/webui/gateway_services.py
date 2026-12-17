@@ -17,6 +17,7 @@ from nanobot.webui.media_gateway import WebUIMediaGateway
 from nanobot.webui.session_projection import WebUISessionProjection
 from nanobot.webui.settings_services import WebUISettingsServices
 from nanobot.webui.temporary_chats import WebUITemporaryChats
+from nanobot.webui.title_backfill_runner import TitleBackfillRunner
 from nanobot.webui.transcript import WebUITranscriptRecorder
 from nanobot.webui.workspaces import WebUIWorkspaceController
 from nanobot.webui.ws_http import GatewayHTTPHandler
@@ -45,6 +46,9 @@ class GatewayServices:
     temporary_chats: WebUITemporaryChats
     session_projection: WebUISessionProjection
     session_manager: SessionManager | None
+    # The gateway-owned title backfill (MIT-2256); None without a session
+    # manager or a runtime resolver, then the route answers 404.
+    title_backfill: TitleBackfillRunner | None
     cron_service: CronService | None
     local_trigger_store: LocalTriggerStore | None
     cron_pending_job_ids: Callable[[str], set[str]] | None
@@ -80,6 +84,7 @@ def build_gateway_services(
     skill_state_action: Callable[[set[str]], None] | None = None,
     recovery_action: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     gateway_models: Callable[[], GatewayModelsClient | None] | None = None,
+    resolve_session_runtime: Callable[[Any], Any] | None = None,
     logger: Any = default_logger,
 ) -> GatewayServices:
     settings = WebUISettingsServices.create(
@@ -119,6 +124,11 @@ def build_gateway_services(
         logger=logger,
     )
     session_projection = WebUISessionProjection(session_manager, log=logger)
+    title_backfill = (
+        TitleBackfillRunner(session_manager, resolve_session_runtime)
+        if session_manager is not None and resolve_session_runtime is not None
+        else None
+    )
     http = GatewayHTTPHandler(
         config=config,
         session_manager=session_manager,
@@ -145,6 +155,7 @@ def build_gateway_services(
         skill_state_action=skill_state_action,
         recovery_action=recovery_action,
         gateway_models=gateway_models,
+        title_backfill=title_backfill,
         log=logger,
     )
     endpoint = WebUIGatewayEndpoint(config=config, http=http, tokens=tokens)
@@ -160,6 +171,7 @@ def build_gateway_services(
         temporary_chats=temporary_chats,
         session_projection=session_projection,
         session_manager=session_manager,
+        title_backfill=title_backfill,
         cron_service=cron_service,
         local_trigger_store=local_trigger_store,
         cron_pending_job_ids=cron_pending_job_ids,
