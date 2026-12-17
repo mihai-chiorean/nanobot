@@ -1728,3 +1728,35 @@ async def test_the_stored_authority_stays_private(tmp_path: Path) -> None:
     ):
         text = json.dumps(item, default=str)
         assert TURN_AUTHORITY_KEY not in text and "removed-skill" not in text, text
+
+
+@pytest.mark.asyncio
+async def test_a_refused_journaled_follow_up_is_acknowledged_and_not_replayed(
+    tmp_path: Path,
+) -> None:
+    """A journaled follow-up refused after a restart leaves the journal."""
+    seed = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(seed)
+    _journal(seed.sessions, SESSION_KEY, CHAT_ID, "question B", "cm-b")
+    rows_before = seed.session_rows()
+
+    model = _Model([])
+    first = _Process(tmp_path, model, _Connector())
+    try:
+        await first.start_up()
+        await first.settle()
+        assert model.requests == []
+        assert len([t for t in first.outbound_texts() if "could not be confirmed" in t]) == 1
+        assert first.session_rows() == rows_before
+    finally:
+        await first.stop()
+    record = SessionManager(tmp_path).read_session_metadata(SESSION_KEY)
+    assert record is not None and PENDING_FOLLOWUPS_KEY not in record["metadata"]
+
+    second = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await second.start_up()
+        await second.settle()
+        assert second.outbound_texts() == []
+    finally:
+        await second.stop()

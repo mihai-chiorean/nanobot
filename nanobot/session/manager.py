@@ -103,6 +103,22 @@ _PUBLISHED_GRANTS_KEY = "published_file_grants"
 _PUBLISHED_PROVENANCE_KEY = "published_file_provenance"
 _PUBLISHED_MESSAGE_ID_KEY = "_published_message_id"
 _MAX_PUBLISHED_FILE_BYTES = 2 * 1024 * 1024
+# MIT-1827: the session's stored turn authority. Spelled out because
+# ``nanobot.agent.turn_authority`` imports the agent package, which imports
+# this module.
+_TURN_AUTHORITY_METADATA_KEY = "turn_authority"
+#: Loaded as the turn authority of a session whose stored outer metadata is
+#: not an object. It is not a valid stored authority, so admission refuses
+#: the session: the damaged record may have held a restriction, and reading
+#: it as empty would drop it. Every later write keeps it.
+DAMAGED_METADATA_AUTHORITY = "damaged-session-metadata"
+
+
+def _stored_metadata(value: object) -> dict[str, Any]:
+    """A metadata record's ``metadata`` object, failing closed when damaged."""
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    return {_TURN_AUTHORITY_METADATA_KEY: DAMAGED_METADATA_AUTHORITY}
 
 
 class _RemoveMetadataKey:
@@ -243,10 +259,16 @@ class Session:
     # A background caller may retain this object beyond cache eviction/delete.
     # Never let that old object recreate a deleted conversation on its next save.
     deleted: bool = field(default=False, init=False, repr=False, compare=False)
+    # MIT-1827: the session file as this object last wrote or read its turn
+    # authority (inode, mtime, size). A different file means another writer:
+    # the stored authority is merged from disk before it is used or saved.
+    authority_file_signature: tuple[int, int, int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(cast(object, self.metadata), dict):
-            self.metadata = {}
+            self.metadata = _stored_metadata(self.metadata)
         if not isinstance(cast(object, self.provider_state), ProviderConversationState):
             self.provider_state = None
         # An out-of-range offset (corrupt metadata) would hide all history; reset it.
@@ -1100,12 +1122,7 @@ class JsonlSessionStore:
 
                     record_type = data.get("_type")
                     if record_type == "metadata":
-                        metadata_value = cast(object, data.get("metadata", {}))
-                        metadata = (
-                            cast(dict[str, Any], metadata_value)
-                            if isinstance(metadata_value, dict)
-                            else {}
-                        )
+                        metadata = _stored_metadata(data.get("metadata", {}))
                         created_at_value = cast(object, data.get("created_at"))
                         updated_at_value = cast(object, data.get("updated_at"))
                         created_at = (
@@ -1187,12 +1204,7 @@ class JsonlSessionStore:
 
                     record_type = data.get("_type")
                     if record_type == "metadata":
-                        metadata_value = cast(object, data.get("metadata", {}))
-                        metadata = (
-                            cast(dict[str, Any], metadata_value)
-                            if isinstance(metadata_value, dict)
-                            else {}
-                        )
+                        metadata = _stored_metadata(data.get("metadata", {}))
                         created_at_value = cast(object, data.get("created_at"))
                         if isinstance(created_at_value, str) and created_at_value:
                             with suppress(ValueError):
@@ -1453,12 +1465,7 @@ class JsonlSessionStore:
                     data = _json_object(json.loads(first_line))
                     if data.get("_type") != "metadata":
                         return False
-                    raw_metadata = cast(object, data.get("metadata", {}))
-                    metadata = (
-                        dict(cast(dict[str, Any], raw_metadata))
-                        if isinstance(raw_metadata, dict)
-                        else {}
-                    )
+                    metadata = dict(_stored_metadata(data.get("metadata", {})))
                     apply_metadata_updates(metadata, updates)
                     data["metadata"] = metadata
                     if touch_updated_at:
@@ -1525,12 +1532,7 @@ class JsonlSessionStore:
                     data = _json_object(raw_data)
                     record_type = data.get("_type")
                     if record_type == "metadata":
-                        metadata_value = cast(object, data.get("metadata", {}))
-                        metadata = (
-                            cast(dict[str, Any], metadata_value)
-                            if isinstance(metadata_value, dict)
-                            else {}
-                        )
+                        metadata = _stored_metadata(data.get("metadata", {}))
                         created_at_value = cast(object, data.get("created_at"))
                         updated_at_value = cast(object, data.get("updated_at"))
                         stored_key_value = cast(object, data.get("key"))
@@ -1592,11 +1594,7 @@ class JsonlSessionStore:
                         "updated_at": (
                             updated_at_value if isinstance(updated_at_value, str) else None
                         ),
-                        "metadata": (
-                            cast(dict[str, Any], metadata_value)
-                            if isinstance(metadata_value, dict)
-                            else {}
-                        ),
+                        "metadata": _stored_metadata(metadata_value),
                     }
                     ask_ledger = stored_ask_ledger(data.get(ASK_LEDGER_RECORD_FIELD))
                     if ask_ledger is not None:
@@ -1911,7 +1909,64 @@ class SessionManager:
         return session
 
     def _load(self, key: str) -> Session | None:
-        return self._store.load(key)
+        with self.locked_session_files():
+            session = self._store.load(key)
+            if session is not None:
+                session.authority_file_signature = self._file_signature(key)
+        return session
+
+    def _file_signature(self, key: str) -> tuple[int, int, int] | None:
+        """The session file's identity now: one ``stat``, no read (MIT-1827).
+
+        Every JSONL write replaces the file, so a write by anyone changes the
+        inode. Third-party stores have no file to compare: ``None``.
+        """
+        if self._store is not self._jsonl_store:
+            return None
+        try:
+            info = os.stat(self._jsonl_store.get_session_path(key))
+        except OSError:
+            return None
+        return (info.st_ino, info.st_mtime_ns, info.st_size)
+
+    def _merge_stored_turn_authority_unlocked(self, session: Session) -> None:
+        """Narrow *session*'s stored authority to the file's if the file changed.
+
+        Caller holds the session-file lock. Another manager (another process)
+        or an older object of this one may have narrowed the session on disk
+        since this object read or wrote it; the narrower value wins, so a
+        later full save of this object never drops or widens it.
+        """
+        current = self._file_signature(session.key)
+        if current == session.authority_file_signature:
+            return
+        session.authority_file_signature = current
+        if current is None:
+            return
+        from nanobot.agent.turn_authority import ABSENT, merge_stored
+
+        record = self._store.read_metadata(session.key)
+        disk = (
+            _stored_metadata(record.get("metadata")).get(_TURN_AUTHORITY_METADATA_KEY, ABSENT)
+            if record is not None
+            else ABSENT
+        )
+        memory = session.metadata.get(_TURN_AUTHORITY_METADATA_KEY, ABSENT)
+        merged = merge_stored(memory, disk)
+        if merged is not memory:
+            session.metadata[_TURN_AUTHORITY_METADATA_KEY] = merged
+
+    def refresh_stored_turn_authority(self, session: Session) -> None:
+        """Before admission: pick up a restriction another writer stored (MIT-1827).
+
+        One ``stat`` when nothing changed; the metadata record is read, under
+        the session-file lock, only when the file is not the one this object
+        last read or wrote.
+        """
+        if self._file_signature(session.key) == session.authority_file_signature:
+            return
+        with self.locked_session_files():
+            self._merge_stored_turn_authority_unlocked(session)
 
     def _repair(self, key: str, *, path: Path | None = None) -> Session | None:
         """Attempt to recover a session from a corrupt JSONL file."""
@@ -1947,7 +2002,11 @@ class SessionManager:
         with self.locked_session_files():
             if not session.policy.persist or session.deleted:
                 return
+            # MIT-1827: never write back a wider turn authority than the
+            # file holds.
+            self._merge_stored_turn_authority_unlocked(session)
             self._store.save(session, fsync=fsync)
+            session.authority_file_signature = self._file_signature(session.key)
             self._remember(session)
             if self._indexer is not None:
                 # Indexing is derived bookkeeping: it must never fail a turn.
@@ -2612,6 +2671,7 @@ class SessionManager:
         """
         stamp = datetime.now() if touch_updated_at else None
         with self.locked_session_files():
+            before = self._file_signature(key)
             updated = self._store.update_metadata(
                 key,
                 updates,
@@ -2621,6 +2681,10 @@ class SessionManager:
             )
             if updated and (session := self.get_cached(key)) is not None:
                 apply_metadata_updates(session.metadata, updates)
+                if session.authority_file_signature == before:
+                    # It was in step with the file, and this update changed
+                    # only the keys just applied to it too.
+                    session.authority_file_signature = self._file_signature(key)
                 if stamp is not None:
                     session.updated_at = stamp
                     if self._store is self._jsonl_store and isinstance(

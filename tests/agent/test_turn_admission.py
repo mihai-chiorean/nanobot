@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -492,30 +494,134 @@ def test_the_read_only_bridge_is_gone() -> None:
     assert dataclasses.replace(ctx, metadata={READ_ONLY_META_KEY: True}).authority is UNRESTRICTED
 
 
+def _audit_rows(workspace: Path) -> list[dict[str, Any]]:
+    log = workspace / "audit.jsonl"
+    if not log.exists():
+        return []
+    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    return [row for row in rows if "tool_name" in row]
+
+
+class _Exec(_Spy):
+    """Stands in for ``exec``: records every command it was asked to run."""
+
+    def __init__(self) -> None:
+        super().__init__("exec", read_only=False)
+
+    async def execute(self, **kwargs: Any) -> str:
+        self.calls.append(kwargs)
+        return "ran"
+
+
+SHELL_META = {"webui": True, "_user_shell": True}
+
+
 @pytest.mark.asyncio
-async def test_a_user_shell_command_carries_the_admitted_authority(tmp_path: Path) -> None:
+async def test_a_user_shell_command_outside_the_allowlist_never_runs(tmp_path: Path) -> None:
+    """``!cmd`` goes through the registry's authority check like a model call."""
     loop, _calls = _loop(tmp_path)
-    seen: list[TurnAuthority] = []
-
-    class _Exec(_Spy):
-        async def execute(self, **kwargs: Any) -> str:
-            ctx = current_request_context()
-            seen.append(ctx.authority if ctx is not None else UNRESTRICTED)
-            return "ran"
-
-    loop.tools.register(_Exec("exec", read_only=False))
+    shell = _Exec()
+    loop.tools.register(shell)
     await _send(loop, **{TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}})
-    from nanobot.command.router import CommandContext
 
-    session = loop.sessions.get_or_create(KEY)
-    msg = dataclasses.replace(_inbound(), metadata={"webui": True})
-    authority = from_stored(session.metadata[TURN_AUTHORITY_METADATA_KEY])
-    await loop.execute_user_shell_command(
-        CommandContext(
-            msg=msg, session=session, key=KEY, raw="!ls", args="ls", loop=loop, authority=authority
+    reply = await _send(loop, "/__shell ls", **SHELL_META)
+
+    assert shell.calls == []
+    denial = TurnAuthority(tools=frozenset({"spy_read"})).denial("exec", False)
+    assert reply is not None and reply.content == denial
+    rows = [row for row in _audit_rows(tmp_path) if row["tool_name"] == "exec"]
+    assert len(rows) == 1 and rows[0]["result_status"] in {"refused", "error"}
+    assert rows[0]["error"] == denial
+
+
+@pytest.mark.asyncio
+async def test_a_user_shell_command_in_a_read_only_session_never_runs(tmp_path: Path) -> None:
+    loop, _calls = _loop(tmp_path)
+    shell = _Exec()
+    loop.tools.register(shell)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"read_only": True}})
+    reply = await _send(loop, "/__shell touch x", **SHELL_META)
+    assert shell.calls == []
+    assert reply is not None and "read-only" in reply.content
+
+
+@pytest.mark.asyncio
+async def test_a_user_shell_command_still_runs_in_an_unrestricted_session(tmp_path: Path) -> None:
+    loop, _calls = _loop(tmp_path)
+    shell = _Exec()
+    loop.tools.register(shell)
+    reply = await _send(loop, "/__shell ls", **SHELL_META)
+    assert [call["command"] for call in shell.calls] == ["ls"]
+    assert reply is not None and reply.content == "ran"
+
+
+@pytest.mark.asyncio
+async def test_a_user_shell_command_in_a_refused_session_never_runs(tmp_path: Path) -> None:
+    _write_skill(tmp_path, allowed="spy_read exec")
+    loop, calls = _loop(tmp_path)
+    shell = _Exec()
+    loop.tools.register(shell)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    shutil.rmtree(tmp_path / "skills" / SKILL)
+    reply = await _send(loop, "/__shell ls", **SHELL_META)
+    assert shell.calls == []
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_user_shell_command_beside_an_active_turn_is_checked_too(tmp_path: Path) -> None:
+    """The inline path (a turn is running) admits the command as well."""
+    loop, _calls = _loop(tmp_path)
+    shell = _Exec()
+    loop.tools.register(shell)
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(**_kwargs: Any) -> LLMResponse:
+        holding.set()
+        await release.wait()
+        return _llm()
+
+    loop.runner.provider.chat_stream_with_retry = hold  # type: ignore[attr-defined]
+    runner = asyncio.create_task(loop.run())
+    try:
+        await loop.bus.publish_inbound(
+            InboundMessage(
+                channel="websocket",
+                sender_id="owner",
+                chat_id=CHAT,
+                content="watch fares",
+                metadata={TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}},
+                session_key_override=KEY,
+            )
         )
-    )
-    assert seen == [TurnAuthority(tools=frozenset({"spy_read"}))]
+        await asyncio.wait_for(holding.wait(), timeout=10)
+        await loop.bus.publish_inbound(
+            InboundMessage(
+                channel="websocket",
+                sender_id="owner",
+                chat_id=CHAT,
+                content="/__shell ls",
+                metadata=dict(SHELL_META),
+                session_key_override=KEY,
+            )
+        )
+        denial = TurnAuthority(tools=frozenset({"spy_read"})).denial("exec", False)
+        seen: list[str] = []
+        for _ in range(20):
+            out = await asyncio.wait_for(loop.bus.consume_outbound(), timeout=10)
+            seen.append(out.content)
+            if out.content in {denial, "ran"}:
+                break
+        assert shell.calls == []
+        assert denial in seen
+    finally:
+        release.set()
+        loop._running = False  # pyright: ignore[reportPrivateUsage]
+        runner.cancel()
+        with contextlib.suppress(BaseException):
+            await runner
 
 
 def _inbound() -> InboundMessage:
@@ -540,3 +646,282 @@ async def test_commands_on_a_refused_session_get_deny_all(tmp_path: Path) -> Non
     assert len(seen) == 1
     assert seen[0].tools == frozenset() and seen[0].read_only
 
+
+
+# -- a refused session: only safe controls, and a way out ---------------------------
+
+
+async def _refused(tmp_path: Path) -> tuple[AgentLoop, list[dict[str, Any]]]:
+    _write_skill(tmp_path)
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    shutil.rmtree(tmp_path / "skills" / SKILL)
+    return loop, calls
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_names_the_way_out() -> None:
+    from nanobot.agent.turn_authority import AUTHORITY_REFUSED_MESSAGE
+
+    assert "start a new chat" in AUTHORITY_REFUSED_MESSAGE.lower()
+
+
+@pytest.mark.asyncio
+async def test_compact_in_a_refused_session_sends_no_model_request(tmp_path: Path) -> None:
+    loop, calls = await _refused(tmp_path)
+    compacted: list[Any] = []
+
+    async def compact(*args: Any, **kwargs: Any) -> None:
+        compacted.append(args)
+
+    loop.consolidator.compact_idle_session = compact  # type: ignore[method-assign]
+    reply = await _send(loop, "/compact")
+    assert compacted == []
+    assert len(calls) == 1
+    assert reply is not None and "could not be confirmed" in reply.content
+
+
+@pytest.mark.asyncio
+async def test_new_in_a_refused_session_does_no_archival_and_keeps_the_binding(
+    tmp_path: Path,
+) -> None:
+    loop, calls = await _refused(tmp_path)
+    archived: list[Any] = []
+
+    async def archive(*args: Any, **kwargs: Any) -> None:
+        archived.append(args)
+
+    loop.consolidator.archive_session = archive  # type: ignore[method-assign]
+    stored = _stored(tmp_path)
+    rows = list(SessionManager(tmp_path).get_or_create(KEY).messages)
+
+    reply = await _send(loop, "/new")
+    await asyncio.sleep(0)
+
+    assert archived == []
+    assert len(calls) == 1
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert _stored(tmp_path) == stored
+    assert list(SessionManager(tmp_path).get_or_create(KEY).messages) == rows
+
+
+@pytest.mark.asyncio
+async def test_new_in_a_session_bound_to_an_existing_skill_keeps_the_binding(
+    tmp_path: Path,
+) -> None:
+    """``/new`` is not an escape: a valid restriction survives it."""
+    _write_skill(tmp_path, allowed="spy_read")
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    reply = await _send(loop, "/new")
+    assert reply is not None and reply.content == "New session started."
+    await _send(loop, "after new")
+    # (Archiving the old history is a separate background request.)
+    assert _offered(_turn_call(calls, "after new")) == {"spy_read"}
+    assert _stored(tmp_path)["skill"] == SKILL
+
+
+def _turn_call(calls: list[dict[str, Any]], text: str) -> dict[str, Any]:
+    for call in calls:
+        users = [m for m in call.get("messages") or [] if m.get("role") == "user"]
+        if users and text in json.dumps(users[-1].get("content")):
+            return call
+    raise AssertionError(f"no model request for {text!r}")
+
+
+@pytest.mark.parametrize("command", ["/status", "/model", "/history", "/goal", "/dream"])
+@pytest.mark.asyncio
+async def test_other_commands_in_a_refused_session_get_the_refusal(
+    tmp_path: Path, command: str
+) -> None:
+    loop, calls = await _refused(tmp_path)
+    reply = await _send(loop, command)
+    assert len(calls) == 1
+    assert reply is not None
+    if command == "/status":
+        # A safe control: it reads state, sends no model request.
+        assert "could not be confirmed" not in reply.content
+    else:
+        assert "could not be confirmed" in reply.content
+
+
+# -- the durable write: write first, then remember --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_failed_authority_write_is_written_durably_by_the_next_turn(
+    tmp_path: Path,
+) -> None:
+    loop, calls = _loop(tmp_path)
+    await _send(loop, "first")
+    events: list[str] = []
+    real_update = loop.sessions.update_session_metadata
+    real_save = loop.sessions.save
+    failing = [True]
+
+    def update(key: str, values: dict[str, Any], **kwargs: Any) -> bool:
+        if TURN_AUTHORITY_METADATA_KEY in values and failing[0]:
+            raise OSError("no space left on device")
+        written = real_update(key, values, **kwargs)
+        if written and kwargs.get("fsync") and TURN_AUTHORITY_METADATA_KEY in values:
+            events.append("durable")
+        return written
+
+    def save(session: Any, *, fsync: bool = False) -> None:
+        real_save(session, fsync=fsync)
+        if fsync and TURN_AUTHORITY_METADATA_KEY in session.metadata:
+            events.append("durable")
+
+    model = loop.runner.provider.chat_stream_with_retry  # type: ignore[attr-defined]
+
+    async def chat(**kwargs: Any) -> LLMResponse:
+        events.append("model")
+        return await model(**kwargs)
+
+    loop.sessions.update_session_metadata = update  # type: ignore[method-assign]
+    loop.sessions.save = save  # type: ignore[method-assign]
+    loop.runner.provider.chat_stream_with_retry = chat  # type: ignore[attr-defined]
+    grant = {TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}}
+    with pytest.raises(OSError):
+        await _send(loop, "narrow", **grant)
+    assert events == []
+    assert TURN_AUTHORITY_METADATA_KEY not in loop.sessions.get_or_create(KEY).metadata
+
+    failing[0] = False
+    await _send(loop, "narrow again", **grant)
+    assert events[:2] == ["durable", "model"]
+    assert _offered(calls[-1]) == {"spy_read"}
+    assert _stored(tmp_path)["tools"] == ["spy_read"]
+
+
+# -- an ephemeral turn's authority never reaches disk ------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_ephemeral_turns_authority_is_not_in_the_file(tmp_path: Path) -> None:
+    loop, calls = _loop(tmp_path)
+    await loop.process_direct(
+        "hi",
+        session_key=KEY,
+        channel="websocket",
+        chat_id=CHAT,
+        ephemeral=True,
+        metadata={TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}},
+    )
+    assert _offered(calls[0]) == {"spy_read"}
+    record = SessionManager(tmp_path).read_session_metadata(KEY)
+    assert record is None or TURN_AUTHORITY_METADATA_KEY not in record["metadata"]
+    # Nor does it narrow the next ordinary turn in the same process.
+    await _send(loop, "an ordinary turn")
+    assert "spy_write" in _offered(calls[1])
+
+
+# -- unreadable skill files refuse through the held refusal ---------------------
+
+
+@pytest.mark.asyncio
+async def test_an_undecodable_skill_file_refuses(tmp_path: Path) -> None:
+    _write_skill(tmp_path)
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    (tmp_path / "skills" / SKILL / "SKILL.md").write_bytes(
+        b"---\nname: fare-watch\ndescription: \xff\xfe bad\n---\n"
+    )
+    stored = _stored(tmp_path)
+    with pytest.raises(AuthorityRefused):
+        resolve(stored, None, None, loop.context.skills)
+    reply = await _send(loop, "go on")
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+@pytest.mark.asyncio
+async def test_an_unreadable_skill_file_refuses(tmp_path: Path) -> None:
+    _write_skill(tmp_path)
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    skill_file = tmp_path / "skills" / SKILL / "SKILL.md"
+    skill_file.chmod(0)
+    try:
+        with pytest.raises(AuthorityRefused):
+            resolve(_stored(tmp_path), None, None, loop.context.skills)
+        reply = await _send(loop, "go on")
+    finally:
+        skill_file.chmod(0o644)
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert len(calls) == 1
+
+
+# -- another writer narrowed the session on disk ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_admission_sees_a_restriction_another_manager_wrote(tmp_path: Path) -> None:
+    first, first_calls = _loop(tmp_path)
+    await _send(first, "first")  # ``first`` caches the session, unrestricted
+    second, _second_calls = _loop(tmp_path)
+    await _send(second, "narrow", **{TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}})
+    assert _stored(tmp_path)["tools"] == ["spy_read"]
+
+    await _send(first, "a plain message")
+
+    assert _offered(first_calls[1]) == {"spy_read"}
+    assert _stored(tmp_path)["tools"] == ["spy_read"]
+
+
+@pytest.mark.asyncio
+async def test_an_unrestricted_turn_reads_no_session_file_at_admission(tmp_path: Path) -> None:
+    """The freshness check is a stat; the file is read only when it changed."""
+    from nanobot.session.manager import JsonlSessionStore
+
+    loop, _calls = _loop(tmp_path)
+    await _send(loop, "first")
+    reads: list[str] = []
+    real_read = JsonlSessionStore._read_metadata_unlocked  # pyright: ignore[reportPrivateUsage]
+    real_load = JsonlSessionStore._load_unlocked  # pyright: ignore[reportPrivateUsage]
+
+    def read(self: Any, key: str) -> Any:
+        reads.append(key)
+        return real_read(self, key)
+
+    def load(self: Any, key: str) -> Any:
+        reads.append(key)
+        return real_load(self, key)
+
+    original = (JsonlSessionStore._read_metadata_unlocked, JsonlSessionStore._load_unlocked)  # pyright: ignore[reportPrivateUsage]
+    JsonlSessionStore._read_metadata_unlocked = read  # type: ignore[method-assign]
+    JsonlSessionStore._load_unlocked = load  # type: ignore[method-assign]
+    try:
+        await _send(loop, "second")
+    finally:
+        JsonlSessionStore._read_metadata_unlocked, JsonlSessionStore._load_unlocked = original  # type: ignore[method-assign]
+    assert reads == BASE_SECOND_TURN_READS
+
+
+# Session-file reads (metadata or full load) during a second unrestricted turn,
+# measured on ziggy-main before step 3.
+BASE_SECOND_TURN_READS: list[str] = []
+
+
+@pytest.mark.asyncio
+async def test_a_session_with_damaged_metadata_is_refused(tmp_path: Path) -> None:
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}})
+    path = loop.sessions._get_session_path(KEY)  # pyright: ignore[reportPrivateUsage]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    header["metadata"] = "garbled"
+    lines[0] = json.dumps(header)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    restarted, restarted_calls = _loop(tmp_path)
+    reply = await _send(restarted, "go on")
+    assert restarted_calls == []
+    assert reply is not None and "start a new chat" in reply.content.lower()
+    # A safe control is persisted, and the session still refuses afterwards.
+    await _send(restarted, "/help")
+    again, again_calls = _loop(tmp_path)
+    await _send(again, "and again")
+    assert again_calls == []
+    assert len(calls) == 1

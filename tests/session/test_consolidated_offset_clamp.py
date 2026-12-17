@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from nanobot.session.manager import Session, SessionManager
+from nanobot.session.manager import DAMAGED_METADATA_AUTHORITY, Session, SessionManager
 
 
 def _session(count: int, last_consolidated: object) -> Session:
@@ -111,13 +111,15 @@ def test_loaded_null_metadata_becomes_empty_dict(tmp_path: Path):
         encoding="utf-8",
     )
     session = manager.get_or_create("chan:chat")
-    assert session.metadata == {}
+    # MIT-1827: still a dict, but damaged metadata carries a turn authority
+    # that refuses (it may have held a restriction), never an empty one.
+    assert session.metadata == {"turn_authority": DAMAGED_METADATA_AUTHORITY}
     session.metadata["title"] = "ok"
     assert session.metadata["title"] == "ok"
     session.metadata.pop("title", None)
-    assert session.metadata == {}
+    assert session.metadata == {"turn_authority": DAMAGED_METADATA_AUTHORITY}
 
 
 def test_session_post_init_coerces_null_metadata():
     session = Session(key="chan:chat", metadata=None)  # type: ignore[arg-type]
-    assert session.metadata == {}
+    assert session.metadata == {"turn_authority": DAMAGED_METADATA_AUTHORITY}

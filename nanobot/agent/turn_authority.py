@@ -436,18 +436,58 @@ def provider_tool_identity(entry: object) -> tuple[str, str | None]:
 #: A key that is present but null is not absent: it refuses.
 ABSENT: Any = object()
 
-#: The authority a held refusal leaves on the turn: nothing may run. Commands
-#: still dispatch (``/stop`` never depends on skill resolution), and anything
+#: The authority a held refusal leaves on the turn: nothing may run. Only the
+#: safe controls (``REFUSED_SESSION_COMMANDS``) still dispatch, and anything
 #: they build from the turn's authority fails closed.
 DENY_ALL = TurnAuthority(tools=frozenset(), read_only=True)
 
+#: The commands a refused session still runs. None of them sends a model
+#: request or runs a tool: ``/help`` prints text, ``/stop`` cancels,
+#: ``/status`` reads state, ``/restart`` restarts the process. Every other
+#: command (``/new``, ``/compact``, ``!cmd`` ...) gets the refusal instead.
+#: ``/new`` is deliberately not among them: it keeps the session's binding,
+#: and an unbinding ``/new`` would also unbind a skill that is only
+#: unreadable for a moment. The way out is a new chat.
+REFUSED_SESSION_COMMANDS = frozenset({"/help", "/stop", "/status", "/restart"})
+
 #: What the user sees when admission refuses a turn. Says nothing about the
-#: skill or the stored value.
+#: skill or the stored value, and names the way out.
 AUTHORITY_REFUSED_MESSAGE = (
     "This conversation's tool permissions could not be confirmed, so I did not "
     "run this request. The skill it is bound to may have been removed, disabled "
-    "or changed."
+    "or changed, or the conversation's saved settings are damaged. "
+    "Start a new chat to continue."
 )
+
+#: Stored when two stored values cannot be merged (two different skills). Not
+#: a mapping, so it refuses like any malformed stored value.
+CONFLICTING_STORED_AUTHORITY = "conflicting-turn-authority"
+
+def merge_stored(memory: object, disk: object) -> object:
+    """The narrower of two stored values; :data:`ABSENT` means no key.
+
+    A value on disk is never dropped or widened by a save of an older copy:
+    with nothing in memory the disk value is kept; with both, their
+    intersection. A malformed value on either side wins (it refuses), and two
+    values that cannot share a turn become :data:`CONFLICTING_STORED_AUTHORITY`.
+    """
+    if disk is ABSENT or memory == disk:
+        return memory
+    if memory is ABSENT:
+        return disk
+    try:
+        kept = from_stored(memory)
+    except AuthorityRefused:
+        return memory
+    try:
+        other = from_stored(disk)
+    except AuthorityRefused:
+        return disk
+    try:
+        merged = kept.intersect(other)
+    except AuthorityRefused:
+        return CONFLICTING_STORED_AUTHORITY
+    return merged.to_stored()
 
 
 class SkillSource(Protocol):
@@ -485,12 +525,18 @@ def resolve(
     skill = authority.skill
     if skill is None:
         return authority
-    if skills is None or not skills.skill_exists(skill):
+    if skills is None:
         raise AuthorityRefused(f"skill '{skill}' is not available")
     try:
+        if not skills.skill_exists(skill):
+            raise AuthorityRefused(f"skill '{skill}' is not available")
         listed = skills.skill_allowed_tools(skill)
     except AllowedToolsError as exc:
         raise AuthorityRefused(f"skill '{skill}' has an unreadable allowed-tools list") from exc
+    except (OSError, UnicodeError) as exc:
+        # A skill file that cannot be read or decoded: its restriction is
+        # unknown, so the turn is refused like a missing skill.
+        raise AuthorityRefused(f"skill '{skill}' cannot be read: {type(exc).__name__}") from exc
     if listed is None:
         return authority
     return authority.intersect(TurnAuthority(tools=listed, skill=skill))
@@ -507,12 +553,14 @@ __all__ = [
     "ABSENT",
     "AUTHORITY_REFUSED_MESSAGE",
     "AuthorityRefused",
+    "CONFLICTING_STORED_AUTHORITY",
     "DENY_ALL",
     "HOSTED_DENIED",
     "MAX_TOOLS",
     "MAX_TOOL_NAME_LENGTH",
     "MINTING_MCP_ORIGINAL_NAMES",
     "MINTING_TOOLS",
+    "REFUSED_SESSION_COMMANDS",
     "STORED_VERSION",
     "TURN_AUTHORITY_METADATA_KEY",
     "TURN_GRANT_METADATA_KEY",
@@ -523,6 +571,7 @@ __all__ = [
     "from_stored",
     "intersect_all",
     "is_minting_tool",
+    "merge_stored",
     "parse_turn_grant",
     "provider_tool_identity",
     "resolve",
