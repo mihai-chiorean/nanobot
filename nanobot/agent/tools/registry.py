@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
+from nanobot.agent.tools.allowed_tools import (
+    allowed_tools_denial_message,
+    allowed_tools_for_turn,
+)
 from nanobot.agent.tools.ask import (
     ASK_USER_TOOL_NAME,
     ask_user_unanswerable,
@@ -266,6 +270,17 @@ class ToolRegistry:
                 for schema in definitions
                 if self.is_read_only(self._schema_name(schema))
             ]
+        # Ziggy-local (MIT-1827): a skill-scoped run (scheduled pipeline) is
+        # offered only the tools its skill declares in ``allowed-tools``.
+        # Composes with the read-only filter above: both apply, so the
+        # effective set is the intersection.
+        allowed = allowed_tools_for_turn(ctx.metadata)
+        if allowed is not None:
+            definitions = [
+                schema
+                for schema in definitions
+                if self._schema_name(schema) in allowed
+            ]
         # Ziggy-local: a scheduled / cron turn has nobody to answer ask_user,
         # so it is not offered there (prepare_call refuses it as well).
         if not in_room and ask_user_unanswerable(ctx.metadata, ctx.session_key):
@@ -299,8 +314,18 @@ class ToolRegistry:
         argument values.
         """
         repairs: list[str] = []
+        ctx = current_request_context()
+        # MIT-1827 (PR review): resolve the turn's allowlist before the
+        # not-found branch. On a scoped turn the registry advertises only the
+        # allowed tools, so an unknown name must not leak the full tool list
+        # (or a suggestion outside the allowlist) in the error.
+        allowed = allowed_tools_for_turn(ctx.metadata) if ctx is not None else None
         tool = self.get(name)
         if not tool:
+            if allowed is not None:
+                return None, params, (
+                    ToolResult.error(allowed_tools_denial_message(str(name)))
+                ), repairs
             suggestion = self._suggest_name(str(name))
             hint = f" Did you mean '{suggestion}'? Tool names must match exactly." if suggestion else ""
             return None, params, (
@@ -308,7 +333,6 @@ class ToolRegistry:
                     f"Error: Tool '{name}' not found.{hint} Available: {', '.join(self.tool_names)}"
                 )
             ), repairs
-        ctx = current_request_context()
         # Shared-room gate. Denied before parameter coercion so a malformed call
         # to a denied tool still reports the denial, not a schema complaint.
         if (
@@ -328,6 +352,10 @@ class ToolRegistry:
         # coercion/validation so an injected call cannot probe parameter shapes.
         if ctx is not None and read_only_turn(ctx.metadata) and not tool.read_only:
             return tool, params, ToolResult.error(read_only_denial_message(tool.name)), repairs
+        # Skill-scoped turns (MIT-1827) accept only the tools their skill
+        # declares. Denied before coercion, same posture as read-only above.
+        if allowed is not None and tool.name not in allowed:
+            return tool, params, ToolResult.error(allowed_tools_denial_message(tool.name)), repairs
         # Compatibility for external tools that still implement the legacy
         # setter protocol. Built-ins read the authoritative ContextVar
         # directly and never copy routing state.

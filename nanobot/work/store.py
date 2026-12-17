@@ -152,6 +152,7 @@ class WorkStore:
                     model TEXT NOT NULL DEFAULT '',
                     reasoning_profile TEXT NOT NULL DEFAULT 'auto',
                     read_only INTEGER NOT NULL DEFAULT 0,
+                    skill TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     started_at TEXT,
@@ -235,6 +236,13 @@ class WorkStore:
                 connection.execute(
                     "ALTER TABLE work_tasks ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0"
                 )
+            if "skill" not in task_columns:
+                # MIT-1827: the skill a task runs as, stamped at create time
+                # so follow-up turns (work.message), retries and a restart
+                # recovery stay scoped to the same allowed-tools list.
+                connection.execute(
+                    "ALTER TABLE work_tasks ADD COLUMN skill TEXT NOT NULL DEFAULT ''"
+                )
             connection.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_work_tasks_request_id
@@ -275,6 +283,7 @@ class WorkStore:
         read_only: Any = False,
         status: str = "queued",
         request_id: str | None = None,
+        skill: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         task_id = f"work_{uuid.uuid4().hex}"
@@ -283,6 +292,7 @@ class WorkStore:
         clean_title = self._preview(title or prompt_preview, 96) or "Untitled task"
         clean_status = status if status in {"scheduled", *ACTIVE_STATUSES} else "queued"
         clean_read_only = 1 if read_only_value(read_only) else 0
+        clean_skill = skill.strip() if isinstance(skill, str) and skill.strip() else ""
         columns = [
             "task_id",
             "session_key",
@@ -294,6 +304,7 @@ class WorkStore:
             "model",
             "reasoning_profile",
             "read_only",
+            "skill",
             "created_at",
             "updated_at",
             "last_seq",
@@ -309,6 +320,7 @@ class WorkStore:
             model,
             reasoning_profile,
             clean_read_only,
+            clean_skill,
             now,
             now,
             0,
