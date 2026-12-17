@@ -86,6 +86,9 @@ class RequestContext:
     turn_id: str | None = None
     workspace: Path | None = None
     attributes: dict[str, Any] = field(default_factory=dict)
+    # MIT-2378: the session's own runtime when the turn runs a chat's chosen
+    # gateway model; background work started from the turn uses it.
+    auxiliary_runtime: LLMRuntime | None = None
 
 
 @runtime_checkable

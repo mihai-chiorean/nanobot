@@ -72,6 +72,7 @@ from nanobot.webui.outbound_projection import WebUIOutboundProjector
 from nanobot.webui.outbound_wire import (
     WebUIWirePayload,
     WebUIWirePersistence,
+    encode_turn_model_updated,
     project_tool_events,
 )
 from nanobot.webui.session_identity import is_valid_webui_chat_id
@@ -2122,6 +2123,8 @@ class WebSocketChannel(BaseChannel):
         model_preset: Any = None,
         context_window_tokens: Any = None,
         fallback: bool = False,
+        requested_model: Any = None,
+        fallback_reason: Any = None,
     ) -> None:
         """Notify one chat's subscribers which model is handling its current request."""
         conns = list(self._subs.get(chat_id, ()))
@@ -2131,17 +2134,15 @@ class WebSocketChannel(BaseChannel):
             or not model_name.strip()
         ):
             return
-        body: dict[str, Any] = {
-            "event": "turn_model_updated",
-            "chat_id": chat_id,
-            "model_name": model_name.strip(),
-        }
-        if isinstance(model_preset, str) and model_preset.strip():
-            body["model_preset"] = model_preset.strip()
-        if isinstance(context_window_tokens, int) and context_window_tokens > 0:
-            body["context_window_tokens"] = context_window_tokens
-        if fallback:
-            body["fallback"] = True
+        body = encode_turn_model_updated(
+            chat_id,
+            model_name=model_name,
+            model_preset=model_preset,
+            context_window_tokens=context_window_tokens,
+            fallback=fallback,
+            requested_model=requested_model,
+            fallback_reason=fallback_reason,
+        )
         raw = json.dumps(body, ensure_ascii=False)
         for connection in conns:
             await self._safe_send_to(connection, raw, label=" turn_model_updated ")

@@ -193,6 +193,7 @@ class TurnDelivery:
     _routed_events: EventSink = field(init=False)
     _stop_reason: str | None = field(init=False, default=None)
     _failure_error_kind: str | None = field(init=False, default=None)
+    _failure_detail: dict[str, Any] | None = field(init=False, default=None)
     _retry_status: RetryStatusEvent | None = field(init=False, default=None)
     _completion_claimed: bool = field(init=False, default=False)
 
@@ -240,16 +241,35 @@ class TurnDelivery:
                 started_at=started_at,
             )
 
-    async def runtime_admitted(self, runtime: LLMRuntime) -> None:
-        """Record the immutable runtime and expose it at the lifecycle seam."""
+    async def runtime_admitted(
+        self,
+        runtime: LLMRuntime,
+        *,
+        model_note: dict[str, Any] | None = None,
+        auxiliary_runtime: LLMRuntime | None = None,
+    ) -> None:
+        """Record the immutable runtime and expose it at the lifecycle seam.
+
+        ``model_note`` carries extra ``turn_model_updated`` fields, such as a
+        chat's chosen model that this turn could not use (MIT-2378).
+        """
         if self.route.publish_lifecycle:
             await self.runtime_event_publisher.turn_runtime_admitted(
                 self.delivery_message,
                 self.session_key,
                 runtime,
+                model_note=model_note,
+                auxiliary_runtime=auxiliary_runtime,
             )
             return
-        self.runtime_event_publisher.record_turn_runtime(self.session_key, runtime)
+        if auxiliary_runtime is None:
+            self.runtime_event_publisher.record_turn_runtime(self.session_key, runtime)
+        else:
+            self.runtime_event_publisher.record_turn_runtime(
+                self.session_key,
+                runtime,
+                auxiliary_runtime=auxiliary_runtime,
+            )
 
     def record_latency(self, latency_ms: int | None) -> None:
         self.runtime_event_publisher.record_turn_latency(self.session_key, latency_ms)
@@ -262,9 +282,11 @@ class TurnDelivery:
         stop_reason: str,
         *,
         failure_error_kind: str | None = None,
+        failure_detail: dict[str, Any] | None = None,
     ) -> None:
         self._stop_reason = stop_reason
         self._failure_error_kind = failure_error_kind
+        self._failure_detail = failure_detail
 
     def background_response(
         self,
@@ -334,6 +356,7 @@ class TurnDelivery:
                 failure_attempts=(
                     self._retry_status.attempt if failure_kind == "model" and self._retry_status else None
                 ),
+                failure_detail=self._failure_detail if failure_kind == "model" else None,
             )
 
     async def fail(self, *, publish_completion: bool) -> None:

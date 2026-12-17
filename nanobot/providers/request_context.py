@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any, Literal
 
@@ -44,3 +45,29 @@ def set_scheduling_class(value: SchedulingClass) -> Token[SchedulingClass]:
 def reset_scheduling_class(token: Token[SchedulingClass]) -> None:
     """Restore the scheduling context associated with *token*."""
     _current_scheduling_class.reset(token)
+
+
+_pinned_fallback_route: ContextVar[str | None] = ContextVar(
+    "pinned_fallback_route",
+    default=None,
+)
+
+
+def pinned_fallback_route() -> str | None:
+    """The fallback candidate a retry must go to, if one is pinned (MIT-2378)."""
+    return _pinned_fallback_route.get()
+
+
+@contextmanager
+def pin_fallback_route(model: str | None) -> Iterator[None]:
+    """Send this request tree's model calls to one fallback candidate only.
+
+    Used for the single trimmed retry after a fallback candidate refused a
+    prompt as too long: the retry goes to that candidate, not back to the
+    primary and not on to the next candidate. ``None`` pins nothing.
+    """
+    token = _pinned_fallback_route.set(model)
+    try:
+        yield
+    finally:
+        _pinned_fallback_route.reset(token)

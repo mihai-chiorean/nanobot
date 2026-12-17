@@ -96,7 +96,9 @@ class SpawnTool(Tool):
         method = self._manager.run_inline if wait else self._manager.spawn
         return await method(
             task=task,
-            runtime=request_ctx.runtime,
+            # A chat's chosen model is for its own turns; spawned background
+            # work runs on the session's runtime (MIT-2378).
+            runtime=request_ctx.auxiliary_runtime or request_ctx.runtime,
             label=label,
             origin_channel=origin_channel,
             origin_chat_id=origin_chat_id,
