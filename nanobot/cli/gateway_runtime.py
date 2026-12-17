@@ -1009,6 +1009,9 @@ def _run_gateway(
         webui_resolve_session_runtime=_webui_resolve_session_runtime,
         webui_cron_pending_job_ids=agent.pending_cron_job_ids_for_session,
         webui_session_context_window=agent.session_context_window_tokens,
+        webui_split_document_available=lambda: (
+            config.tools.file.enable and agent.tools.has("split_document")
+        ),
         webui_local_trigger_pending_ids=agent.pending_local_trigger_ids_for_session,
         webui_static_dist=webui_static_dist,
         webui_runtime_surface=webui_runtime_surface,

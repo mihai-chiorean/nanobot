@@ -27,6 +27,7 @@
       "search_sessions",
       "send_session_message",
       "spawn",
+      "split_document",
       "unlock_attachment",
       "update_goal",
       "web_fetch",
@@ -35,7 +36,7 @@
       "work_run",
       "write_file"
     ],
-    "tool_count": 32,
+    "tool_count": 33,
     "tool_choice": null,
     "messages": [
       {

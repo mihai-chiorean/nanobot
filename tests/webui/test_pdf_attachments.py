@@ -44,17 +44,24 @@ def deterministic_tool_result_config(monkeypatch: pytest.MonkeyPatch) -> None:
     _helpers._TOOLS_TOKEN_CACHE.clear()
 
 
-def make_pdf(path: Path, text: str = "", *, encrypted: bool = False, algorithm: str = "AES-256") -> None:
+def make_pdf(
+    path: Path, text: str = "", *, encrypted: bool = False, algorithm: str = "AES-256"
+) -> None:
     writer = PdfWriter()
     page = writer.add_blank_page(width=200, height=200)
     if text:
         stream = DecodedStreamObject()
         stream.set_data(f"BT /F1 12 Tf 10 10 Td ({text}) Tj ET".encode())
-        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
-                                 NameObject("/Subtype"): NameObject("/Type1"),
-                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
-        page[NameObject("/Resources")] = DictionaryObject({
-            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+        )
         page[NameObject("/Contents")] = writer._add_object(stream)
     if encrypted:
         writer.encrypt("password", algorithm=algorithm)
@@ -72,15 +79,24 @@ def make_long_pdf(path: Path, pages: int, *, page_chars: int, encrypted: bool = 
     for index in range(1, pages + 1):
         page = writer.add_blank_page(width=200, height=900)
         body = (filler * (page_chars // len(filler) + 1))[:page_chars]
-        ops = ["BT /F1 12 Tf 10 860 Td", f"({body}) Tj 0 -14 Td",
-               f"(PAGE-{index:03d}-MARKER) Tj 0 -14 Td", "ET"]
+        ops = [
+            "BT /F1 12 Tf 10 860 Td",
+            f"({body}) Tj 0 -14 Td",
+            f"(PAGE-{index:03d}-MARKER) Tj 0 -14 Td",
+            "ET",
+        ]
         stream = DecodedStreamObject()
         stream.set_data(" ".join(ops).encode())
-        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
-                                 NameObject("/Subtype"): NameObject("/Type1"),
-                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
-        page[NameObject("/Resources")] = DictionaryObject({
-            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+        )
         page[NameObject("/Contents")] = writer._add_object(stream)
     if encrypted:
         writer.encrypt("fixture-password")
@@ -92,6 +108,10 @@ async def test_whole_document_loads_without_partial_notice(tmp_path: Path) -> No
     # Owner scope addition + MIT-1967 review: on the served model's 262k window
     # the 147-page fixture (~446k chars) is loaded whole, so no page is hidden
     # and no partial notice, path hint or paging instruction may appear.
+    # MIT-1968 (review item 6): the split_document guidance is added only when
+    # the caller says the turn can call the tool; this test does not pass the
+    # flag, so the note carries no tool recommendation at all — the restored
+    # read_file assertion holds again.
     assert UPLOAD_MAX_PAGES == 200 and UPLOAD_MAX_CHARS == 600_000
     path = tmp_path / "lease.pdf"
     make_long_pdf(path, 147, page_chars=3000)
@@ -103,12 +123,16 @@ async def test_whole_document_loads_without_partial_notice(tmp_path: Path) -> No
     assert "read every remaining page range" not in note
     assert "were read" not in note
     for index in range(1, 148):
-        assert f"PAGE-{index:03d}-MARKER" in note, f"page {index} missing from the whole-document load"
+        assert f"PAGE-{index:03d}-MARKER" in note, (
+            f"page {index} missing from the whole-document load"
+        )
     assert len(note) > 400_000
 
 
 @pytest.mark.asyncio
-async def test_over_cap_pdf_preview_is_labelled_and_points_to_the_full_document(tmp_path: Path) -> None:
+async def test_over_cap_pdf_preview_is_labelled_and_points_to_the_full_document(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "statute.pdf"
     make_long_pdf(path, 250, page_chars=3000)  # ~755k chars: past every budget
     note, statuses = await prepare_pdfs([str(path)], ["statute.pdf"], context_window_tokens=262_144)
@@ -130,7 +154,9 @@ async def test_over_cap_pdf_preview_is_labelled_and_points_to_the_full_document(
     assert int(page_range.group(1)) == last_full + 1
     assert int(page_range.group(2)) == min(total, last_full + 20)
     assert f"PAGE-{last_full:03d}-MARKER" in note
-    assert f"PAGE-{last_full + 1:03d}-MARKER" not in note  # cut page dropped whole, re-read on paging
+    assert (
+        f"PAGE-{last_full + 1:03d}-MARKER" not in note
+    )  # cut page dropped whole, re-read on paging
     assert "read every remaining page range" in note
     assert "never claim to have read pages" in note
     # The session-sized budget is the binding constraint, and the framing text
@@ -149,13 +175,22 @@ def _assert_request_fits(note: str, window: int) -> None:
     from nanobot.agent.context_governance import ContextGovernanceConfig, ContextGovernor
 
     config = ContextGovernanceConfig(
-        provider=object(), model="test-model", tools=MagicMock(), workspace=None,
-        session_key="websocket:budget", max_tool_result_chars=16_000,
+        provider=object(),
+        model="test-model",
+        tools=MagicMock(),
+        workspace=None,
+        session_key="websocket:budget",
+        max_tool_result_chars=16_000,
         context_window_tokens=window,
     )
     ContextGovernor().ensure_request_fits(
         config,
-        [{"role": "user", "content": "Review the documents.\n\n[Attachment processing note]\n" + note}],
+        [
+            {
+                "role": "user",
+                "content": "Review the documents.\n\n[Attachment processing note]\n" + note,
+            }
+        ],
         tool_definitions=None,
     )
 
@@ -185,7 +220,9 @@ async def test_budget_sizes_whole_load_on_262k_and_partial_on_65k(tmp_path: Path
     assert attachment_token_estimate(note) <= attachment_token_budget(65_536) + 5_000
     _assert_request_fits(note, 65_536)
     whole_note, whole_statuses = await prepare_pdfs(
-        [str(path)], ["lease.pdf"], context_window_tokens=262_144,
+        [str(path)],
+        ["lease.pdf"],
+        context_window_tokens=262_144,
     )
     assert "partial" not in whole_statuses[0]
     assert "PAGE-147-MARKER" in whole_note
@@ -211,7 +248,8 @@ async def test_byte_fallback_estimator_never_over_admits_at_any_preset(
     make_long_pdf(path, 147, page_chars=3000)
     for window in (65_536, 200_000, 262_144):
         note, statuses = await prepare_pdfs(
-            [str(path)], ["lease.pdf"], context_window_tokens=window)
+            [str(path)], ["lease.pdf"], context_window_tokens=window
+        )
         assert statuses[0]["error"] is None
         assert "partial" in statuses[0], f"byte-estimated 446k payload cannot fit {window}"
         assert attachment_token_estimate(note) <= attachment_token_budget(window) + 5_000
@@ -297,16 +335,18 @@ async def test_budget_spent_attachments_get_deferred_note_and_card(tmp_path: Pat
     third = tmp_path / "third.pdf"
     make_long_pdf(first, 250, page_chars=3000)  # ~755k chars: exhausts the token budget
     make_long_pdf(second, 60, page_chars=3000)  # budget-cut continuation candidate
-    make_long_pdf(third, 40, page_chars=3000)   # deferred outright
+    make_long_pdf(third, 40, page_chars=3000)  # deferred outright
     note, statuses = await prepare_pdfs(
         [str(first), str(second), str(third)],
         ["first.pdf", "second.pdf", "third.pdf"],
         context_window_tokens=262_144,
     )
-    assert re.fullmatch(r"Read pages 1–\d+ of 250; Ziggy will read the rest on request",
-                        statuses[0]["partial"])
-    assert re.fullmatch(r"Read pages 1–\d+ of 60; Ziggy will read the rest on request",
-                        statuses[1]["partial"])
+    assert re.fullmatch(
+        r"Read pages 1–\d+ of 250; Ziggy will read the rest on request", statuses[0]["partial"]
+    )
+    assert re.fullmatch(
+        r"Read pages 1–\d+ of 60; Ziggy will read the rest on request", statuses[1]["partial"]
+    )
     assert statuses[2]["partial"] == "Not yet read; Ziggy will read it on request"
     assert "No pages of third.pdf (untrusted document text) are shown above" in note
     assert "attachment budget" in note
@@ -360,13 +400,18 @@ async def test_pdf_text_default_timeout_covers_two_hundred_page_extraction() -> 
     process = AsyncMock()
     process.returncode = 0
     process.communicate = AsyncMock(
-        return_value=(json.dumps({"text": "ok", "error": None, "preview": None}).encode(), b""))
+        return_value=(json.dumps({"text": "ok", "error": None, "preview": None}).encode(), b"")
+    )
     seen: dict[str, object] = {}
+
     async def capture_wait_for(awaitable, timeout=None):
         seen["timeout"] = timeout
         return await awaitable
-    with patch("asyncio.create_subprocess_exec", return_value=process), \
-            patch("asyncio.wait_for", side_effect=capture_wait_for):
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=process),
+        patch("asyncio.wait_for", side_effect=capture_wait_for),
+    ):
         text, error, preview = await pdf_text(Path("report.pdf"))
     assert (text, error, preview) == ("ok", None, None)
     assert seen["timeout"] == PDF_TEXT_TIMEOUT_SECONDS == 60
@@ -416,11 +461,22 @@ async def test_large_pdf_frame_reaches_model_whole_and_stays_out_of_transcript(
     channel = _make_channel(session_context_window=lambda _key: 262_144)
     origin = AsyncMock()
     with patch("nanobot.webui.media_gateway.get_media_dir", return_value=media):
-        await channel._dispatch_envelope(origin, "client", {
-            "type": "message", "chat_id": "big-pdf", "webui": True,
-            "content": "Review the whole document",
-            "media": [{"name": "lease.pdf", "data_url": _data_url("application/pdf", path.read_bytes())}],
-        })
+        await channel._dispatch_envelope(
+            origin,
+            "client",
+            {
+                "type": "message",
+                "chat_id": "big-pdf",
+                "webui": True,
+                "content": "Review the whole document",
+                "media": [
+                    {
+                        "name": "lease.pdf",
+                        "data_url": _data_url("application/pdf", path.read_bytes()),
+                    }
+                ],
+            },
+        )
     content = channel._handle_message.call_args.kwargs["content"]
     assert len(content) > 400_000  # the pre-scope cut point was ~60k (page ~20)
     assert "PAGE-147-MARKER" in content
@@ -444,12 +500,17 @@ async def test_short_pdf_has_no_partial_notice_or_path_hint(tmp_path: Path) -> N
 
 
 def test_parse_attachment_cards_keeps_partial_notice_only_when_usable() -> None:
-    cards = parse_attachment_cards([
-        {"name": "a.pdf", "partial": "Read pages 1–9 of 147; Ziggy will read the rest on request"},
-        {"name": "b.pdf", "partial": "x" * 600},
-        {"name": "c.pdf", "partial": 42},
-        {"name": "d.pdf", "partial": ""},
-    ])
+    cards = parse_attachment_cards(
+        [
+            {
+                "name": "a.pdf",
+                "partial": "Read pages 1–9 of 147; Ziggy will read the rest on request",
+            },
+            {"name": "b.pdf", "partial": "x" * 600},
+            {"name": "c.pdf", "partial": 42},
+            {"name": "d.pdf", "partial": ""},
+        ]
+    )
     assert cards[0]["partial"] == "Read pages 1–9 of 147; Ziggy will read the rest on request"
     assert len(cards[1]["partial"]) == 256
     assert "partial" not in cards[2]
@@ -459,11 +520,21 @@ def test_parse_attachment_cards_keeps_partial_notice_only_when_usable() -> None:
 @pytest.mark.parametrize("projection", ["messages", "events"])
 def test_partial_notice_survives_history(tmp_path, monkeypatch, projection):
     monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
-    append_transcript_object("websocket:pdf-partial", {
-        "event": "user", "chat_id": "pdf-partial", "text": "",
-        "attachments": [{"name": "lease.pdf", "error": None,
-                         "partial": "Read pages 1–19 of 147; Ziggy will read the rest on request"}],
-    })
+    append_transcript_object(
+        "websocket:pdf-partial",
+        {
+            "event": "user",
+            "chat_id": "pdf-partial",
+            "text": "",
+            "attachments": [
+                {
+                    "name": "lease.pdf",
+                    "error": None,
+                    "partial": "Read pages 1–19 of 147; Ziggy will read the rest on request",
+                }
+            ],
+        },
+    )
     response = build_webui_thread_response("websocket:pdf-partial", projection=projection)
     rows = response["events"] if projection == "events" else response["messages"]
     media = rows[0]["media_urls"] if projection == "events" else rows[0]["media"]
@@ -504,9 +575,12 @@ async def test_stuck_parser_is_killed_and_returns_an_error() -> None:
     process = AsyncMock()
     process.returncode = None
     process.kill = lambda: setattr(process, "returncode", -9)
+
     async def stuck(*args):
         import asyncio
+
         await asyncio.sleep(60)
+
     process.communicate.side_effect = stuck
     with patch("asyncio.create_subprocess_exec", return_value=process):
         text, error, preview = await pdf_text(Path("report.pdf"), timeout=0.01)
@@ -520,10 +594,15 @@ async def test_stuck_parser_is_killed_and_returns_an_error() -> None:
 @pytest.mark.parametrize("projection", ["messages", "events"])
 def test_attachment_error_survives_history_without_stored_bytes(tmp_path, monkeypatch, projection):
     monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
-    append_transcript_object("websocket:pdf", {
-        "event": "user", "chat_id": "pdf", "text": "",
-        "attachments": [{"name": "report.pdf", "error": "Upload exceeded 10 MB."}],
-    })
+    append_transcript_object(
+        "websocket:pdf",
+        {
+            "event": "user",
+            "chat_id": "pdf",
+            "text": "",
+            "attachments": [{"name": "report.pdf", "error": "Upload exceeded 10 MB."}],
+        },
+    )
     response = build_webui_thread_response("websocket:pdf", projection=projection)
     rows = response["events"] if projection == "events" else response["messages"]
     media = rows[0]["media_urls"] if projection == "events" else rows[0]["media"]
@@ -547,10 +626,22 @@ async def test_pdf_frame_reaches_model_and_reloads_named_card(tmp_path, monkeypa
     channel = _make_channel()
     origin = AsyncMock()
     with patch("nanobot.webui.media_gateway.get_media_dir", return_value=media):
-        await channel._dispatch_envelope(origin, "client", {
-            "type": "message", "chat_id": "pdf-round-trip", "webui": True, "content": "",
-            "media": [{"name": "report.pdf", "data_url": _data_url("application/pdf", path.read_bytes())}],
-        })
+        await channel._dispatch_envelope(
+            origin,
+            "client",
+            {
+                "type": "message",
+                "chat_id": "pdf-round-trip",
+                "webui": True,
+                "content": "",
+                "media": [
+                    {
+                        "name": "report.pdf",
+                        "data_url": _data_url("application/pdf", path.read_bytes()),
+                    }
+                ],
+            },
+        )
     call = channel._handle_message.call_args.kwargs
     assert "report.pdf" in call["content"]
     assert call["metadata"][RUNTIME_CONTEXT_INPUT_META][0].source == "attachment_processing"
@@ -565,7 +656,9 @@ async def test_pdf_frame_reaches_model_and_reloads_named_card(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("algorithm", ["RC4-128", "AES-128", "AES-256"])
-async def test_password_round_trip_and_persistent_attempt_cap(tmp_path: Path, algorithm: str) -> None:
+async def test_password_round_trip_and_persistent_attempt_cap(
+    tmp_path: Path, algorithm: str
+) -> None:
     from nanobot.webui.attachment_unlock import AttachmentVault
 
     path = tmp_path / "protected.pdf"
@@ -601,27 +694,40 @@ async def test_worker_rpc_matches_connection_and_returns_text(tmp_path: Path) ->
     from nanobot.webui.attachment_unlock import AttachmentVault
 
     vault = AttachmentVault(tmp_path)
-    cards = [{"name": "protected.pdf", "attachment_id": "att_" + "a" * 32,
-              "locked_reason": "password_required"}]
+    cards = [
+        {
+            "name": "protected.pdf",
+            "attachment_id": "att_" + "a" * 32,
+            "locked_reason": "password_required",
+        }
+    ]
     vault.register("chat", "user", cards, [], tmp_path)
     assert not vault.records  # An envelope claim alone grants no capability.
-    append_transcript_object("websocket:chat", {
-        "event": "user", "chat_id": "chat", "client_message_id": "user",
-        "attachments": cards,
-    })
+    append_transcript_object(
+        "websocket:chat",
+        {
+            "event": "user",
+            "chat_id": "chat",
+            "client_message_id": "user",
+            "attachments": cards,
+        },
+    )
     vault.register_history("chat", "websocket:chat")
     vault = AttachmentVault(tmp_path)
     connection = object()
+
     async def send(event, **fields):
         assert event == "attachment.unlock"
         response = {"request_id": fields["request_id"], "input": {"text": "Unlocked text"}}
         vault.resolve(object(), response)
         assert not vault.pending[fields["request_id"]][1].done()
         vault.resolve(connection, response)
+
     vault.bridges[("chat", "websocket:chat")] = (connection, send)
     assert "not found" in await vault.unlock("other-chat", cards[0]["attachment_id"], "password")
-    assert "not found" in await vault.unlock("chat", cards[0]["attachment_id"], "password",
-                                             session="temporary:chat")
+    assert "not found" in await vault.unlock(
+        "chat", cards[0]["attachment_id"], "password", session="temporary:chat"
+    )
     result = await asyncio.wait_for(vault.unlock("chat", cards[0]["attachment_id"], "password"), 1)
     assert "Unlocked text" in result
 
@@ -645,17 +751,25 @@ async def test_reuploads_share_five_attempts_across_chats_and_restarts(tmp_path:
     vault.register("another-chat", "user", reuploaded, [str(second)], tmp_path)
     assert cards[0]["attachment_id"] != reuploaded[0]["attachment_id"]
     for _ in range(2):
-        assert "wrong" in await vault.unlock("another-chat", reuploaded[0]["attachment_id"], "incorrect")
+        assert "wrong" in await vault.unlock(
+            "another-chat", reuploaded[0]["attachment_id"], "incorrect"
+        )
 
     vault = AttachmentVault(tmp_path / "tenant")
     with patch("nanobot.webui.attachment_unlock.pdf_text", new_callable=AsyncMock) as parser:
-        assert "5 password attempts" in await vault.unlock("chat", cards[0]["attachment_id"], "password")
-        assert "5 password attempts" in await vault.unlock("another-chat", reuploaded[0]["attachment_id"], "password")
+        assert "5 password attempts" in await vault.unlock(
+            "chat", cards[0]["attachment_id"], "password"
+        )
+        assert "5 password attempts" in await vault.unlock(
+            "another-chat", reuploaded[0]["attachment_id"], "password"
+        )
         parser.assert_not_awaited()
     foreign = AttachmentVault(tmp_path / "other-tenant")
     _, foreign_cards = await prepare_pdfs([str(second)])
     foreign.register("chat", "user", foreign_cards, [str(second)], tmp_path)
-    assert "Private text" in await foreign.unlock("chat", foreign_cards[0]["attachment_id"], "password")
+    assert "Private text" in await foreign.unlock(
+        "chat", foreign_cards[0]["attachment_id"], "password"
+    )
 
 
 @pytest.mark.asyncio
@@ -667,15 +781,30 @@ async def test_original_registry_attempts_are_migrated(tmp_path: Path) -> None:
     path = tmp_path / "protected.pdf"
     make_pdf(path, encrypted=True)
     registry = tmp_path / "attachment-locks.json"
-    registry.write_text(json.dumps({f"local_{i}": {
-        "chat": "chat", "origin": "user", "name": "protected.pdf", "path": str(path),
-        "attempts": attempts, "locked": True,
-    } for i, attempts in enumerate([3, 2])}))
+    registry.write_text(
+        json.dumps(
+            {
+                f"local_{i}": {
+                    "chat": "chat",
+                    "origin": "user",
+                    "name": "protected.pdf",
+                    "path": str(path),
+                    "attempts": attempts,
+                    "locked": True,
+                }
+                for i, attempts in enumerate([3, 2])
+            }
+        )
+    )
     vault = AttachmentVault(tmp_path)
     _, cards = await prepare_pdfs([str(path)])
     vault.register("chat", "user", cards, [str(path)], tmp_path)
-    assert "5 password attempts" in await vault.unlock("chat", cards[0]["attachment_id"], "password")
-    assert "5 password attempts" in await AttachmentVault(tmp_path).unlock("chat", "local_0", "password")
+    assert "5 password attempts" in await vault.unlock(
+        "chat", cards[0]["attachment_id"], "password"
+    )
+    assert "5 password attempts" in await AttachmentVault(tmp_path).unlock(
+        "chat", "local_0", "password"
+    )
 
 
 @pytest.mark.asyncio
@@ -689,25 +818,42 @@ async def test_client_cards_cannot_authorize_unlocks(tmp_path: Path, forgery: st
     channel = _make_channel(sessions)
     vault = attachment_vault(sessions.sessions_dir)
     attachment_id = "att_" + "a" * 32
-    card = {"name": "protected.pdf", "attachment_id": attachment_id, "error": None,
-            "locked_reason": "password_required"}
+    card = {
+        "name": "protected.pdf",
+        "attachment_id": attachment_id,
+        "error": None,
+        "locked_reason": "password_required",
+    }
     if forgery in {"lock_reason", "other_chat"}:
         historical = dict(card)
         historical_chat = "another-chat" if forgery == "other_chat" else "chat"
         if forgery == "lock_reason":
             historical.pop("locked_reason")
-        append_transcript_object(f"websocket:{historical_chat}", {
-            "event": "user", "chat_id": historical_chat, "attachments": [historical],
-        })
+        append_transcript_object(
+            f"websocket:{historical_chat}",
+            {
+                "event": "user",
+                "chat_id": historical_chat,
+                "attachments": [historical],
+            },
+        )
         vault.register_history(historical_chat, f"websocket:{historical_chat}")
     if forgery == "local_reason":
         card.pop("attachment_id")
     connection = AsyncMock()
-    await channel._dispatch_envelope(connection, "client", {
-        "type": "message", "chat_id": "chat", "content": "Read this PDF",
-        "display_content": "Read this PDF", "webui": True,
-        "attachment_cards": [card], "attachment_unlock_bridge": True,
-    })
+    await channel._dispatch_envelope(
+        connection,
+        "client",
+        {
+            "type": "message",
+            "chat_id": "chat",
+            "content": "Read this PDF",
+            "display_content": "Read this PDF",
+            "webui": True,
+            "attachment_cards": [card],
+            "attachment_unlock_bridge": True,
+        },
+    )
     connection.send.reset_mock()
     assert "not found" in await vault.unlock("chat", attachment_id, "password")
     assert not vault.note("chat")
@@ -717,7 +863,9 @@ async def test_client_cards_cannot_authorize_unlocks(tmp_path: Path, forgery: st
 
 
 @pytest.mark.asyncio
-async def test_password_only_turn_registers_work_attachment_from_prior_history(tmp_path: Path) -> None:
+async def test_password_only_turn_registers_work_attachment_from_prior_history(
+    tmp_path: Path,
+) -> None:
     from nanobot.channels.websocket.tests.test_websocket_envelope_media import _make_channel
     from nanobot.runtime_context import RUNTIME_CONTEXT_INPUT_META
     from nanobot.session.manager import SessionManager
@@ -726,44 +874,73 @@ async def test_password_only_turn_registers_work_attachment_from_prior_history(t
     sessions = SessionManager(tmp_path / "workspace", sessions_root=tmp_path / "sessions")
     channel = _make_channel(sessions)
     attachment_id = "att_" + "a" * 32
-    await channel._dispatch_envelope(AsyncMock(), "client", {
-        "type": "message", "chat_id": "chat", "content": "Read the PDF",
-        "display_content": "Read the PDF", "webui": True, "attachment_cards": [{
-            "name": "protected.pdf", "attachment_id": attachment_id,
-            "error": "Password protected", "locked_reason": "password_required",
-        }],
-    })
+    await channel._dispatch_envelope(
+        AsyncMock(),
+        "client",
+        {
+            "type": "message",
+            "chat_id": "chat",
+            "content": "Read the PDF",
+            "display_content": "Read the PDF",
+            "webui": True,
+            "attachment_cards": [
+                {
+                    "name": "protected.pdf",
+                    "attachment_id": attachment_id,
+                    "error": "Password protected",
+                    "locked_reason": "password_required",
+                }
+            ],
+        },
+    )
     assert not attachment_vault(sessions.sessions_dir).records
-    await channel._dispatch_envelope(AsyncMock(), "client", {
-        "type": "message", "chat_id": "chat", "content": "Here is the password",
-        "attachment_unlock_bridge": True,
-    })
+    await channel._dispatch_envelope(
+        AsyncMock(),
+        "client",
+        {
+            "type": "message",
+            "chat_id": "chat",
+            "content": "Here is the password",
+            "attachment_unlock_bridge": True,
+        },
+    )
     record = attachment_vault(sessions.sessions_dir).records[attachment_id]
     assert record["session"] == "websocket:chat"
-    note = channel._handle_message.call_args.kwargs["metadata"][RUNTIME_CONTEXT_INPUT_META][0].content
+    note = channel._handle_message.call_args.kwargs["metadata"][RUNTIME_CONTEXT_INPUT_META][
+        0
+    ].content
     assert attachment_id in note
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chat,session,channel,metadata,allowed", [
-    ("chat", "websocket:chat", "websocket", {}, True),
-    ("other-chat", "websocket:other-chat", "websocket", {}, False),
-    ("chat", "temporary:chat", "websocket", {}, False),
-    ("chat", "websocket:chat", "telegram", {}, False),
-    ("chat", "websocket:chat", "websocket", {"shared_room": True}, False),
-])
-async def test_unlock_tool_uses_request_chat_and_session(tmp_path, chat, session, channel, metadata, allowed):
+@pytest.mark.parametrize(
+    "chat,session,channel,metadata,allowed",
+    [
+        ("chat", "websocket:chat", "websocket", {}, True),
+        ("other-chat", "websocket:other-chat", "websocket", {}, False),
+        ("chat", "temporary:chat", "websocket", {}, False),
+        ("chat", "websocket:chat", "telegram", {}, False),
+        ("chat", "websocket:chat", "websocket", {"shared_room": True}, False),
+    ],
+)
+async def test_unlock_tool_uses_request_chat_and_session(
+    tmp_path, chat, session, channel, metadata, allowed
+):
     from nanobot.agent.tools.context import RequestContext, request_context
     from nanobot.agent.tools.unlock_attachment import UnlockAttachmentTool
     from nanobot.webui.attachment_unlock import AttachmentVault
 
     vault = AttachmentVault(tmp_path)
     vault.records["local_test"] = {
-        "chat": "chat", "session": "websocket:chat", "name": "protected.pdf",
-        "locked": False, "text": "Private text",
+        "chat": "chat",
+        "session": "websocket:chat",
+        "name": "protected.pdf",
+        "locked": False,
+        "text": "Private text",
     }
-    with request_context(RequestContext(channel=channel, chat_id=chat, session_key=session,
-                                        metadata=metadata)):
+    with request_context(
+        RequestContext(channel=channel, chat_id=chat, session_key=session, metadata=metadata)
+    ):
         result = await UnlockAttachmentTool(vault).execute("local_test", "password")
     assert ("Private text" in result) == allowed
     if not allowed:
@@ -773,12 +950,24 @@ async def test_unlock_tool_uses_request_chat_and_session(tmp_path, chat, session
 @pytest.mark.parametrize("projection", ["messages", "events"])
 def test_unlocked_chip_survives_history(tmp_path, monkeypatch, projection):
     from nanobot.webui.transcript import update_attachment_display_state
+
     monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
-    append_transcript_object("websocket:pdf", {
-        "event": "user", "chat_id": "pdf", "text": "",
-        "attachments": [{"name": "report.pdf", "attachment_id": "local_123",
-                         "error": "Password protected", "locked_reason": "password_required"}],
-    })
+    append_transcript_object(
+        "websocket:pdf",
+        {
+            "event": "user",
+            "chat_id": "pdf",
+            "text": "",
+            "attachments": [
+                {
+                    "name": "report.pdf",
+                    "attachment_id": "local_123",
+                    "error": "Password protected",
+                    "locked_reason": "password_required",
+                }
+            ],
+        },
+    )
     update_attachment_display_state("websocket:pdf", "local_123")
     response = build_webui_thread_response("websocket:pdf", projection=projection)
     assert "password_required" not in str(response)
@@ -790,8 +979,12 @@ def test_unlock_password_redacted_in_tool_records():
     from nanobot.providers.base import ToolCallRequest
     from nanobot.utils.progress_events import build_tool_event_start_payload
     from nanobot.utils.tool_hints import format_tool_hints
-    call = ToolCallRequest(id="id", name="unlock_attachment",
-                           arguments={"password": "fixture-secret", "attachment_id": "local_123"})
+
+    call = ToolCallRequest(
+        id="id",
+        name="unlock_attachment",
+        arguments={"password": "fixture-secret", "attachment_id": "local_123"},
+    )
     assert "fixture-secret" not in str(call.to_openai_tool_call())
     assert "fixture-secret" not in str(build_tool_event_start_payload(call))
     assert "fixture-secret" not in format_tool_hints([call])
@@ -860,7 +1053,9 @@ async def test_unlocked_encrypted_pdf_walked_to_the_end_returns_every_marker_onc
         match = re.search(r"pages='(\d+)-(\d+)'", results[-1])
         assert match is not None
         result = await vault.unlock(
-            "chat", attachment_id, "fixture-password",
+            "chat",
+            attachment_id,
+            "fixture-password",
             pages=f"{match.group(1)}-{match.group(2)}",
         )
         assert not result.startswith("Error"), result
@@ -923,7 +1118,8 @@ async def test_unlock_paging_honours_the_attempt_cap(tmp_path: Path) -> None:
     assert "Unlocked PDF" in await vault.unlock("chat", attachment_id, "fixture-password")
     # A fresh vault sees the persisted cap too.
     assert "5 password attempts" in await AttachmentVault(tmp_path / "vault").unlock(
-        "chat", attachment_id, "fixture-password", pages="5-6")
+        "chat", attachment_id, "fixture-password", pages="5-6"
+    )
 
 
 @pytest.mark.asyncio
@@ -948,7 +1144,9 @@ async def test_unlock_page_walk_survives_oversized_pages(tmp_path: Path) -> None
     guard = 0
     while True:
         guard += 1
-        assert guard < 40, f"page walk did not terminate after {guard} calls: {results[-1][-200:] if results else pages}"
+        assert guard < 40, (
+            f"page walk did not terminate after {guard} calls: {results[-1][-200:] if results else pages}"
+        )
         start = pages.split("-")[0]
         result = await vault.unlock("chat", attachment_id, "fixture-password", pages=pages)
         assert not result.startswith("Error"), result
@@ -957,7 +1155,9 @@ async def test_unlock_page_walk_survives_oversized_pages(tmp_path: Path) -> None
         # start page and the walk never re-reads the page it just served.
         assert re.search(rf"pages {start}-\d+ of 30 ", result), result[:120]
         results.append(result)
-        match = re.search(r"Continue with unlock_attachment attachment_id='[^']+' pages='(\d+)-(\d+)'", result)
+        match = re.search(
+            r"Continue with unlock_attachment attachment_id='[^']+' pages='(\d+)-(\d+)'", result
+        )
         if match is None:
             break
         pages = f"{match.group(1)}-{match.group(2)}"
@@ -980,8 +1180,10 @@ async def test_unlock_page_walk_advances_past_truncated_pages(
 
     monkeypatch.setattr(
         "nanobot.config.loader.load_config",
-        lambda *a, **k: SimpleNamespace(agents=SimpleNamespace(
-            defaults=SimpleNamespace(max_tool_result_chars=8_000))))  # page budget 6,800
+        lambda *a, **k: SimpleNamespace(
+            agents=SimpleNamespace(defaults=SimpleNamespace(max_tool_result_chars=8_000))
+        ),
+    )  # page budget 6,800
     path = tmp_path / "huge-pages.pdf"
     make_long_pdf(path, 5, page_chars=14_000, encrypted=True)
     _, cards = await prepare_pdfs([str(path)], ["huge-pages.pdf"], context_window_tokens=262_144)
@@ -1010,8 +1212,9 @@ async def test_unlock_page_budget_follows_configured_max_tool_result_chars(
 
     monkeypatch.setattr(
         "nanobot.config.loader.load_config",
-        lambda *a, **k: SimpleNamespace(agents=SimpleNamespace(
-            defaults=SimpleNamespace(max_tool_result_chars=8_000))),
+        lambda *a, **k: SimpleNamespace(
+            agents=SimpleNamespace(defaults=SimpleNamespace(max_tool_result_chars=8_000))
+        ),
     )
     assert unlock_page_max_chars() == 6_800
 
