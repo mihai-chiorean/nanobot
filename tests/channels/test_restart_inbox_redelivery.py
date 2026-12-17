@@ -1646,16 +1646,19 @@ async def test_a_refused_turn_is_delivered_then_its_receipt_closes(tmp_path: Pat
         await process.settle()
         assert model.requests == []
         assert [t for t in process.outbound_texts() if "could not be confirmed" in t]
-        assert process.session_rows() == rows_before
+        # Kept as a command reply is: nothing the model reads is added.
+        assert [r for r in process.session_rows() if not r.get("_command")] == rows_before
+        assert _recorded_refusals(tmp_path) == ["check fares"]
         assert await _open_receipts(process) == []
     finally:
         await process.stop()
 
 
 @pytest.mark.asyncio
-async def test_a_crash_between_refusal_and_receipt_close_refuses_once_more_then_closes(
+async def test_a_crash_between_refusal_and_receipt_close_is_not_refused_again(
     tmp_path: Path,
 ) -> None:
+    """The refusal's save recorded the receipt finished, as an answered turn's does."""
     first = _Process(tmp_path, _Model([]), _Connector())
     _bind_to_a_removed_skill(first)
     first.start_loop()
@@ -1673,9 +1676,9 @@ async def test_a_crash_between_refusal_and_receipt_close_refuses_once_more_then_
         await restarted.start_up()
         await restarted.settle()
         assert model.requests == []
-        refusals = [t for t in restarted.outbound_texts() if "could not be confirmed" in t]
-        assert len(refusals) == 1
+        assert _refusals(restarted.outbound_texts()) == []
         assert restarted.session_rows() == rows_before
+        assert _recorded_refusals(tmp_path) == ["check fares"]
         assert _stored_authority(restarted) == REFUSED_SKILL_AUTHORITY
         assert await _open_receipts(restarted) == []
     finally:
@@ -1757,7 +1760,8 @@ async def test_a_refused_journaled_follow_up_is_acknowledged_and_not_replayed(
         await first.settle()
         assert model.requests == []
         assert len([t for t in first.outbound_texts() if "could not be confirmed" in t]) == 1
-        assert first.session_rows() == rows_before
+        assert [r for r in first.session_rows() if not r.get("_command")] == rows_before
+        assert _recorded_refusals(tmp_path) == ["question B"]
     finally:
         await first.stop()
     record = SessionManager(tmp_path).read_session_metadata(SESSION_KEY)
@@ -1770,6 +1774,139 @@ async def test_a_refused_journaled_follow_up_is_acknowledged_and_not_replayed(
         assert second.outbound_texts() == []
     finally:
         await second.stop()
+
+
+# -- MIT-1827 step 5 review: a refusal survives a crash after its input is released --
+#
+# "Crash" here means the old process's objects are dropped mid-flight and a new
+# process starts over the same directories (see the module docstring): the
+# refusal still on the in-memory outbound queue is never consumed, so it never
+# reaches a client or the WebUI transcript. What the restarted process shows is
+# read from the session file.
+
+REFUSAL_MARK = "could not be confirmed"
+
+
+def _session_file_rows(workspace: Path, key: str = SESSION_KEY) -> list[dict[str, Any]]:
+    payload = SessionManager(workspace).read_session_file(key)
+    return list(payload["messages"]) if payload else []
+
+
+def _recorded_refusals(workspace: Path, key: str = SESSION_KEY) -> list[str]:
+    """The inputs whose refusal the session file holds, in order."""
+    rows = _session_file_rows(workspace, key)
+    return [
+        _text(rows[index - 1])
+        for index, row in enumerate(rows)
+        if index > 0
+        and row.get("role") == "assistant"
+        and REFUSAL_MARK in _text(row)
+        and rows[index - 1].get("role") == "user"
+    ]
+
+
+def _model_history_texts(workspace: Path, key: str = SESSION_KEY) -> list[str]:
+    """What a later model request would read from this session."""
+    return [_text(m) for m in SessionManager(workspace).get_or_create(key).get_history()]
+
+
+def _hang_on_the_refusal(process: _Process) -> asyncio.Event:
+    """The process dies while the refusal is being put on the outbound queue."""
+    reached = asyncio.Event()
+    publish = process.bus.publish_outbound
+
+    async def publish_outbound(msg: Any) -> None:
+        if isinstance(msg.content, str) and REFUSAL_MARK in msg.content:
+            reached.set()
+            await asyncio.Event().wait()
+        await publish(msg)
+
+    process.bus.publish_outbound = publish_outbound  # type: ignore[method-assign]
+    return reached
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_the_receipt_closed_still_shows_the_refusal(tmp_path: Path) -> None:
+    first = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(first)
+    first.start_loop()
+    assert await first.send("check fares", "cm-a") == "accepted"
+    await first.settle()
+    assert await _open_receipts(first) == []
+    # Killed here: the refusal is still on the outbound queue.
+    await first.stop()
+
+    model = _Model([])
+    restarted = _Process(tmp_path, model, _Connector())
+    try:
+        await restarted.start_up()
+        await restarted.settle()
+        assert model.requests == []
+        assert _refusals(restarted.outbound_texts()) == []
+        assert _recorded_refusals(tmp_path) == ["check fares"]
+        history = _model_history_texts(tmp_path)
+        assert not [t for t in history if REFUSAL_MARK in t or t == "check fares"]
+    finally:
+        await restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_crash_before_a_refused_follow_up_reaches_the_queue_keeps_it(
+    tmp_path: Path,
+) -> None:
+    seed = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(seed)
+    _journal(seed.sessions, SESSION_KEY, CHAT_ID, "question B", "cm-b")
+
+    first = _Process(tmp_path, _Model([]), _Connector())
+    reached = _hang_on_the_refusal(first)
+    await first.start_up()
+    await asyncio.wait_for(reached.wait(), timeout=10)
+
+    model = _Model([])
+    restarted = _Process(tmp_path, model, _Connector())
+    try:
+        await restarted.start_up()
+        await restarted.settle()
+        assert model.requests == []
+        # At least once: recorded before the journal entry went, or replayed.
+        recorded = _recorded_refusals(tmp_path)
+        replayed = _refusals(restarted.outbound_texts())
+        assert recorded == ["question B"] and replayed == []
+        record = SessionManager(tmp_path).read_session_metadata(SESSION_KEY)
+        assert record is not None and PENDING_FOLLOWUPS_KEY not in record["metadata"]
+    finally:
+        await restarted.stop()
+        await _reap(first)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_refusing_a_message_without_a_receipt_still_shows_it(
+    tmp_path: Path,
+) -> None:
+    first = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(first)
+    first.start_loop()
+    await first.bus.publish_inbound(
+        InboundMessage(
+            channel="websocket",
+            sender_id="owner",
+            chat_id=CHAT_ID,
+            content="check fares",
+            metadata={"webui": True},
+        )
+    )
+    await first.settle()
+    await first.stop()
+
+    restarted = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await restarted.start_up()
+        await restarted.settle()
+        assert _refusals(restarted.outbound_texts()) == []
+        assert _recorded_refusals(tmp_path) == ["check fares"]
+    finally:
+        await restarted.stop()
 
 
 # -- MIT-1827 step 4: the join barrier across a restart -----------------------
@@ -1953,7 +2090,37 @@ async def test_a_continue_after_a_narrowing_runs_under_the_narrower_value(
 
 
 @pytest.mark.asyncio
-async def test_a_refused_continue_is_delivered_once_and_the_recovery_stays_offered(
+async def test_a_continue_after_a_narrowing_does_not_run_a_tool_the_model_still_calls(
+    tmp_path: Path,
+) -> None:
+    """The model asks for the write tool the narrower value leaves out: it is denied."""
+    old = await _kill_with_a_open(tmp_path)
+    _store_authority(tmp_path, NARROW_AUTHORITY)
+    connector = _Connector()
+    connector.hang = False
+    model = _Model([])
+    new = _Process(tmp_path, model, connector, turn_coordinator=True)
+    model.steps = [
+        _tool_step("call-send", new.tool),
+        LLMResponse(content="I could not send it.", finish_reason="stop"),
+    ]
+    try:
+        await new.start_up()
+        await new.settle()
+        await _continue(new)
+        assert len(model.requests) == 2
+        assert new.tool.name not in model.offered[0]
+        assert connector.keys == []  # never executed
+        results = [m for m in model.requests[1] if m.get("role") == "tool"]
+        assert [m.get("tool_call_id") for m in results] == ["call-send"]
+        assert f"Tool '{new.tool.name}' is not available for this run" in _text(results[0])
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_continue_queues_one_refusal_and_the_recovery_stays_offered(
     tmp_path: Path,
 ) -> None:
     old = await _kill_with_a_open(tmp_path)
@@ -2034,13 +2201,15 @@ async def test_a_refused_answer_keeps_the_question_and_a_later_answer_is_narrowe
         await first.settle()
         assert len(model.requests) == 1
         _store_authority(tmp_path, REFUSED_SKILL_AUTHORITY)
-        rows_before = first.session_rows()
+        history_before = _model_history_texts(tmp_path)
 
-        assert await first.send("Fiction", "cm-b") == "accepted"
+        assert await first.send("Essays", "cm-b") == "accepted"
         await first.settle()
         assert len(model.requests) == 1
         assert len(_refusals(first.outbound_texts())) == 1
-        assert first.session_rows() == rows_before
+        # Not stored as the answer, nor as anything the model reads.
+        assert _model_history_texts(tmp_path) == history_before
+        assert _recorded_refusals(tmp_path) == ["Essays"]
         assert await _open_receipts(first) == []
     finally:
         await first.stop()
@@ -2058,8 +2227,168 @@ async def test_a_refused_answer_keeps_the_question_and_a_later_answer_is_narrowe
         await second.settle()
         assert len(model.requests) == 1
         assert _ask_answers(model.requests[0]) == ["Fiction"]
+        assert not [m for m in model.requests[0] if "Essays" in _text(m) or REFUSAL_MARK in _text(m)]
         assert second.tool.name not in model.offered[0]
         assert model.offered[0] <= {"read_file"}
+    finally:
+        await second.stop()
+
+
+# -- MIT-1827 step 5 review: a refused answer to a parked Work question ------------
+
+WORK_CHAT = "99999999-8888-7777-6666-555555555555"
+WORK_API_TOKEN = "fake-api-token"
+
+
+class _WorkTransport:
+    """The slice of ``WebSocketChannel`` the Work hub uses; frames are kept."""
+
+    name = "websocket"
+    runtime_model_name = "test-model"
+
+    def __init__(self) -> None:
+        self.frames: list[dict[str, Any]] = []
+
+    async def webui_send_event(self, connection: Any, event: str, **fields: Any) -> None:
+        self.frames.append({"event": event, **fields})
+
+    async def webui_send_raw(self, connection: Any, raw: str, *, label: str = "") -> None:
+        self.frames.append(json.loads(raw))
+
+    def webui_attach(self, connection: Any, chat_id: str) -> None:
+        return None
+
+    def store_work_attachments(self, media: list[Any]) -> tuple[list[str], str | None]:
+        return [], None
+
+    def room_turn_metadata(self, connection: Any, chat_id: str) -> dict[str, Any]:
+        return {}
+
+
+class _WorkConnection:
+    remote_address = None
+
+
+class _WorkClient:
+    """Sends a Work message the way one of the two Work transports does."""
+
+    def __init__(self, process: _Process, transport: str) -> None:
+        from nanobot.channels.websocket.work_stream import WorkStreamHub
+        from nanobot.webui.work_http import WorkRouter
+
+        self.kind = transport
+        self.wire = _WorkTransport()
+        self.connection = _WorkConnection()
+        self.hub = WorkStreamHub(
+            transport=self.wire, store=process.loop.work_store, bus=process.bus
+        )
+        self.router = WorkRouter(
+            hub=self.hub,
+            check_api_token=lambda request: (
+                request.headers.get("Authorization") == f"Bearer {WORK_API_TOKEN}"
+            ),
+        )
+
+    async def send(self, task_id: str, content: str) -> bool:
+        """Whether the transport accepted the message."""
+        if self.kind == "websocket":
+            before = len(self.wire.frames)
+            await self.hub.handle_message(
+                self.connection,
+                "client-1",
+                {"task_id": task_id, "content": content},
+            )
+            return not [f for f in self.wire.frames[before:] if f.get("event") == "error"]
+        from nanobot.channels.websocket.transport import TransportRequest
+
+        class _Headers(dict[str, str]):
+            def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+                return super().get(key, default)
+
+        path = f"/api/work/{task_id}/message"
+        request = TransportRequest(
+            method="POST",
+            path=path,
+            headers=_Headers({"Authorization": f"Bearer {WORK_API_TOKEN}"}),
+            body=json.dumps({"content": content}).encode(),
+            raw_path=path,
+        )
+        response = await self.router.message(request, task_id)
+        return response is not None and response.status_code == 202
+
+
+def _work_process(workspace: Path, model: _Model) -> _Process:
+    return _Process(workspace, model, _Connector())
+
+
+def _seed_skill_bound_work_task(process: _Process) -> dict[str, Any]:
+    task = process.loop.work_store.create_task(chat_id=WORK_CHAT, content="pick a list")
+    session = process.sessions.get_or_create(task["session_key"])
+    session.metadata[TURN_AUTHORITY_KEY] = {
+        "v": 1, "skill": SKILL_NAME, "tools": None, "read_only": False, "origin_task_id": None,
+    }
+    process.sessions.save(session, fsync=True)
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["websocket", "rest"])
+async def test_a_refused_answer_leaves_the_work_task_waiting_on_its_question(
+    tmp_path: Path, transport: str,
+) -> None:
+    from nanobot.session.ask_ledger import pending_ask_user_id
+
+    _write_skill(tmp_path, "ask_user read_file")
+    first = _work_process(tmp_path, _Model([_ask_step("Which fake list?")]))
+    task = _seed_skill_bound_work_task(first)
+    task_id, key = task["task_id"], task["session_key"]
+    first.start_loop()
+    try:
+        await _WorkClient(first, "websocket").hub.publish_work_inbound(
+            task, sender_id="client-1", content="pick a list"
+        )
+        await first.settle()
+        parked = first.loop.work_store.get_task(task_id)
+        assert parked is not None and parked["status"] == "waiting"
+        assert "Which fake list?" in (parked["result_summary"] or "")
+    finally:
+        await first.stop()
+    shutil.rmtree(tmp_path / "skills" / SKILL_NAME)  # the skill goes while the process is down
+
+    model = _Model([LLMResponse(content="Here is the fake fiction list.", finish_reason="stop")])
+    second = _work_process(tmp_path, model)
+    client = _WorkClient(second, transport)
+    try:
+        await second.start_up()
+        await second.settle()
+        assert await client.send(task_id, "Essays")
+        await second.settle()
+        assert model.requests == []
+        assert len(_refusals(second.outbound_texts())) == 1
+        refused = second.loop.work_store.get_task(task_id)
+        assert refused is not None
+        assert refused["status"] == "waiting"
+        assert refused["result_summary"] == parked["result_summary"]
+        assert REFUSAL_MARK in (refused["error"] or "")
+        # The status event a Work client applies carries the question as well.
+        last_status = [
+            e for e in second.loop.work_store.list_events(task_id) if e["type"] == "status.changed"
+        ][-1]
+        assert last_status["payload"]["status"] == "waiting"
+        assert last_status["payload"]["result_summary"] == parked["result_summary"]
+        assert REFUSAL_MARK in (last_status["payload"]["error"] or "")
+        second.sessions.invalidate(key)
+        assert pending_ask_user_id(second.sessions.get_or_create(key).get_history()) == "call-ask"
+
+        # The skill comes back; the next answer is accepted and resumes the task.
+        _write_skill(tmp_path, "ask_user read_file")
+        assert await client.send(task_id, "Fiction")
+        await second.settle()
+        assert len(model.requests) == 1
+        assert _ask_answers(model.requests[0]) == ["Fiction"]
+        assert not [m for m in model.requests[0] if "Essays" in _text(m)]
+        done = second.loop.work_store.get_task(task_id)
+        assert done is not None and done["status"] == "succeeded"
     finally:
         await second.stop()
 
@@ -2163,7 +2492,7 @@ async def test_a_read_only_auto_continue_runs_under_the_narrower_value(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_a_refused_auto_continue_is_delivered_once_and_waits_for_the_user(
+async def test_a_refused_auto_continue_queues_one_refusal_and_waits_for_the_user(
     tmp_path: Path,
 ) -> None:
     old = await _kill_inside_a_read(tmp_path)
