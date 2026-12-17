@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from nanobot.bus.events import InboundMessage
+from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage
 from nanobot.bus.outbound_events import (
     RecoveryStateEvent,
     SessionUpdatedEvent,
@@ -45,6 +45,13 @@ PROVIDER_STATE_CHECKPOINT_VERSION = "v1"
 # ``receipts``), which closes them once the recovery is resolved.
 PENDING_USER_TURN_SOURCES_KEY = "pending_user_turn_sources"
 RECOVERY_RECEIPTS_FIELD = "receipts"
+# MIT-2406: inbox receipts of the newest turns that completed normally,
+# written in the save that completes the turn. A start-up redelivery of one
+# of them is dropped and its receipt closed. Bounded: a redelivery of an
+# identity that fell off the list is processed as input again (a duplicate,
+# never a loss).
+FINISHED_RECEIPTS_KEY = "finished_inbound_receipts"
+FINISHED_RECEIPTS_LIMIT = 64
 
 _RECOVERY_STATUSES = frozenset({"resuming", "awaiting_user", "recovered", "failed"})
 _UNCERTAIN_TOOL_PHASES = frozenset({"awaiting_tools"})
@@ -130,6 +137,68 @@ def recovery_receipts(metadata: Mapping[str, Any]) -> tuple[str | None, list[dic
     )
 
 
+def remember_finished_receipts(
+    metadata: dict[str, Any],
+    receipts: Iterable[Mapping[str, str]],
+) -> None:
+    """Add receipts to the bounded finished list, newest last (MIT-2406)."""
+    finished = [
+        receipt
+        for receipt in receipts_from(metadata.get(FINISHED_RECEIPTS_KEY))
+        if receipt not in receipts_from(list(receipts))
+    ]
+    finished.extend(receipts_from(list(receipts)))
+    metadata[FINISHED_RECEIPTS_KEY] = finished[-FINISHED_RECEIPTS_LIMIT:]
+
+
+def receipt_holder(
+    session: Session,
+    receipt: Mapping[str, str],
+    *,
+    own_followup_id: object = None,
+) -> str | None:
+    """Whether the session holds an inbox receipt: ``open``, ``terminal`` or ``None``.
+
+    MIT-2406. ``open``: the session still owes the message (the pending-turn
+    record, an unresolved recovery record, or a journaled follow-up other
+    than ``own_followup_id``). ``terminal``: it is finished (a resolved
+    recovery record, or the bounded list of normally completed turns).
+    A stored user row alone is never a holder.
+    """
+    for followup in pending_followups(session):
+        if (
+            inbound_receipt(followup) == receipt
+            and followup.metadata.get(PENDING_FOLLOWUP_ID_KEY) != own_followup_id
+        ):
+            return "open"
+    metadata = session.metadata
+    if metadata.get(PENDING_USER_TURN_KEY) is True and receipt in receipts_from(
+        metadata.get(PENDING_USER_TURN_SOURCES_KEY)
+    ):
+        return "open"
+    status, receipts = recovery_receipts(metadata)
+    if receipt in receipts:
+        return "terminal" if status == "recovered" else "open"
+    if receipt in receipts_from(metadata.get(FINISHED_RECEIPTS_KEY)):
+        return "terminal"
+    return None
+
+
+def public_session_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Session metadata without the runtime-private inbox receipts (MIT-2406)."""
+    public = dict(metadata)
+    public.pop(PENDING_USER_TURN_SOURCES_KEY, None)
+    public.pop(FINISHED_RECEIPTS_KEY, None)
+    state = public.get(RECOVERY_METADATA_KEY)
+    if isinstance(state, dict) and RECOVERY_RECEIPTS_FIELD in state:
+        public[RECOVERY_METADATA_KEY] = {
+            key: value
+            for key, value in cast(dict[str, Any], state).items()
+            if key != RECOVERY_RECEIPTS_FIELD
+        }
+    return public
+
+
 async def close_chat_receipts(workspace: Any, receipts: Iterable[Mapping[str, str]]) -> None:
     """Mark inbox receipts processed: their messages are finished (MIT-2406).
 
@@ -167,6 +236,7 @@ def record_pending_followup(session: Session, message: InboundMessage) -> str | 
     if not isinstance(metadata_value, dict):
         return None
     metadata = cast(dict[str, Any], metadata_value)
+    metadata.pop(INBOUND_META_INBOX_REDELIVERY, None)
     existing_id = metadata.pop(PENDING_FOLLOWUP_ID_KEY, None)
     followup_id = (
         existing_id
@@ -740,7 +810,7 @@ class RecoveryCoordinator:
                 reason="dismissed",
             )
             await self._resolve(session, chat_id, next_state)
-            return next_state
+            return self._public_state(next_state)
         if action != "continue":
             raise RecoveryActionError("unknown recovery action")
         if state["status"] not in {"awaiting_user", "failed"}:
@@ -758,7 +828,7 @@ class RecoveryCoordinator:
         self.sessions.save(session)
         await self._publish(chat_id, next_state)
         await self._queue_continuation(session, chat_id, next_state)
-        return next_state
+        return self._public_state(next_state)
 
     async def _recover_session(self, session: Session, chat_id: str) -> None:
         checkpoint_value = cast(object, session.metadata.get(RUNTIME_CHECKPOINT_KEY))
@@ -1044,7 +1114,7 @@ class RecoveryCoordinator:
         receipt must never outlive, across a power loss, the session state
         that holds its message.
         """
-        self.sessions.save(session, fsync=True)
+        await asyncio.to_thread(self.sessions.save, session, fsync=True)
         await self._publish(chat_id, state)
         await close_chat_receipts(
             self.sessions.workspace,
@@ -1077,6 +1147,11 @@ class RecoveryCoordinator:
                 event=SessionUpdatedEvent(scope="thread"),
             )
         )
+
+    @staticmethod
+    def _public_state(state: Mapping[str, Any]) -> dict[str, Any]:
+        """The client-facing projection of a stored recovery record."""
+        return recovery_state_from_metadata({RECOVERY_METADATA_KEY: dict(state)}) or {}
 
     @staticmethod
     def _set_state(

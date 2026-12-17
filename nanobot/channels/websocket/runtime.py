@@ -23,6 +23,7 @@ from websockets.http11 import Request as WsRequest
 
 from nanobot.agent.tools.room_policy import DENY_EVERYTHING_SCOPE
 from nanobot.bus.events import (
+    INBOUND_META_INBOX_REDELIVERY,
     INBOUND_META_ROOM_SCOPE,
     OUTBOUND_META_AGENT_UI,
     InboundMessage,
@@ -634,6 +635,12 @@ class WebSocketChannel(BaseChannel):
         completes, so anything still recoverable at start-up lost its turn to
         the restart. Claiming before publishing marks the entry in-flight so a
         concurrent claim (e.g. a client resend) cannot recover it twice.
+
+        MIT-2406: a receipt also stays open while the session still owes its
+        message (a turn waiting for a recovery decision, a journaled
+        follow-up). Each republished message is stamped
+        ``INBOUND_META_INBOX_REDELIVERY`` so the agent loop can drop it when
+        the session already holds it, instead of running it as new input.
         """
         inbox = self.chat_inbox
         if inbox is None:
@@ -649,6 +656,7 @@ class WebSocketChannel(BaseChannel):
                 )
                 if not await claim(record.message.chat_id, record.client_message_id):
                     continue
+            record.message.metadata[INBOUND_META_INBOX_REDELIVERY] = True
             try:
                 await self.bus.publish_inbound(record.message)
             except Exception:

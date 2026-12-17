@@ -16,6 +16,7 @@ import contextlib
 import gc
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +34,7 @@ from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
 from nanobot.runtime_context import public_history_message
 from nanobot.sdk.types import snapshot_from_payload, snapshot_from_session
+from nanobot.session.goal_state import GOAL_STATE_KEY
 from nanobot.session.keys import UNIFIED_SESSION_KEY, remember_last_channel
 from nanobot.session.manager import SessionManager
 from nanobot.session.recovery import (
@@ -53,9 +55,11 @@ CHAT_ID = "chat-r"
 SESSION_KEY = f"websocket:{CHAT_ID}"
 HOLD = "hold"
 IDEMPOTENCY_META = "ziggy.dev/idempotency_key"
-# ``nanobot.runtime_context.INBOUND_SOURCES_HISTORY_META``, spelled out so the
-# file also imports on revisions without it (failing-first runs).
-INBOUND_SOURCES_HISTORY_META = "_inbound_sources"
+# ``nanobot.bus.events.INBOUND_META_INBOX_REDELIVERY`` and
+# ``nanobot.session.recovery.FINISHED_RECEIPTS_KEY``, spelled out so the file
+# also imports on revisions without them (failing-first runs).
+INBOX_REDELIVERY_META = "_inbox_redelivery"
+FINISHED_RECEIPTS_KEY = "finished_inbound_receipts"
 
 
 class _Model:
@@ -312,6 +316,15 @@ def _reopen_receipt(workspace: Path, client_message_id: str) -> None:
 
 async def _open_receipts(process: _Process) -> list[str]:
     return [record.client_message_id for record in await process.inbox.recoverable()]
+
+
+async def _wait_for_receipts(process: _Process, expected: list[str]) -> None:
+    """A terminal drop closes its receipt in the background, after a save."""
+    for _ in range(250):
+        if await _open_receipts(process) == expected:
+            return
+        await asyncio.sleep(0.02)
+    assert await _open_receipts(process) == expected
 
 
 def _receipt_ids(state: dict[str, Any] | None) -> list[str]:
@@ -617,8 +630,9 @@ async def test_restart_after_a_finished_turn_redelivers_nothing(tmp_path: Path) 
 async def test_redelivery_of_a_finished_message_is_dropped_and_its_receipt_closed(
     tmp_path: Path,
 ) -> None:
-    """The turn finished but its receipt close never landed: the stored user
-    row holds the message, so the redelivery is dropped, not re-run."""
+    """The turn finished but its receipt close never landed: the session's
+    finished list (saved with the turn) holds the message, so the redelivery
+    is dropped, not re-run, and its receipt is closed."""
     connector = _Connector()
     old = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), connector)
     old.start_loop()
@@ -634,7 +648,7 @@ async def test_redelivery_of_a_finished_message_is_dropped_and_its_receipt_close
 
         assert model.requests == []
         assert new.user_rows() == ["question A"]
-        assert await _open_receipts(new) == []
+        await _wait_for_receipts(new, [])
     finally:
         await new.stop()
         await _reap(old)
@@ -650,7 +664,7 @@ async def _kill_with_a_open(tmp_path: Path) -> _Process:
 
 
 @pytest.mark.asyncio
-async def test_waiting_recovery_keeps_its_receipt_across_restarts_even_after_compaction(
+async def test_waiting_recovery_keeps_its_receipt_across_two_restarts(
     tmp_path: Path,
 ) -> None:
     old = await _kill_with_a_open(tmp_path)
@@ -666,11 +680,6 @@ async def test_waiting_recovery_keeps_its_receipt_across_restarts_even_after_com
         assert _receipt_ids(state) == ["cm-a"]
         assert await _open_receipts(first) == ["cm-a"]
 
-        # Compaction drops the user row; the recovery record still holds it.
-        session = first.sessions.get_or_create(SESSION_KEY)
-        session.messages = []
-        first.sessions.save(session)
-
         model = _Model([])
         second = _Process(tmp_path, model, _Connector())
         processes.append(second)
@@ -678,7 +687,7 @@ async def test_waiting_recovery_keeps_its_receipt_across_restarts_even_after_com
         await second.settle()
 
         assert model.requests == []
-        assert second.user_rows() == []
+        assert second.user_rows() == ["question A"]
         state = second.recovery_state()
         assert state is not None
         assert state["status"] == "awaiting_user"
@@ -833,40 +842,458 @@ async def test_follow_ups_of_sessions_evicted_from_the_cache_are_all_answered(
 # -- the receipt stays runtime-private ----------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_inbound_receipt_never_reaches_a_client_facing_serialization(
-    tmp_path: Path,
-) -> None:
-    process = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
-    process.start_loop()
-    try:
-        assert await process.send("question A", "cm-a") == "accepted"
-        await process.settle()
-    finally:
-        await process.stop()
+def _assert_private(item: object) -> None:
+    text = json.dumps(item, default=str)
+    for leak in (
+        '"client_message_id": "cm-a"',
+        "pending_user_turn_sources",
+        '"receipts"',
+        FINISHED_RECEIPTS_KEY,
+    ):
+        assert leak not in text, (leak, text)
+
+
+def _client_serializations(process: _Process) -> list[object]:
     process.sessions.invalidate(SESSION_KEY)
     session = process.sessions.get_or_create(SESSION_KEY)
-    row = next(m for m in session.messages if m.get("role") == "user")
-    # Persisted on the row, for the runtime only.
-    assert row[INBOUND_SOURCES_HISTORY_META] == [
-        {"chat_id": CHAT_ID, "client_message_id": "cm-a"}
-    ]
-
     stored = process.sessions.read_session_file(SESSION_KEY)
     assert stored is not None
-    serialized: list[object] = [
-        public_history_message(row),
-        _session_user_event(SESSION_KEY, row),
+    rows = [m for m in session.messages if m.get("role") == "user"]
+    return [
+        *[public_history_message(row) for row in rows],
+        *[_session_user_event(SESSION_KEY, row) for row in rows],
         SessionManager.shareable_messages(session.messages, "Owner"),
         snapshot_from_session(session).messages,
         snapshot_from_session(session, include_runtime_context=True).messages,
         snapshot_from_payload(stored).messages,
         snapshot_from_payload(stored, include_runtime_context=True).messages,
+        snapshot_from_session(session).metadata,
+        snapshot_from_session(session, include_runtime_context=True).metadata,
+        snapshot_from_payload(stored).metadata,
+        snapshot_from_payload(stored, include_runtime_context=True).metadata,
         session.get_history(),
         _visible_messages(session.messages),
         build_webui_thread_response(SESSION_KEY, session_messages=session.messages),
     ]
-    for item in serialized:
-        text = json.dumps(item, default=str)
-        assert INBOUND_SOURCES_HISTORY_META not in text
-        assert "cm-a" not in text
+
+
+@pytest.mark.asyncio
+async def test_inbound_receipt_never_reaches_a_client_facing_serialization(
+    tmp_path: Path,
+) -> None:
+    """Rows, snapshots (messages and metadata) and recovery RPC results, while
+    a recovery waits and after its turn completed."""
+    old = await _kill_with_a_open(tmp_path)
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        state = new.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        # The runtime does keep the receipt, in the recovery record.
+        assert _receipt_ids(state) == ["cm-a"]
+        for item in _client_serializations(new):
+            _assert_private(item)
+
+        result = await new.recovery.handle_action(
+            "continue", {"chat_id": CHAT_ID, "recovery_id": state["recovery_id"]}
+        )
+        _assert_private(result)
+        await new.settle()
+        await new.recovery.turn_completed(SESSION_KEY)
+        assert await _open_receipts(new) == []
+        for item in _client_serializations(new):
+            _assert_private(item)
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_result_and_snapshots_after_a_finished_turn_stay_private(
+    tmp_path: Path,
+) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    new = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        state = new.recovery_state()
+        assert state is not None
+        result = await new.recovery.handle_action(
+            "dismiss", {"chat_id": CHAT_ID, "recovery_id": state["recovery_id"]}
+        )
+        _assert_private(result)
+        assert result["status"] == "recovered"
+    finally:
+        await new.stop()
+        await _reap(old)
+
+    fresh = tmp_path / "fresh"
+    process = _Process(fresh, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
+    process.start_loop()
+    try:
+        assert await process.send("question A", "cm-a") == "accepted"
+        await process.settle()
+        # The runtime keeps the finished receipt in session metadata.
+        assert process.sessions.get_or_create(SESSION_KEY).metadata[FINISHED_RECEIPTS_KEY] == [
+            {"chat_id": CHAT_ID, "client_message_id": "cm-a"}
+        ]
+        for item in _client_serializations(process):
+            _assert_private(item)
+    finally:
+        await process.stop()
+
+
+# -- only start-up redeliveries are checked -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sustained_goal_continuation_runs_its_next_slice(tmp_path: Path) -> None:
+    """The first slice hits the iteration limit and queues a continuation that
+    carries the same message identity; the continuation is not a redelivery,
+    so its slice runs and delivers the turn's answer."""
+    connector = _Connector()
+    connector.hang = False
+    sessions = SessionManager(tmp_path)
+    session = sessions.get_or_create(SESSION_KEY)
+    session.metadata[GOAL_STATE_KEY] = {"status": "active", "objective": "send ana the photos"}
+    sessions.save(session)
+
+    model = _Model([])
+    process = _Process(tmp_path, model, connector)
+    model.steps = [
+        _tool_step("call-1", process.tool),
+        LLMResponse(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[
+                ToolCallRequest(id="call-2", name="update_goal", arguments={"action": "complete"})
+            ],
+        ),
+    ]
+    process.loop.max_iterations = 1
+    process.start_loop()
+    try:
+        assert await process.send("send ana the photos", "cm-a") == "accepted"
+        await process.settle()
+        outbound = []
+        while not process.bus.outbound.empty():
+            outbound.append(process.bus.outbound.get_nowait())
+
+        # Slice 1 sent the photos and hit its limit; slice 2 (the
+        # continuation) completed the goal and answered.
+        assert len(model.requests) == 2
+        assert "Continue the active sustained goal" in json.dumps(model.requests[1])
+        process.sessions.invalidate(SESSION_KEY)
+        metadata = process.sessions.get_or_create(SESSION_KEY).metadata
+        assert metadata[GOAL_STATE_KEY]["status"] == "completed"
+        final = _text(process.session_rows()[-1])
+        assert final.startswith("This run reached its limit")
+        assert any(getattr(m, "content", None) == final for m in outbound)
+        assert await _open_receipts(process) == []
+    finally:
+        await process.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_message_is_never_dropped_while_the_session_holds_its_identity(
+    tmp_path: Path,
+) -> None:
+    """Open (a waiting recovery holds cm-a) and terminal (the finished list
+    holds cm-b): a live message with either identity, and one whose client
+    claims to be a start-up redelivery, is processed as input."""
+    old = await _kill_with_a_open(tmp_path)
+    model = _Model([LLMResponse(content=f"Answer {i}.", finish_reason="stop") for i in range(4)])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        state = new.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        assert model.requests == []
+
+        # Open holder, marker absent: the live message supersedes and runs.
+        await new.bus.publish_inbound(InboundMessage(
+            channel="websocket", sender_id="owner", chat_id=CHAT_ID,
+            content="question A again", metadata={"webui": True, "client_message_id": "cm-a"},
+        ))
+        await new.settle()
+        assert len(model.requests) == 1
+        state = new.recovery_state()
+        assert state is not None and state["reason"] == "superseded"
+
+        assert await new.send("question B", "cm-b") == "accepted"
+        await new.settle()
+        assert len(model.requests) == 2
+        metadata = new.sessions.get_or_create(SESSION_KEY).metadata
+        assert {"chat_id": CHAT_ID, "client_message_id": "cm-b"} in metadata[FINISHED_RECEIPTS_KEY]
+
+        # Terminal holder, marker absent.
+        await new.bus.publish_inbound(InboundMessage(
+            channel="websocket", sender_id="owner", chat_id=CHAT_ID,
+            content="question B again", metadata={"webui": True, "client_message_id": "cm-b"},
+        ))
+        await new.settle()
+        assert len(model.requests) == 3
+
+        # A client-supplied marker is stripped at channel ingress.
+        await new.channel._handle_message(  # pyright: ignore[reportPrivateUsage]
+            sender_id="owner",
+            chat_id=CHAT_ID,
+            content="question B once more",
+            metadata={"webui": True, "client_message_id": "cm-b", INBOX_REDELIVERY_META: True},
+        )
+        await new.settle()
+        assert len(model.requests) == 4
+        assert model.user_texts()[-1][-1] == "question B once more"
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_redelivery_is_processed_as_input_unchanged(tmp_path: Path) -> None:
+    """Unchanged behaviour: a turn that ended with an error is not finished,
+    so its receipt stays open and the restart processes it as input."""
+    old = _Process(tmp_path, _Model([]), _Connector())
+
+    async def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("provider exploded")
+
+    old.loop._run_agent_loop = boom  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    assert old.user_rows() == ["question A"]
+    assert await _open_receipts(old) == ["cm-a"]
+
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert model.user_texts() == [["question A", "question A"]]
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+# -- durability ordering ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_terminal_drop_closes_the_receipt_only_after_the_session_save(
+    tmp_path: Path,
+) -> None:
+    old = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    await old.stop()
+    _reopen_receipt(tmp_path, "cm-a")
+
+    model = _Model([])
+    new = _Process(tmp_path, model, _Connector())
+    entered = threading.Event()
+    release = threading.Event()
+    real_save = new.sessions.save
+
+    def blocked_save(session: Any, *, fsync: bool = False) -> None:
+        entered.set()
+        assert release.wait(10)
+        real_save(session, fsync=fsync)
+
+    new.sessions.save = blocked_save  # type: ignore[method-assign]
+    try:
+        await new.start_up()
+        await _wait_for(entered.is_set, "the durable save before the close")
+        await asyncio.sleep(0.2)
+        assert await _open_receipts(new) == ["cm-a"]
+        release.set()
+        await _wait_for_receipts(new, [])
+        assert model.requests == []
+    finally:
+        release.set()
+        await new.stop()
+
+
+@pytest.mark.asyncio
+async def test_normal_completion_closes_the_receipt_after_an_fsynced_save(
+    tmp_path: Path,
+) -> None:
+    process = _Process(
+        tmp_path,
+        _Model([
+            LLMResponse(content="Answer A.", finish_reason="stop"),
+            LLMResponse(content="Answer B.", finish_reason="stop"),
+        ]),
+        _Connector(),
+    )
+    saves: list[tuple[bool, list[str]]] = []
+    real_save = process.sessions.save
+    fail = False
+
+    def recording_save(session: Any, *, fsync: bool = False) -> None:
+        with sqlite3.connect(tmp_path / "chat" / "inbox.sqlite3") as connection:
+            open_ids = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT client_message_id FROM chat_inbox WHERE state != 'processed'"
+                )
+            ]
+        saves.append((fsync, open_ids))
+        if fail and fsync:
+            raise OSError("disk full")
+        real_save(session, fsync=fsync)
+
+    process.sessions.save = recording_save  # type: ignore[method-assign]
+    process.start_loop()
+    try:
+        assert await process.send("question A", "cm-a") == "accepted"
+        await process.settle()
+        # The completing save is fsynced and runs while the receipt is open.
+        assert (True, ["cm-a"]) in saves
+        assert await _open_receipts(process) == []
+
+        fail = True
+        assert await process.send("question B", "cm-b") == "accepted"
+        await process.settle()
+        assert await _open_receipts(process) == ["cm-b"]
+    finally:
+        await process.stop()
+
+
+# -- bounded finished list ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_finished_list_is_bounded_and_an_identity_past_it_is_a_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accepted failure mode: a redelivery of an identity that fell off the
+    bounded finished list is processed as input again (a duplicate answer,
+    never a lost message)."""
+    from nanobot.session import recovery as recovery_module
+
+    limit = getattr(recovery_module, "FINISHED_RECEIPTS_LIMIT", None)
+    assert limit == 64
+    metadata: dict[str, Any] = {}
+    for index in range(limit + 1):
+        recovery_module.remember_finished_receipts(
+            metadata, [{"chat_id": CHAT_ID, "client_message_id": f"cm-{index}"}]
+        )
+    finished = [r["client_message_id"] for r in metadata[FINISHED_RECEIPTS_KEY]]
+    assert len(finished) == limit
+    assert finished[0] == "cm-1" and finished[-1] == f"cm-{limit}"
+
+    monkeypatch.setattr(recovery_module, "FINISHED_RECEIPTS_LIMIT", 2)
+    old = _Process(
+        tmp_path,
+        _Model([LLMResponse(content=f"Answer {i}.", finish_reason="stop") for i in range(3)]),
+        _Connector(),
+    )
+    old.start_loop()
+    for index in range(3):
+        assert await old.send(f"question {index}", f"cm-{index}") == "accepted"
+        await old.settle()
+    await old.stop()
+    old.sessions.invalidate(SESSION_KEY)
+    assert [
+        r["client_message_id"]
+        for r in old.sessions.get_or_create(SESSION_KEY).metadata[FINISHED_RECEIPTS_KEY]
+    ] == ["cm-1", "cm-2"]
+    _reopen_receipt(tmp_path, "cm-0")
+    _reopen_receipt(tmp_path, "cm-2")
+
+    model = _Model([LLMResponse(content="Answer 0 again.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert [texts[-1] for texts in model.user_texts()] == ["question 0"]
+        await _wait_for_receipts(new, [])
+    finally:
+        await new.stop()
+
+
+# -- cache eviction while waiting at the gate ---------------------------------
+
+
+@pytest.mark.asyncio
+async def test_journal_replay_waiting_at_the_gate_survives_cache_eviction(
+    tmp_path: Path,
+) -> None:
+    keys = [f"websocket:chat-{index}" for index in range(4)]
+    for index, key in enumerate(keys):
+        _journal(SessionManager(tmp_path), key, f"chat-{index}", f"question {index}", f"cm-{index}")
+
+    model = _Model([LLMResponse(content=f"Answer {i}.", finish_reason="stop") for i in range(4)])
+    new = _Process(tmp_path, model, _Connector())
+    new.sessions._max_cached_sessions = 1  # pyright: ignore[reportPrivateUsage]
+    gate = asyncio.Semaphore(0)
+    new.loop._concurrency_gate = gate  # pyright: ignore[reportPrivateUsage]
+    try:
+        await new.recovery.scan()
+        new.start_loop()
+        await _wait_for(
+            lambda: new.bus.inbound.qsize() == 0
+            and len(new.loop._pending_queues) == 4,  # pyright: ignore[reportPrivateUsage]
+            "every replay to wait at the gate",
+        )
+        await asyncio.sleep(0.1)
+        gc.collect()
+        gate.release()
+        await new.settle()
+
+        assert sorted(texts[-1] for texts in model.user_texts()) == [
+            f"question {index}" for index in range(4)
+        ]
+        for key in keys:
+            new.sessions.invalidate(key)
+            assert PENDING_FOLLOWUPS_KEY not in new.sessions.get_or_create(key).metadata
+    finally:
+        await new.stop()
+
+
+# -- chat deletion -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_chat_with_a_parked_recovery_does_not_resurrect_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nanobot.channels.websocket.tests.test_websocket_http_routes import _webui_mutate
+
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path / "data")
+    old = await _kill_with_a_open(tmp_path)
+    parked = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await parked.start_up()
+        await parked.settle()
+        state = parked.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        assert await _open_receipts(parked) == ["cm-a"]
+
+        response = await _webui_mutate(parked.channel, "session.delete", {"key": SESSION_KEY})
+        assert response.status_code == 200, response.text
+        assert response.json()["deleted"] is True
+        assert await _open_receipts(parked) == []
+    finally:
+        await parked.stop()
+        await _reap(old)
+
+    model = _Model([LLMResponse(content="resurrected", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.recovery.scan()
+        await new.channel._recover_chat_inbox()  # pyright: ignore[reportPrivateUsage]
+        assert new.bus.inbound.qsize() == 0
+        new.start_loop()
+        await new.settle()
+        assert model.requests == []
+        assert new.sessions.read_session_metadata(SESSION_KEY) is None
+    finally:
+        await new.stop()

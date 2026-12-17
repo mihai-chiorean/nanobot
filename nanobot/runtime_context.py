@@ -19,12 +19,6 @@ RUNTIME_CONTEXT_END = "[/Runtime Context]"
 WEBUI_QUOTE_METADATA = "_webui_quote"
 WEBUI_QUOTE_SOURCE = "webui_quote"
 MAX_WEBUI_QUOTE_CHARS = 4_000
-# Stamped on a stored user row (MIT-2406): the chat inbox receipts
-# (``[{"chat_id", "client_message_id"}]``) of the inbound messages the row
-# holds, so a start-up redelivery of one of them is recognised as already
-# held. Runtime-private: ``public_history_message`` strips it, so no
-# client-facing serialization ever carries it.
-INBOUND_SOURCES_HISTORY_META = "_inbound_sources"
 
 
 @dataclass(frozen=True)
@@ -221,7 +215,6 @@ def reattach_runtime_context(
 def public_history_message(message: Mapping[str, Any]) -> dict[str, Any]:
     """Return a user-visible copy with trusted runtime context removed exactly."""
     cleaned = deepcopy(dict(message))
-    cleaned.pop(INBOUND_SOURCES_HISTORY_META, None)
     marker = cleaned.pop(RUNTIME_CONTEXT_HISTORY_META, None)
     if not isinstance(marker, Mapping):
         return cleaned

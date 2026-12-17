@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, TypeAlias, cast
 
 from nanobot.providers.base import LLMUsage
-from nanobot.runtime_context import INBOUND_SOURCES_HISTORY_META, public_history_messages
+from nanobot.runtime_context import public_history_messages
 
 StreamEventType: TypeAlias = Literal[
     "run.started",
@@ -122,10 +122,11 @@ class SessionInfo:
         }
 
 
-def _strip_inbound_sources(messages: list[dict[str, Any]]) -> None:
-    """Drop the runtime-private inbox receipts (MIT-2406), even from a full export."""
-    for message in messages:
-        message.pop(INBOUND_SOURCES_HISTORY_META, None)
+def _public_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Session metadata without runtime-private inbox receipts (MIT-2406)."""
+    from nanobot.session.recovery import public_session_metadata
+
+    return deepcopy(public_session_metadata(metadata))
 
 
 def snapshot_from_session(
@@ -136,12 +137,11 @@ def snapshot_from_session(
     messages = cast(list[dict[str, Any]], deepcopy(session.messages))
     if not include_runtime_context:
         messages = public_history_messages(messages)
-    _strip_inbound_sources(messages)
     return SessionSnapshot(
         key=session.key,
         created_at=session.created_at.isoformat(),
         updated_at=session.updated_at.isoformat(),
-        metadata=deepcopy(session.metadata),
+        metadata=_public_metadata(session.metadata),
         messages=messages,
     )
 
@@ -159,12 +159,11 @@ def snapshot_from_payload(
     ]
     if not include_runtime_context:
         messages = public_history_messages(messages)
-    _strip_inbound_sources(messages)
     return SessionSnapshot(
         key=str(payload.get("key") or ""),
         created_at=payload.get("created_at"),
         updated_at=payload.get("updated_at"),
-        metadata=deepcopy(dict(cast(Mapping[str, Any], payload.get("metadata") or {}))),
+        metadata=_public_metadata(cast(Mapping[str, Any], payload.get("metadata") or {})),
         messages=messages,
     )
 

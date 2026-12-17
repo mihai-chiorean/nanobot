@@ -445,7 +445,9 @@ async def test_shutdown_does_not_report_the_turn_as_cancelled(rig: _Rig) -> None
         recovery_admission=recovery,
         memory_index_enabled=False,
     )
+    # Republished as the start-up inbox sweep does, with its marker.
     for record in await inbox.recoverable():
+        record.message.metadata["_inbox_redelivery"] = True
         await bus.publish_inbound(record.message)
     running = asyncio.create_task(restarted.run())
     try:

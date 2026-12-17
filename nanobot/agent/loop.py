@@ -89,7 +89,12 @@ from nanobot.agent.turn_provenance import (
     reset_turn_provenance,
     save_to_session,
 )
-from nanobot.bus.events import INBOUND_META_USER_SHELL, InboundMessage, OutboundMessage
+from nanobot.bus.events import (
+    INBOUND_META_INBOX_REDELIVERY,
+    INBOUND_META_USER_SHELL,
+    InboundMessage,
+    OutboundMessage,
+)
 from nanobot.bus.outbound_events import (
     ProgressEvent,
     StreamDeltaEvent,
@@ -119,7 +124,6 @@ from nanobot.providers.request_context import (
     set_scheduling_class,
 )
 from nanobot.runtime_context import (
-    INBOUND_SOURCES_HISTORY_META,
     RUNTIME_CONTEXT_HISTORY_META,
     RUNTIME_CONTEXT_MESSAGE_META,
     RuntimeContextBlock,
@@ -168,9 +172,9 @@ from nanobot.session.recovery import (
     acknowledge_pending_followups,
     inbound_receipt,
     pending_followups,
-    receipts_from,
+    receipt_holder,
     record_pending_followup,
-    recovery_receipts,
+    remember_finished_receipts,
     restore_pending_interruption,
     restore_runtime_checkpoint,
 )
@@ -1673,14 +1677,12 @@ class AgentLoop:
             )
             if runtime_context_meta is not None:
                 extra[RUNTIME_CONTEXT_HISTORY_META] = runtime_context_meta
-            # MIT-2406: the row and the pending-turn record carry the inbox
-            # receipt, so a start-up redelivery of this message is recognised
-            # from what the session file actually holds.
-            receipt = inbound_receipt(msg)
-            if receipt is not None:
-                extra[INBOUND_SOURCES_HISTORY_META] = [receipt]
             session.add_message("user", text, **extra)
             self._mark_pending_user_turn(session)
+            # MIT-2406: the pending-turn record names the inbox receipt it
+            # owns, so the start-up redelivery of this message is recognised
+            # (and later handed to the recovery record) instead of run again.
+            receipt = inbound_receipt(msg)
             if receipt is not None:
                 session.metadata[PENDING_USER_TURN_SOURCES_KEY] = [receipt]
             else:
@@ -3725,6 +3727,10 @@ class AgentLoop:
         if ctx.session is None:
             if msg.require_existing_session:
                 ctx.session = self.sessions.get_cached(ctx.session_key)
+                if ctx.session is None and self._session_exists(ctx.session_key):
+                    # MIT-2406: evicted from the bounded cache while this
+                    # turn waited; load the stored session (never create one).
+                    ctx.session = self.sessions.get_or_create(ctx.session_key)
                 if ctx.session is None:
                     raise RuntimeError("required session is not active")
             else:
@@ -4103,30 +4109,37 @@ class AgentLoop:
         after a restart) must not be dropped because the bounded session
         cache evicted its session meanwhile (MIT-2406). A deleted session has
         no file, and a transient one lives only in the cache, so both keep
-        their old answer.
+        their old answer. Reads only the record header.
         """
         if self.sessions.get_cached(key) is not None:
             return True
         try:
-            return self.sessions.read_session_snapshot(key) is not None
+            return self.sessions.read_session_metadata(key) is not None
         except Exception:
             return False
 
     def _held_redelivery(self, msg: InboundMessage) -> str | None:
-        """Whether the session already holds ``msg``; ``open`` or ``finished``.
+        """For a start-up inbox redelivery: ``open``, ``terminal`` or ``None``.
 
         MIT-2406: the chat inbox keeps a receipt open until its message is
-        finished and redelivers every open receipt at start-up. Read from the
-        stored session (so a session write lost to a crash makes the
-        redelivery real input again), the message is held when:
+        finished and its start-up sweep republishes every open receipt,
+        stamped ``INBOUND_META_INBOX_REDELIVERY``. Only stamped messages are
+        checked; live input never is. The session holds the message when it
+        names the receipt explicitly:
 
-        * a journaled follow-up has its receipt (``open``; the journal
-          requeues it), unless ``msg`` is that journal copy;
-        * the pending turn or an unresolved recovery record has it (``open``;
-          recovery decides what happens to it);
-        * a stored user row or a resolved recovery record has it
-          (``finished``).
+        * ``open`` (the session still owes it; the receipt stays open): the
+          pending-turn record, an unresolved recovery record, or a journaled
+          follow-up other than this message's own journal copy;
+        * ``terminal`` (finished; the receipt is closed once durable): a
+          resolved recovery record, or the bounded list of receipts whose
+          turns completed normally.
+
+        Anything else, including a turn that ended with an error, is not
+        held: the redelivery is processed as input, as before. Read from the
+        stored session, so a write lost to a crash makes it real input again.
         """
+        if msg.metadata.get(INBOUND_META_INBOX_REDELIVERY) is not True:
+            return None
         receipt = inbound_receipt(msg)
         if receipt is None:
             return None
@@ -4139,47 +4152,55 @@ class AgentLoop:
             return None
         if session is None:
             return None
-        metadata = session.metadata
-        own_followup_id = msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
-        for followup in pending_followups(session):
-            if (
-                inbound_receipt(followup) == receipt
-                and followup.metadata.get(PENDING_FOLLOWUP_ID_KEY) != own_followup_id
-            ):
-                return "open"
-        if metadata.get(self._PENDING_USER_TURN_KEY) is True and receipt in receipts_from(
-            metadata.get(PENDING_USER_TURN_SOURCES_KEY)
-        ):
-            return "open"
-        status, receipts = recovery_receipts(metadata)
-        if receipt in receipts:
-            return "finished" if status == "recovered" else "open"
-        for message in reversed(session.messages):
-            if message.get("role") == "user" and receipt in receipts_from(
-                message.get(INBOUND_SOURCES_HISTORY_META)
-            ):
-                return "finished"
-        return None
+        return receipt_holder(
+            session,
+            receipt,
+            own_followup_id=msg.metadata.get(PENDING_FOLLOWUP_ID_KEY),
+        )
 
     async def _drop_held_redelivery(self, msg: InboundMessage) -> bool:
-        """Drop ``msg`` when the session already holds it (MIT-2406).
+        """Drop a start-up redelivery the session already holds (MIT-2406).
 
-        No supersede, no new turn, no second row. The receipt is closed only
-        when the held message is finished; one the session still owes
-        (pending turn, unresolved recovery, journal) keeps its receipt open
-        until that owner finishes it.
+        No supersede, no new turn, no second row. A held message the session
+        still owes keeps its receipt open until that owner finishes it; a
+        finished one has its receipt closed in the background, once the
+        session state that says so is durable.
         """
         held = self._held_redelivery(msg)
         if held is None:
             return False
-        logger.info(
-            "Dropped a redelivery the session already holds ({}) for {}",
-            held,
-            self._effective_session_key(msg),
-        )
-        if held == "finished":
-            await self._mark_chat_message_processed(msg)
+        key = self._effective_session_key(msg)
+        logger.info("Dropped a start-up redelivery the session holds ({}) for {}", held, key)
+        if held == "terminal":
+            self.schedule_background(self._close_terminal_receipt(msg, key))
         return True
+
+    async def _close_terminal_receipt(self, msg: InboundMessage, key: str) -> None:
+        """Close a finished message's receipt after its session state is durable.
+
+        Under the session lock, so a turn still committing that state finishes
+        its save first; then the session is saved with fsync off the event
+        loop, and only after that save returns is the receipt closed.
+        """
+        receipt = inbound_receipt(msg)
+        if receipt is None:
+            return
+        async with self._get_session_lock(key):
+            try:
+                session = self.sessions.get_cached(key)
+                if session is None and self.sessions.read_session_metadata(key) is not None:
+                    session = self.sessions.get_or_create(key)
+                if session is None or receipt_holder(session, receipt) != "terminal":
+                    return
+                await asyncio.to_thread(self.sessions.save, session, fsync=True)
+            except Exception as exc:
+                logger.warning(
+                    "Could not make {} durable before closing a receipt: {}",
+                    key,
+                    type(exc).__name__,
+                )
+                return
+        await self._mark_chat_message_processed(msg)
 
     def _answer_already_consumed(self, msg: InboundMessage) -> bool:
         """Whether ``msg`` is a redelivery of a message already stored as an answer.
@@ -4380,11 +4401,27 @@ class AgentLoop:
         ctx.delivery.record_latency(ctx.turn_latency_ms)
         self._clear_pending_user_turn(session)
         self._clear_runtime_checkpoint(session)
+        # MIT-2406: the turn completed normally. Its inbox receipts join the
+        # bounded finished list in this same save, which is fsynced: the
+        # caller closes the receipts only after it returns.
+        finished = [
+            receipt
+            for inbound in (ctx.msg, *ctx.injected_messages)
+            if (receipt := inbound_receipt(inbound)) is not None
+        ]
+        # A slice that queued its continuation has not finished the request:
+        # the last slice records it.
+        if (
+            finished
+            and not ctx.ephemeral
+            and not turn_continuation.internal_continuation_pending(ctx.msg.metadata)
+        ):
+            remember_finished_receipts(session.metadata, finished)
         # The save feeds the recall indexer, which embeds this turn's new
         # windows (bounded ONNX inference) under the index lock. Model
         # inference must never run on the event-loop thread (MIT-1442), so
         # the whole save — file write plus indexing — runs on a worker thread.
-        await asyncio.to_thread(self.sessions.save, session)
+        await asyncio.to_thread(self.sessions.save, session, fsync=bool(finished))
         if not ctx.ephemeral:
             await self.runtime_event_publisher.session_turn_persisted(
                 ctx.msg,
@@ -4538,13 +4575,7 @@ class AgentLoop:
         last_assistant_idx: int | None = None
         saved_followup_ids: set[str] = set()
         persisted: list[dict[str, Any]] = []
-        # MIT-2406: the inbox receipt of each journaled follow-up, so the row
-        # that commits it says which inbound messages it holds.
-        journal_receipts = {
-            cast(str, followup.metadata[PENDING_FOLLOWUP_ID_KEY]): receipt
-            for followup in pending_followups(session)
-            if (receipt := inbound_receipt(followup)) is not None
-        }
+
         checkpoint_boundary = self._validated_checkpoint_boundary(
             summary_checkpoint,
             skip=skip,
@@ -4653,13 +4684,6 @@ class AgentLoop:
                     entry["content"] = filtered
                 if isinstance(runtime_context_meta, dict):
                     entry[RUNTIME_CONTEXT_HISTORY_META] = runtime_context_meta
-                sources = receipts_from([
-                    journal_receipts[followup_id]
-                    for followup_id in followup_ids
-                    if followup_id in journal_receipts
-                ])
-                if sources:
-                    entry[INBOUND_SOURCES_HISTORY_META] = sources
             entry.setdefault("timestamp", datetime.now().isoformat())
             session.messages.append(entry)
             persisted.append(entry)

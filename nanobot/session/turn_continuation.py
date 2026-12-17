@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Mapping, MutableMapping
 
 from loguru import logger
 
+from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY
 from nanobot.session.goal_state import (
     goal_state_runtime_lines,
     sustained_goal_active,
@@ -78,6 +79,8 @@ _GOAL_CONTINUATION_ROUNDS_KEY = "_sustained_goal_continuation_rounds"
 _MAX_GOAL_CONTINUATION_ROUNDS = 12
 _STRIPPED_INBOUND_META_KEYS = {
     INTERNAL_CONTINUATION_PENDING_META,
+    # MIT-2406: a continuation is never a start-up inbox redelivery.
+    INBOUND_META_INBOX_REDELIVERY,
     "goal_requested",
     "original_command",
 }

@@ -14,6 +14,7 @@ import hashlib
 import json
 import mimetypes
 import re
+import sqlite3
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
@@ -1902,10 +1903,17 @@ class GatewayHTTPHandler:
                 elif self.cron_service is not None:
                     self.cron_service.remove_job(job.id)
         try:
+            # MIT-2406: retire the chat's open inbox receipts before its
+            # session goes, or the next start would republish a parked
+            # request and recreate the deleted conversation.
+            if chat_id is not None:
+                from nanobot.channels.websocket.chat_inbox import ChatInboxStore
+
+                ChatInboxStore(self.session_manager.workspace).close_chat(chat_id)
             draft_deleted = self.workspaces.discard_draft_scope(decoded_key)
             session_deleted = self.session_manager.delete_session(decoded_key)
             transcript_deleted = delete_webui_thread(decoded_key)
-        except OSError:
+        except (OSError, sqlite3.Error):
             self._log.exception("Could not completely delete conversation {}", decoded_key)
             return _http_error(500, "Could not completely delete conversation; retry")
         return _http_json_response(

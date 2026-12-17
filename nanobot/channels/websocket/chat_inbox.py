@@ -100,6 +100,25 @@ class ChatInboxStore:
             client_message_id,
         )
 
+    def close_chat(self, chat_id: str) -> int:
+        """Mark every open receipt of *chat_id* processed; return how many.
+
+        MIT-2406: deleting a conversation retires its receipts first, so the
+        next start-up sweep cannot republish a request of a deleted chat and
+        recreate it. Synchronous (``synchronous=FULL``): durable on return.
+        """
+        now = time.time_ns()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE chat_inbox
+                SET state = 'processed', updated_at_ns = ?
+                WHERE chat_id = ? AND state != 'processed'
+                """,
+                (now, chat_id),
+            )
+            return cursor.rowcount
+
     async def recoverable(self) -> list[ChatInboxRecord]:
         return await asyncio.to_thread(self._recoverable)
 
