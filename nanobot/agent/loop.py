@@ -185,6 +185,7 @@ from nanobot.utils.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
 )
 from nanobot.webui.metadata import WEBSOCKET_TURN_OWNER_METADATA_KEY, WEBUI_TURN_METADATA_KEY
+from nanobot.webui.session_identity import webui_session_key
 from nanobot.work.context import reset_work_context, set_work_context
 from nanobot.work.store import WorkStore
 
@@ -1263,7 +1264,7 @@ class AgentLoop:
         if (
             ctx.kind is not TurnKind.USER
             or msg.channel != "websocket"
-            or ctx.session_key != f"websocket:{msg.chat_id}"
+            or ctx.session_key != webui_session_key(msg.chat_id)
             or msg.sender_id in {"cron", "subagent"}
             or automation_history_overrides(metadata)[1]
             or work_task_id(metadata) is not None
