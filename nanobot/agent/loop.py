@@ -2403,6 +2403,11 @@ class AgentLoop:
                     if isinstance(metadata_value, dict)
                     else {}
                 )
+                # MIT-1827 join barrier: every pending message (subagent
+                # results too) joins only under the running turn's authority;
+                # otherwise it waits for its own turn and its own admission.
+                if not self._joins_running_turn(metadata, session, request_ctx.authority):
+                    return None
                 if pending_msg.is_user_input:
                     scope = self.workspace_scopes.for_turn(
                         channel=pending_msg.channel,
@@ -2425,8 +2430,8 @@ class AgentLoop:
                         sender_id=pending_msg.sender_id,
                         turn_id=request_ctx.turn_id,
                         workspace=scope.project_path,
-                        # MIT-1827: a joined message runs under the running
-                        # turn's authority (step 4 adds the join barrier).
+                        # MIT-1827: equal to this message's own authority,
+                        # or the join barrier above held it back.
                         authority=request_ctx.authority,
                     )
                     blocks = await self._resolve_runtime_context_for_request(
@@ -3964,6 +3969,30 @@ class AgentLoop:
             logger.warning("Command authority refused for {}: {}", key, exc)
             return DENY_ALL, exc
         return authority, None
+
+    def _joins_running_turn(
+        self,
+        metadata: dict[str, Any],
+        session: Session | None,
+        running: TurnAuthority,
+    ) -> bool:
+        """The join barrier (MIT-1827 step 4): only an equal authority joins.
+
+        A pending message's own authority is what admission would give it:
+        the session's stored value, brought up to date with its file, and the
+        message's grant (or the legacy ``read_only`` key). Only when that
+        equals the running turn's authority does the message join; otherwise
+        it waits in FIFO order for its own turn, whose admission resolves and
+        stores it. A message whose authority refuses waits too, and its own
+        turn delivers the refusal. Writes nothing. With nothing stored and no
+        grant this is one ``stat`` and no read or loader call.
+        """
+        stored = self._stored_turn_authority(session) if session is not None else ABSENT
+        try:
+            joined = self._resolve_turn_authority(stored, metadata)
+        except AuthorityRefused:
+            return False
+        return joined == running
 
     def _store_turn_authority(self, ctx: TurnContext, value: dict[str, Any]) -> None:
         """Write the admitted authority durably before any model request.

@@ -70,10 +70,18 @@ class _Model:
     def __init__(self, steps: list[Any]) -> None:
         self.steps = list(steps)
         self.requests: list[list[dict[str, Any]]] = []
+        self.offered: list[set[str]] = []
         self.holding = asyncio.Event()
 
     async def chat(self, **kwargs: Any) -> LLMResponse:
         self.requests.append([dict(m) for m in kwargs.get("messages") or []])
+        self.offered.append(
+            {
+                schema["function"]["name"]
+                for schema in kwargs.get("tools") or []
+                if isinstance(schema, dict) and isinstance(schema.get("function"), dict)
+            }
+        )
         step = self.steps.pop(0) if self.steps else LLMResponse(content="extra", finish_reason="stop")
         if step == HOLD:
             self.holding.set()
@@ -1760,3 +1768,115 @@ async def test_a_refused_journaled_follow_up_is_acknowledged_and_not_replayed(
         assert second.outbound_texts() == []
     finally:
         await second.stop()
+
+
+# -- MIT-1827 step 4: the join barrier across a restart -----------------------
+
+READ_ONLY_AUTHORITY = {
+    "v": 1,
+    "skill": None,
+    "tools": None,
+    "read_only": True,
+    "origin_task_id": None,
+}
+
+
+def _internal_read_only_message(content: str) -> InboundMessage:
+    """What the Work hub sends: the legacy ``read_only`` grant, on the bus directly."""
+    return InboundMessage(
+        channel="websocket",
+        sender_id="work-hub",
+        chat_id=CHAT_ID,
+        content=content,
+        metadata={"read_only": True},
+        session_key_override=SESSION_KEY,
+    )
+
+
+async def _wait_until_queued(process: _Process) -> None:
+    await _wait_for(
+        lambda: (
+            (queue := process.loop._pending_queues.get(SESSION_KEY)) is not None  # pyright: ignore[reportPrivateUsage]
+            and queue.qsize() > 0
+        ),
+        "the message to wait behind the running turn",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_message_held_by_the_barrier_is_still_scoped_after_a_restart(
+    tmp_path: Path,
+) -> None:
+    """Held behind an unscoped turn (journaled), killed, replayed: still scoped."""
+    gate = asyncio.Event()
+    connector = _Connector()
+    connector.hang = False
+    first_model = _Model([HOLD, HOLD])
+    old = _Process(tmp_path, first_model, connector)
+    first_model.steps[0] = (gate, _tool_step("call-1", old.tool))
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await asyncio.wait_for(first_model.holding.wait(), timeout=10)
+    assert old.tool.name in first_model.offered[0]
+    await old.bus.publish_inbound(_internal_read_only_message("question B"))
+    await _wait_until_queued(old)
+    gate.set()
+    await _wait_for(lambda: len(first_model.requests) == 2, "A's second request")
+    # The barrier held B: A's next request, unscoped, does not carry it.
+    assert first_model.user_texts()[1] == ["question A"]
+    old.sessions.invalidate(SESSION_KEY)
+    journal = old.sessions.get_or_create(SESSION_KEY).metadata.get(PENDING_FOLLOWUPS_KEY)
+    assert [(e["content"], e["metadata"].get("read_only")) for e in journal] == [
+        ("question B", True)
+    ]
+
+    model = _Model([LLMResponse(content="Answer B.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert [texts[-1] for texts in model.user_texts()] == ["question B"]
+        assert old.tool.name not in model.offered[0]
+        assert _stored_authority(new) == READ_ONLY_AUTHORITY
+        assert PENDING_FOLLOWUPS_KEY not in new.sessions.get_or_create(SESSION_KEY).metadata
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_a_joined_follow_up_replayed_after_a_restart_keeps_the_sessions_authority(
+    tmp_path: Path,
+) -> None:
+    """Joined into a scoped turn, killed before that turn saved, replayed on its own."""
+    gate = asyncio.Event()
+    connector = _Connector()
+    first_model = _Model([HOLD, HOLD])
+    old = _Process(tmp_path, first_model, connector)
+    first_model.steps[0] = (gate, _tool_step("call-1", old.tool))
+    session = old.sessions.get_or_create(SESSION_KEY)
+    session.metadata[TURN_AUTHORITY_KEY] = dict(READ_ONLY_AUTHORITY)
+    old.sessions.save(session, fsync=True)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await asyncio.wait_for(first_model.holding.wait(), timeout=10)
+    assert await old.send("question B", "cm-b") == "accepted"
+    await _wait_until_queued(old)
+    gate.set()
+    await _wait_for(lambda: len(first_model.requests) == 2, "B to join A's next request")
+    # B joined A (same authority): it is in A's second request, read-only.
+    assert first_model.user_texts()[1][-1] == "question B"
+    assert old.tool.name not in first_model.offered[1]
+    assert connector.effects == {}
+
+    model = _Model([LLMResponse(content="Answer B.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert [texts[-1] for texts in model.user_texts()] == ["question B"]
+        assert old.tool.name not in model.offered[0]
+        assert _stored_authority(new) == READ_ONLY_AUTHORITY
+    finally:
+        await new.stop()
+        await _reap(old)
