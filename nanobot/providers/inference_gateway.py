@@ -163,10 +163,24 @@ class PromptTooLong:
     prompt_tokens: int | None = None
 
 
-def _token_count(value: object) -> int | None:
+MAX_TOKEN_COUNT = 10_000_000
+"""Largest token count read from the gateway. No model's prompt comes near
+it, so anything larger is a malformed body, not a limit to compute with."""
+
+
+def bounded_token_count(value: object) -> int | None:
+    """A positive token count up to ``MAX_TOKEN_COUNT``, else None."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if value > 0 else None
+    return value if 0 < value <= MAX_TOKEN_COUNT else None
+
+
+def with_prompt_margin(tokens: int) -> int:
+    """``tokens`` less a 10% margin, in integer arithmetic (at least 1)."""
+    return max(1, tokens * 9 // 10)
+
+
+_token_count = bounded_token_count
 
 
 def parse_prompt_too_long(payload: object) -> PromptTooLong | None:

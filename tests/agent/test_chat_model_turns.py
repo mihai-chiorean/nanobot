@@ -121,10 +121,10 @@ async def test_a_chosen_model_is_used(tmp_path: Path) -> None:
         (True, "fast", "high"),
         (False, "auto", "none"),
         (False, "think", "none"),
-        # No preference: the model's own default (no effort, so no flag)...
-        (None, "auto", None),
+        # No preference: the turn's own profile, exactly as without a choice
+        # (``auto`` picks no thinking for a short greeting).
+        (None, "auto", "none"),
         (None, None, None),
-        # ...unless an older client asked for a tier explicitly.
         (None, "think", "high"),
     ],
 )
@@ -170,7 +170,9 @@ async def test_thinking_is_dropped_for_a_model_that_cannot_think(tmp_path: Path)
     await _turn(loop, reasoning_profile="auto")
 
     (call,) = provider.calls
-    assert (call["model"], call["reasoning_effort"]) == ("fast", None)
+    # The stored switch is ignored; the turn keeps its own profile (the
+    # provider then leaves the flag out for a model that cannot think).
+    assert (call["model"], call["reasoning_effort"]) == ("fast", "none")
 
 
 # -- Turns that ignore the choice ----------------------------------------------

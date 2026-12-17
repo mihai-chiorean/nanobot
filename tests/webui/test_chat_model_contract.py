@@ -75,12 +75,19 @@ def _document(generator: str, fixtures: dict[str, Any]) -> str:
     return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def _list_without(model_id: str | None = None, *, no_thinking: str | None = None) -> Any:
+def _list_without(
+    model_id: str | None = None,
+    *,
+    no_thinking: str | None = None,
+    no_tools: str | None = None,
+) -> Any:
     raw = json.loads(json.dumps(GATEWAY_FIXTURES["models.all_online"]["response"]))
     raw["data"] = [entry for entry in raw["data"] if entry["id"] != model_id]
     for entry in raw["data"]:
         if entry["id"] == no_thinking:
             entry["thinking"] = {"supported": False, "default": False}
+        if entry["id"] == no_tools:
+            entry["capabilities"]["tools"] = False
     return lambda request: httpx.Response(200, content=json.dumps(raw).encode())
 
 
@@ -137,6 +144,14 @@ async def _generate_payloads(tmp_path: Path) -> str:
     await scenario("get.model_removed", get_removed)
     await scenario("get.room_chat", get_room)
     await scenario("get.no_model_list", get_no_list)
+
+    async def get_preset(env: Env) -> Any:
+        session = env.sessions.get_or_create(f"websocket:{CHAT}")
+        session.metadata["_nanobot_model_preset"] = "big"
+        env.sessions.save(session)
+        return await _route_entry(env, "GET", CHAT)
+
+    await scenario("get.session_preset", get_preset)
     await scenario(
         "post.set",
         lambda env: post(env, {"chat_id": CHAT, "model": "fast", "thinking": False}),
@@ -156,6 +171,14 @@ async def _generate_payloads(tmp_path: Path) -> str:
     await scenario(
         "post.thinking_unsupported",
         lambda env: post(env, {"chat_id": CHAT, "model": "fast", "thinking": True}, no_thinking),
+    )
+
+    def no_tools(env: Env) -> None:
+        env.gateway.fail = _list_without(no_tools="fast")
+
+    await scenario(
+        "post.model_incompatible",
+        lambda env: post(env, {"chat_id": CHAT, "model": "fast"}, no_tools),
     )
     await scenario(
         "post.room_chat",
@@ -362,10 +385,12 @@ async def test_the_payload_fixture_covers_each_case(tmp_path: Path) -> None:
         "get.model_removed": 200,
         "get.room_chat": 200,
         "get.no_model_list": 200,
+        "get.session_preset": 200,
         "post.set": 200,
         "post.clear": 200,
         "post.unknown_model": 400,
         "post.thinking_unsupported": 400,
+        "post.model_incompatible": 400,
         "post.room_chat": 409,
         "post.models_unavailable": 503,
         "post.invalid_request": 400,
@@ -373,6 +398,8 @@ async def test_the_payload_fixture_covers_each_case(tmp_path: Path) -> None:
     }
     assert fixtures["get.model_removed"]["response"]["effective"]["reason"] == "model_removed"
     assert fixtures["get.room_chat"]["response"]["settable"] is False
+    assert fixtures["get.session_preset"]["response"]["effective"]["reason"] == "session_preset"
+    assert fixtures["post.model_incompatible"]["response"]["error"] == "model_incompatible"
 
 
 async def test_the_frames_fixture_covers_each_case(tmp_path: Path) -> None:

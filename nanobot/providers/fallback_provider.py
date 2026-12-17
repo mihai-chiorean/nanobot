@@ -23,6 +23,8 @@ from nanobot.providers.base import (
     RetryEventCallback,
     RetryStatusCallback,
 )
+from nanobot.providers.gateway_models import find_gateway_models
+from nanobot.providers.request_context import pinned_fallback_route
 
 # Circuit breaker tuned to match OpenAICompatProvider's Responses API breaker.
 _PRIMARY_FAILURE_THRESHOLD = 3
@@ -140,6 +142,10 @@ class FallbackProvider(LLMProvider):
         self._has_fallbacks = bool(fallback_presets)
         self._primary_failures = 0
         self._primary_tripped_at: float | None = None
+        # MIT-2378: behind an inference gateway each chat may pick its own
+        # model, so the primary's circuit is kept per requested model there;
+        # otherwise there is one circuit (the two attributes above).
+        self._model_circuits: dict[str, tuple[int, float | None]] = {}
 
     @property
     def generation(self) -> GenerationSettings:
@@ -194,11 +200,32 @@ class FallbackProvider(LLMProvider):
             events=provider_context.events,
         )
 
-    def _primary_available(self) -> bool:
+    def _circuit_key(self, model: object) -> str | None:
+        """The circuit a request counts against: its model behind a gateway."""
+        if isinstance(model, str) and model and find_gateway_models(self._primary) is not None:
+            return model
+        return None
+
+    def _circuit(self, key: str | None) -> tuple[int, float | None]:
+        if key is None:
+            return self._primary_failures, self._primary_tripped_at
+        return self._model_circuits.get(key, (0, None))
+
+    def _set_circuit(self, key: str | None, failures: int, tripped_at: float | None) -> None:
+        if key is None:
+            self._primary_failures = failures
+            self._primary_tripped_at = tripped_at
+        elif failures == 0 and tripped_at is None:
+            self._model_circuits.pop(key, None)
+        else:
+            self._model_circuits[key] = (failures, tripped_at)
+
+    def _primary_available(self, key: str | None = None) -> bool:
         """Return True if the primary provider is not currently tripped."""
-        if self._primary_tripped_at is None:
+        _failures, tripped_at = self._circuit(key)
+        if tripped_at is None:
             return True
-        if time.monotonic() - self._primary_tripped_at >= _PRIMARY_COOLDOWN_S:
+        if time.monotonic() - tripped_at >= _PRIMARY_COOLDOWN_S:
             # Half-open: allow one probe attempt.
             return True
         return False
@@ -461,7 +488,28 @@ class FallbackProvider(LLMProvider):
         # continuation, so the incoming primary state remains reusable.
         preserve_primary_state = True
 
-        if self._primary_available():
+        pinned = pinned_fallback_route()
+        if pinned is not None:
+            target = next(
+                (preset for preset in self._fallback_presets if preset.model == pinned),
+                None,
+            )
+            candidate = (
+                await self._call_fallback_candidate(call, target, kwargs)
+                if target is not None
+                else None
+            )
+            if candidate is not None:
+                # The trimmed retry after this candidate's prompt_too_long:
+                # it goes to that candidate only.
+                pinned_response, _exception = candidate
+                pinned_response.is_fallback = True
+                if pinned_response.finish_reason != "error":
+                    await self._notify_fallback_model(pinned)
+                return replace(pinned_response, fallback_route=pinned)
+
+        circuit = self._circuit_key(primary_model)
+        if self._primary_available(circuit):
             primary_was_attempted = True
             response, primary_exception = await self._call_provider(
                 call, self._primary, kwargs
@@ -472,8 +520,7 @@ class FallbackProvider(LLMProvider):
                     primary_model, type(primary_exception).__name__,
                 )
             if response.finish_reason != "error":
-                self._primary_failures = 0
-                self._primary_tripped_at = None
+                self._set_circuit(circuit, 0, None)
                 return response
             primary_response = response
             primary_error = (response.content or primary_error)[:120]
@@ -505,13 +552,16 @@ class FallbackProvider(LLMProvider):
                 )
                 return response
 
-            self._primary_failures += 1
-            if self._primary_failures >= _PRIMARY_FAILURE_THRESHOLD:
-                self._primary_tripped_at = time.monotonic()
+            failures, tripped_at = self._circuit(circuit)
+            failures += 1
+            if failures >= _PRIMARY_FAILURE_THRESHOLD:
+                tripped_at = time.monotonic()
                 logger.warning(
                     "Primary model '{}' circuit open after {} consecutive failures",
-                    primary_model, self._primary_failures,
+                    primary_model,
+                    failures,
                 )
+            self._set_circuit(circuit, failures, tripped_at)
         else:
             logger.debug("Primary model '{}' circuit open; skipping", primary_model)
 
@@ -551,47 +601,10 @@ class FallbackProvider(LLMProvider):
                 )
             if on_fallback_attempt is not None:
                 await on_fallback_attempt()
-            try:
-                fallback_provider = self._provider_factory(fallback)
-                fallback_provider.set_llm_call_observer(self._llm_call_observer)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to create provider for fallback '{}': {}", fallback_model, exc
-                )
+            candidate = await self._call_fallback_candidate(call, fallback, kwargs)
+            if candidate is None:
                 continue
-
-            fallback_kwargs = {
-                **kwargs,
-                "model": fallback_model,
-                "max_tokens": fallback.max_tokens,
-                "temperature": fallback.temperature,
-            }
-            provider_context = fallback_kwargs.get("provider_context")
-            if isinstance(provider_context, ProviderCallContext):
-                state = provider_context.conversation_state
-                if state is not None and not fallback_provider.can_resume_conversation_state(
-                    state,
-                    fallback_model,
-                ):
-                    state = None
-                context_window_tokens = (
-                    fallback.context_window_tokens
-                    if fallback_provider.supports_native_compaction(fallback_model)
-                    else None
-                )
-                fallback_kwargs["provider_context"] = ProviderCallContext(
-                    conversation_state=state,
-                    context_window_tokens=context_window_tokens,
-                    session_id=provider_context.session_id,
-                    events=provider_context.events,
-                )
-            if fallback.reasoning_effort is None:
-                fallback_kwargs.pop("reasoning_effort", None)
-            else:
-                fallback_kwargs["reasoning_effort"] = fallback.reasoning_effort
-            fallback_response, fallback_exception = await self._call_provider(
-                call, fallback_provider, fallback_kwargs
-            )
+            fallback_response, fallback_exception = candidate
             fallback_response.is_fallback = True
             if fallback_exception is not None:
                 logger.warning(
@@ -623,6 +636,20 @@ class FallbackProvider(LLMProvider):
                     preserve_provider_state_on_error=preserve_primary_state,
                 )
 
+            if LLMProvider.is_prompt_too_long_response(fallback_response):
+                # The candidate's own prompt limit: the runner trims and
+                # retries on this candidate (pinned by ``fallback_route``);
+                # the next candidate would get the same untrimmed prompt.
+                logger.warning(
+                    "Fallback '{}' refused the prompt as too long; stopping the chain",
+                    fallback_model,
+                )
+                return replace(
+                    fallback_response,
+                    fallback_route=fallback_model,
+                    preserve_provider_state_on_error=preserve_primary_state,
+                )
+
             last_response = fallback_response
             logger.warning(
                 "Fallback '{}' also failed: {}",
@@ -642,12 +669,13 @@ class FallbackProvider(LLMProvider):
             )
         # Primary was skipped and no fallback returned a response. Keep the result
         # transient until the primary circuit is eligible for another probe.
+        _failures, tripped_at = self._circuit(circuit)
         retry_after_s = (
             max(
                 0.1,
-                _PRIMARY_COOLDOWN_S - (time.monotonic() - self._primary_tripped_at),
+                _PRIMARY_COOLDOWN_S - (time.monotonic() - tripped_at),
             )
-            if self._primary_tripped_at is not None
+            if tripped_at is not None
             else None
         )
         return LLMResponse(
@@ -657,6 +685,55 @@ class FallbackProvider(LLMProvider):
             error_retry_after_s=retry_after_s,
             error_should_retry=True,
         )
+
+    async def _call_fallback_candidate(
+        self,
+        call: Callable[[LLMProvider, dict[str, Any]], Awaitable[LLMResponse]],
+        fallback: Any,
+        kwargs: dict[str, Any],
+    ) -> tuple[LLMResponse, Exception | None] | None:
+        """Call one fallback candidate; None when its provider cannot be built."""
+        fallback_model = fallback.model
+        try:
+            fallback_provider = self._provider_factory(fallback)
+            fallback_provider.set_llm_call_observer(self._llm_call_observer)
+        except Exception as exc:
+            logger.warning("Failed to create provider for fallback '{}': {}", fallback_model, exc)
+            return None
+
+        fallback_kwargs = {
+            **kwargs,
+            "model": fallback_model,
+            "max_tokens": fallback.max_tokens,
+            "temperature": fallback.temperature,
+        }
+        provider_context = fallback_kwargs.get("provider_context")
+        if isinstance(provider_context, ProviderCallContext):
+            state = provider_context.conversation_state
+            if state is not None and not fallback_provider.can_resume_conversation_state(
+                state,
+                fallback_model,
+            ):
+                state = None
+            context_window_tokens = (
+                fallback.context_window_tokens
+                if fallback_provider.supports_native_compaction(fallback_model)
+                else None
+            )
+            fallback_kwargs["provider_context"] = ProviderCallContext(
+                conversation_state=state,
+                context_window_tokens=context_window_tokens,
+                session_id=provider_context.session_id,
+                events=provider_context.events,
+            )
+        if fallback.reasoning_effort is None:
+            fallback_kwargs.pop("reasoning_effort", None)
+        else:
+            fallback_kwargs["reasoning_effort"] = fallback.reasoning_effort
+        fallback_response, fallback_exception = await self._call_provider(
+            call, fallback_provider, fallback_kwargs
+        )
+        return fallback_response, fallback_exception
 
     @staticmethod
     async def _call_provider(

@@ -246,6 +246,7 @@ class TurnDelivery:
         runtime: LLMRuntime,
         *,
         model_note: dict[str, Any] | None = None,
+        auxiliary_runtime: LLMRuntime | None = None,
     ) -> None:
         """Record the immutable runtime and expose it at the lifecycle seam.
 
@@ -258,9 +259,17 @@ class TurnDelivery:
                 self.session_key,
                 runtime,
                 model_note=model_note,
+                auxiliary_runtime=auxiliary_runtime,
             )
             return
-        self.runtime_event_publisher.record_turn_runtime(self.session_key, runtime)
+        if auxiliary_runtime is None:
+            self.runtime_event_publisher.record_turn_runtime(self.session_key, runtime)
+        else:
+            self.runtime_event_publisher.record_turn_runtime(
+                self.session_key,
+                runtime,
+                auxiliary_runtime=auxiliary_runtime,
+            )
 
     def record_latency(self, latency_ms: int | None) -> None:
         self.runtime_event_publisher.record_turn_latency(self.session_key, latency_ms)

@@ -55,12 +55,15 @@ from nanobot.providers.base import (
 )
 from nanobot.providers.conversation_state import ProviderConversationStateController
 from nanobot.providers.inference_gateway import (
+    MAX_TOKEN_COUNT,
     PromptTooLong,
+    bounded_token_count,
     model_unavailable_message,
     prompt_too_long_message,
+    with_prompt_margin,
 )
+from nanobot.providers.request_context import pin_fallback_route
 from nanobot.runtime_release import release_id
-from nanobot.session.chat_model import PROMPT_MARGIN
 from nanobot.session.summary import SessionSummaryCheckpoint
 from nanobot.utils.helpers import (
     build_assistant_message,
@@ -594,8 +597,8 @@ def _gateway_failure_detail(response: LLMResponse) -> dict[str, Any] | None:
     if LLMProvider.is_prompt_too_long_response(response) and too_long is not None:
         return {
             "model": too_long.model,
-            "max_prompt_tokens": too_long.max_prompt_tokens,
-            "prompt_tokens": too_long.prompt_tokens,
+            "max_prompt_tokens": bounded_token_count(too_long.max_prompt_tokens),
+            "prompt_tokens": bounded_token_count(too_long.prompt_tokens),
         }
     return None
 
@@ -872,7 +875,7 @@ class AgentRunner:
             compaction=compaction,
             events=spec.events,
             prompt_cap_tokens=(
-                max(1, int(spec.max_prompt_tokens * PROMPT_MARGIN))
+                with_prompt_margin(min(spec.max_prompt_tokens, MAX_TOKEN_COUNT))
                 if spec.max_prompt_tokens
                 else None
             ),
@@ -1726,7 +1729,8 @@ class AgentRunner:
             not prompt_retry
             and LLMProvider.is_prompt_too_long_response(response)
             and too_long is not None
-            and too_long.max_prompt_tokens is not None
+            # A missing or absurd limit is a malformed refusal: no retry.
+            and bounded_token_count(too_long.max_prompt_tokens) is not None
         ):
             # MIT-2378: the gateway refused the prompt as over the model's
             # limit. Trim this turn's requests to that limit (by our own
@@ -1743,16 +1747,18 @@ class AgentRunner:
                 too_long.max_prompt_tokens,
                 request_state.prompt_cap_tokens,
             )
-            retry_response, retry_usage = await self._request_model(
-                spec,
-                source_messages,
-                hook,
-                context,
-                request_state=request_state,
-                malformed_retry=malformed_retry,
-                transcript=transcript,
-                prompt_retry=True,
-            )
+            # A fallback candidate's refusal is retried on that candidate.
+            with pin_fallback_route(response.fallback_route):
+                retry_response, retry_usage = await self._request_model(
+                    spec,
+                    source_messages,
+                    hook,
+                    context,
+                    request_state=request_state,
+                    malformed_retry=malformed_retry,
+                    transcript=transcript,
+                    prompt_retry=True,
+                )
             return retry_response, round_usage + retry_usage
         # chat_stream_with_retry may recover internally, so only fail unfinished
         # hosted calls after the provider returns its final error response.
@@ -1785,6 +1791,8 @@ class AgentRunner:
                 request_state=request_state,
                 malformed_retry=True,
                 transcript=None,
+                # A trimmed retry already spent in this request stays spent.
+                prompt_retry=prompt_retry,
             )
             return retry_response, round_usage + retry_usage
         if (
@@ -1826,18 +1834,19 @@ class AgentRunner:
         request, the limit is scaled down by the same ratio, then a margin is
         kept for the remaining difference between the two tokenizers.
         """
-        limit = refusal.max_prompt_tokens or 1
-        target = limit * PROMPT_MARGIN
-        if refusal.prompt_tokens:
+        limit = min(refusal.max_prompt_tokens or 1, MAX_TOKEN_COUNT)
+        target = with_prompt_margin(limit)
+        backend = refusal.prompt_tokens
+        if backend:
             ours, _source = estimate_prompt_tokens_chain(
                 spec.runtime.provider,
                 spec.runtime.model,
                 refused_messages,
                 tool_definitions,
             )
-            if 0 < ours < refusal.prompt_tokens:
-                target = target * ours / refusal.prompt_tokens
-        return max(1, int(target))
+            if 0 < ours < backend:
+                target = target * ours // backend
+        return max(1, target)
 
     @staticmethod
     def _drop_malformed_tool_calls(

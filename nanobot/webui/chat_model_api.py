@@ -11,20 +11,23 @@ methods answer with the chat's stored choice and what its next turn will use::
       "effective": {
         "model": "<id the next turn sends>" | null,
         "thinking": true | false | null,
-        "reason": null | "default" | "model_removed" | "room_chat"
+        "reason": null | "default" | "session_preset" | "model_removed" | "room_chat"
       },
       "settable": true | false
     }
 
 ``effective.thinking`` is whether the model will think, when the list says
 (null when unknown). ``settable`` is false for a shared-room chat, which
-always runs on the default.
+always runs on the default. ``session_preset``: the chat has its own model
+preset and no chosen model, so it keeps the preset (``effective.model`` is
+null here; the preset names the model).
 
 ``POST`` takes ``{"chat_id": ..., "model": <id> | null, "thinking": <bool> | null}``.
 A null clears that part of the choice; a missing key leaves it as it is.
 Errors are JSON ``{"error": "<code>", "message": "<sentence>"}``:
 400 ``invalid_request``, 400 ``unknown_model``, 400 ``thinking_unsupported``,
-404 ``chat_not_found``, 409 ``room_chat`` and 503 ``models_unavailable`` (a
+400 ``model_incompatible`` (the list says the model cannot take tool
+definitions, which every agent turn sends), 404 ``chat_not_found``, 409 ``room_chat`` and 503 ``models_unavailable`` (a
 choice was sent but no model list was ever fetched, so it cannot be checked).
 """
 
@@ -35,6 +38,7 @@ from typing import Any, cast
 
 from nanobot.providers.gateway_models import default_model_id
 from nanobot.session.chat_model import (
+    REASON_DEFAULT,
     ChatModelChoice,
     Scope,
     find_entry,
@@ -46,7 +50,16 @@ CHAT_MODEL_PATH = "/api/webui/chat-model"
 MAX_BODY_BYTES = 4096
 MODEL_ID_MAX_BYTES = 128
 
+REASON_SESSION_PRESET = "session_preset"
+
 _UNSET = object()
+
+
+def _tools_supported(entry: Mapping[str, Any]) -> bool:
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, Mapping):
+        return True
+    return cast(Mapping[str, Any], capabilities).get("tools") is not False
 
 
 class ChatModelError(Exception):
@@ -69,14 +82,19 @@ def chat_model_payload(
     *,
     configured_model: str | None,
     room: bool,
+    model_preset: str | None = None,
 ) -> dict[str, Any]:
     """The route's answer for one chat (both methods)."""
     resolution = resolve_chat_model(
         choice,
         models,
-        configured_model=configured_model,
+        configured_model=None if model_preset else configured_model,
         scope=Scope.ROOM if room else Scope.INTERACTIVE,
+        keep_configured=model_preset is not None,
     )
+    reason = resolution.reason
+    if model_preset is not None and reason == REASON_DEFAULT:
+        reason = REASON_SESSION_PRESET
     return {
         "chat_id": chat_id,
         "model": choice.model if choice is not None else None,
@@ -84,7 +102,7 @@ def chat_model_payload(
         "effective": {
             "model": resolution.model,
             "thinking": resolution.effective_thinking,
-            "reason": resolution.reason,
+            "reason": reason,
         },
         "settable": not room,
     }
@@ -154,6 +172,12 @@ def apply_choice(
         entry = find_entry(listed, cast(str, model))
         if entry is None:
             raise ChatModelError(400, "unknown_model", "That model is not in the model list.")
+        if not _tools_supported(entry):
+            raise ChatModelError(
+                400,
+                "model_incompatible",
+                "This model cannot use tools, which every chat turn needs.",
+            )
         new_model = cast(str, entry["id"])
     target_id = new_model or default_model_id(listed)
     target = find_entry(listed, target_id) if listed and target_id else None

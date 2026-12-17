@@ -43,6 +43,7 @@ from nanobot.session.manager import (
     _PUBLISHED_PROVENANCE_KEY,  # pyright: ignore[reportPrivateUsage]
     SessionManager,
 )
+from nanobot.session.model_selection import model_preset_from_metadata
 from nanobot.session.recovery import RecoveryActionError
 from nanobot.session.session_handles import (
     SessionHandleResolver,
@@ -355,6 +356,17 @@ def _request_query(request: WsRequest) -> dict[str, list[str]]:
             text = str(value)
         query[key] = [text]
     return query
+
+
+def _is_room_chat(metadata: Mapping[str, Any]) -> bool:
+    return metadata.get("shared_room") is True
+
+
+def _session_model_preset(metadata: Mapping[str, Any]) -> str | None:
+    try:
+        return model_preset_from_metadata(metadata)
+    except ValueError:
+        return None
 
 
 def _default_model_name_from_config(config_path: Path | None = None) -> str | None:
@@ -780,8 +792,7 @@ class GatewayHTTPHandler:
                 raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
             metadata = record.get("metadata")
             metadata = metadata if isinstance(metadata, dict) else {}
-            room = metadata.get("shared_room") is True
-            if method == "POST" and room:
+            if method == "POST" and _is_room_chat(metadata):
                 raise ChatModelError(
                     409,
                     "room_chat",
@@ -792,23 +803,36 @@ class GatewayHTTPHandler:
             except Exception as exc:  # the client never raises; belt and braces
                 self._log.warning("chat model route: {}", type(exc).__name__)
                 result = client.snapshot()
-            choice = chat_model_from_metadata(metadata)
             if method == "POST":
-                choice = apply_choice(choice, model, thinking, result.models)
-                if not self.session_manager.update_session_metadata(
-                    key,
-                    {CHAT_MODEL_METADATA_KEY: chat_model_metadata_value(choice)},
-                    fsync=True,
-                ):
+                # The catalog fetch above is the only await. The change is
+                # applied to the metadata as stored now, under the session
+                # file lock, so a concurrent POST or turn save is merged with
+                # it rather than overwritten (and vice versa).
+                def merge(current: dict[str, Any]) -> dict[str, Any]:
+                    if _is_room_chat(current):
+                        raise ChatModelError(
+                            409,
+                            "room_chat",
+                            "A shared room always uses the default model.",
+                        )
+                    new = apply_choice(
+                        chat_model_from_metadata(current), model, thinking, result.models
+                    )
+                    return {CHAT_MODEL_METADATA_KEY: chat_model_metadata_value(new)}
+
+                merged = self.session_manager.merge_session_metadata(key, merge, fsync=True)
+                if merged is None:
                     raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
-                choice = None if choice.empty else choice
+                metadata = merged
+            choice = chat_model_from_metadata(metadata)
             configured = self.runtime_model_name() if self.runtime_model_name else None
             payload = chat_model_payload(
                 chat_id,
                 choice,
                 result.models,
                 configured_model=configured,
-                room=room,
+                room=_is_room_chat(metadata),
+                model_preset=_session_model_preset(metadata),
             )
         except ChatModelError as exc:
             return _http_json_response(exc.body(), status=exc.status)

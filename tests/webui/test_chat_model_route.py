@@ -335,3 +335,87 @@ async def test_app_client_token_is_accepted(env: Env) -> None:
 async def test_other_methods_are_405(env: Env, method: str) -> None:
     response = await call(env, method=method)
     assert response.status_code == 405
+
+
+# -- Review fixes: lost updates and capabilities ----------------------------------------------
+
+
+async def test_two_partial_posts_across_the_catalog_fetch_both_land(env: Env) -> None:
+    import asyncio
+
+    await set_choice(env, model="code", thinking=True)
+    assert env.client is not None
+    original_get = env.client.get
+
+    async def slow_get() -> Any:
+        # Both requests reach the fetch before either one writes.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return await original_get()
+
+    env.client.get = slow_get  # type: ignore[method-assign]
+
+    first, second = await asyncio.gather(
+        set_choice(env, model="fast"),
+        set_choice(env, thinking=False),
+    )
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert stored_choice(env) == {"model": "fast", "thinking": False}
+    session = env.sessions.get_or_create(f"websocket:{CHAT}")
+    assert session.metadata[CHAT_MODEL_METADATA_KEY] == {"model": "fast", "thinking": False}
+
+
+async def test_a_save_racing_the_metadata_write_cannot_undo_it(env: Env) -> None:
+    import threading
+
+    session = env.sessions.get_or_create(f"websocket:{CHAT}")
+    store = env.sessions._store
+    original = store.update_metadata
+    racers: list[threading.Thread] = []
+
+    def update_then_race(*args: Any, **kwargs: Any) -> bool:
+        written = original(*args, **kwargs)
+        # A turn saves its cached session from a worker thread right now.
+        racer = threading.Thread(target=env.sessions.save, args=(session,))
+        racer.start()
+        racer.join(timeout=0.5)
+        racers.append(racer)
+        return written
+
+    store.update_metadata = update_then_race  # type: ignore[method-assign]
+    response = await set_choice(env, model="fast", thinking=False)
+    store.update_metadata = original  # type: ignore[method-assign]
+    for racer in racers:
+        racer.join()
+
+    assert response.status_code == 200
+    assert stored_choice(env) == {"model": "fast", "thinking": False}
+
+
+def _with_capabilities(model_id: str, **capabilities: Any) -> Any:
+    raw = json.loads(json.dumps(GATEWAY_FIXTURES["models.all_online"]["response"]))
+    for entry in raw["data"]:
+        if entry["id"] == model_id:
+            entry["capabilities"].update(capabilities)
+    return lambda request: httpx.Response(200, content=json.dumps(raw).encode())
+
+
+async def test_a_model_without_tools_is_refused(env: Env) -> None:
+    env.gateway.fail = _with_capabilities("fast", tools=False)
+
+    response = await set_choice(env, model="fast")
+
+    assert response.status_code == 400
+    body = response_json(response)
+    assert body["error"] == "model_incompatible"
+    assert body["message"]
+    assert stored_choice(env) == "absent"
+
+
+async def test_a_model_without_images_can_be_chosen(env: Env) -> None:
+    env.gateway.fail = _with_capabilities("fast", images=False)
+
+    response = await set_choice(env, model="fast")
+
+    assert response.status_code == 200

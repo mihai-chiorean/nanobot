@@ -17,7 +17,8 @@ the model one turn runs on; the turn (``nanobot.agent.chat_model``) and the
 ``/api/webui/chat-model`` route both use it, so they always agree:
 
 * The default is the entry the gateway marks ``default`` in its list. With no
-  usable list, it is the configured model.
+  usable list, it is the configured model. A session with its own model
+  preset keeps that preset as its default.
 * A chat's choice applies to the owner's interactive chat turns only
   (``Scope.INTERACTIVE``). Shared-room chats (``Scope.ROOM``) and scheduled,
   Work and other background turns (``Scope.OTHER``) run on the default.
@@ -35,6 +36,7 @@ from enum import Enum
 from typing import Any, cast
 
 from nanobot.providers.gateway_models import default_model_id
+from nanobot.providers.inference_gateway import bounded_token_count
 
 CHAT_MODEL_METADATA_KEY = "_ziggy_chat_model"
 """Reserved session-metadata key (next to ``_nanobot_model_preset``)."""
@@ -86,10 +88,6 @@ def chat_model_metadata_value(choice: ChatModelChoice | None) -> dict[str, Any] 
         return None
     return {"model": choice.model, "thinking": choice.thinking}
 
-
-PROMPT_MARGIN = 0.9
-"""Share of a model's ``max_prompt_tokens`` the runtime aims for: its token
-estimate is not the backend's tokenizer, so it keeps about 10% in hand."""
 
 REASON_DEFAULT = "default"
 REASON_MODEL_REMOVED = "model_removed"
@@ -143,10 +141,7 @@ def max_prompt_tokens(entry: Mapping[str, Any] | None) -> int | None:
     capabilities = entry.get("capabilities")
     if not isinstance(capabilities, Mapping):
         return None
-    value = cast(Mapping[str, Any], capabilities).get("max_prompt_tokens")
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        return None
-    return value
+    return bounded_token_count(cast(Mapping[str, Any], capabilities).get("max_prompt_tokens"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,10 +190,16 @@ def resolve_chat_model(
     *,
     configured_model: str | None,
     scope: Scope,
+    keep_configured: bool = False,
 ) -> ChatModelResolution:
-    """Resolve one turn's model. ``models`` is the cached list (empty or None: none)."""
+    """Resolve one turn's model. ``models`` is the cached list (empty or None: none).
+
+    ``keep_configured`` makes ``configured_model`` the default even when the
+    list names one: a session with its own model preset keeps that preset
+    unless the chat chose a model.
+    """
     listed = _entries(models)
-    default_id = default_model_id(listed) if listed else None
+    default_id = default_model_id(listed) if listed and not keep_configured else None
     default = default_id or configured_model
 
     def _on_default(reason: str, requested: str | None = None) -> ChatModelResolution:

@@ -616,6 +616,10 @@ class LLMResponse:
     # Inference gateway deployments only: details of a ``prompt_too_long``
     # refusal (error_kind == "prompt_too_long", HTTP 413).
     prompt_too_long: PromptTooLong | None = field(default=None, repr=False)
+    # The fallback candidate (its configured model) that produced this
+    # response, when a FallbackProvider used one; a trimmed retry after a
+    # candidate's ``prompt_too_long`` is pinned to it.
+    fallback_route: str | None = field(default=None, repr=False)
 
     @property
     def has_tool_calls(self) -> bool:

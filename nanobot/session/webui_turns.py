@@ -1005,7 +1005,7 @@ class WebuiTurnCoordinator:
         )
 
     def _schedule_title_update_from_event(self, event: TurnCompleted) -> None:
-        title_context = _validated_llm_runtime(event.runtime)
+        title_context = _validated_llm_runtime(event.auxiliary_runtime or event.runtime)
         if (
             event.context.channel != "websocket"
             or not _titleable(

@@ -48,6 +48,8 @@ from typing import Any, Literal, cast
 import httpx
 from loguru import logger
 
+from nanobot.providers.inference_gateway import bounded_token_count
+
 CACHE_TTL_S = 10.0
 """How long one gateway answer (or failure) is reused before asking again."""
 
@@ -138,9 +140,7 @@ def _bool(value: object) -> bool:
 
 
 def _positive_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 0 < value < 2**53 else None
+    return bounded_token_count(value)
 
 
 def _timestamp(value: object) -> str | None:

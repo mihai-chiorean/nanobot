@@ -109,6 +109,24 @@
       },
       "status": 200
     },
+    "get.session_preset": {
+      "request": {
+        "method": "GET",
+        "path": "/api/webui/chat-model?chat_id=chat_owner_1"
+      },
+      "response": {
+        "chat_id": "chat_owner_1",
+        "effective": {
+          "model": null,
+          "reason": "session_preset",
+          "thinking": null
+        },
+        "model": null,
+        "settable": true,
+        "thinking": null
+      },
+      "status": 200
+    },
     "post.chat_not_found": {
       "request": {
         "body": {
@@ -159,6 +177,21 @@
       "response": {
         "error": "invalid_request",
         "message": "thinking must be true, false or null."
+      },
+      "status": 400
+    },
+    "post.model_incompatible": {
+      "request": {
+        "body": {
+          "chat_id": "chat_owner_1",
+          "model": "fast"
+        },
+        "method": "POST",
+        "path": "/api/webui/chat-model"
+      },
+      "response": {
+        "error": "model_incompatible",
+        "message": "This model cannot use tools, which every chat turn needs."
       },
       "status": 400
     },

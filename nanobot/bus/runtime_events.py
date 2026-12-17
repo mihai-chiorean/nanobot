@@ -69,6 +69,9 @@ class TurnCompleted(AgentEvent):
     context: RuntimeEventContext
     latency_ms: int | None = None
     runtime: LLMRuntime | None = None
+    # MIT-2378: the session's own runtime when ``runtime`` is a chat's chosen
+    # gateway model; title generation uses it.
+    auxiliary_runtime: LLMRuntime | None = None
     usage: LLMUsage | None = None
     # Logical model rounds in display order; recovery dispatches are aggregated.
     round_usages: tuple[LLMUsage, ...] = ()
@@ -121,6 +124,7 @@ class RuntimeEventPublisher:
         self.bus = bus
         self._turn_latency_ms: dict[str, int] = {}
         self._turn_runtime: dict[str, LLMRuntime] = {}
+        self._turn_auxiliary_runtime: dict[str, LLMRuntime] = {}
         self._turn_usage: dict[str, LLMUsage] = {}
         self._turn_round_usages: dict[str, tuple[LLMUsage, ...]] = {}
         self._turn_provenance: dict[str, TurnProvenance] = {}
@@ -142,8 +146,18 @@ class RuntimeEventPublisher:
             attributes=dict(attributes or {}),
         )
 
-    def record_turn_runtime(self, session_key: str, runtime: LLMRuntime) -> None:
+    def record_turn_runtime(
+        self,
+        session_key: str,
+        runtime: LLMRuntime,
+        *,
+        auxiliary_runtime: LLMRuntime | None = None,
+    ) -> None:
         self._turn_runtime[session_key] = runtime
+        if auxiliary_runtime is None:
+            self._turn_auxiliary_runtime.pop(session_key, None)
+        else:
+            self._turn_auxiliary_runtime[session_key] = auxiliary_runtime
 
     def record_turn_latency(self, session_key: str, latency_ms: int | None) -> None:
         if latency_ms is not None:
@@ -183,6 +197,7 @@ class RuntimeEventPublisher:
     def clear_turn(self, session_key: str) -> None:
         self._turn_latency_ms.pop(session_key, None)
         self._turn_runtime.pop(session_key, None)
+        self._turn_auxiliary_runtime.pop(session_key, None)
         self._turn_usage.pop(session_key, None)
         self._turn_round_usages.pop(session_key, None)
         self._turn_provenance.pop(session_key, None)
@@ -227,9 +242,10 @@ class RuntimeEventPublisher:
         runtime: LLMRuntime,
         *,
         model_note: dict[str, Any] | None = None,
+        auxiliary_runtime: LLMRuntime | None = None,
     ) -> None:
         """Record and publish the runtime selected for one turn."""
-        self.record_turn_runtime(session_key, runtime)
+        self.record_turn_runtime(session_key, runtime, auxiliary_runtime=auxiliary_runtime)
         await self.bus.publish(
             TurnRuntimeAdmitted(
                 context=self._context(
@@ -310,6 +326,7 @@ class RuntimeEventPublisher:
                 ),
                 latency_ms=self._turn_latency_ms.pop(session_key, None),
                 runtime=self._turn_runtime.pop(session_key, None),
+                auxiliary_runtime=self._turn_auxiliary_runtime.pop(session_key, None),
                 usage=self._turn_usage.pop(session_key, None),
                 round_usages=self._turn_round_usages.pop(session_key, ()),
                 used=list(provenance.used) if provenance is not None else None,

@@ -349,6 +349,10 @@ class TurnContext:
     # MIT-2378: the gateway model this turn resolved to (None without an
     # inference gateway). Lives on the turn, never on the shared loop.
     chat_model: ChatModelResolution | None = None
+    # MIT-2378: the session's own runtime when ``runtime`` carries a chat's
+    # gateway model instead; titles, compaction and spawned background work
+    # use it. None when the two are the same.
+    auxiliary_runtime: LLMRuntime | None = None
 
     final_content: str | None = None
     all_messages: list[dict[str, Any]] = field(default_factory=list)
@@ -604,6 +608,13 @@ _WORK_FAILURE_STOP_REASONS = frozenset(
         "incomplete_response",
     }
 )
+
+
+def _has_model_preset(metadata: Mapping[str, Any]) -> bool:
+    try:
+        return model_preset_from_metadata(metadata) is not None
+    except ValueError:
+        return False
 
 
 def work_task_id(metadata: Mapping[str, Any] | None) -> str | None:
@@ -1298,6 +1309,9 @@ class AgentLoop:
             client.snapshot().models,
             configured_model=runtime.model,
             scope=scope,
+            # A session with its own model preset keeps it unless the chat
+            # chose a model: the list's default never replaces a preset.
+            keep_configured=_has_model_preset(session.metadata),
         )
         ctx.chat_model = resolution
         if resolution.reason == REASON_MODEL_REMOVED:
@@ -1803,6 +1817,7 @@ class AgentLoop:
             session_key=ctx.session_key,
             original_user_text=ctx.original_user_text,
             runtime=ctx.runtime,
+            auxiliary_runtime=ctx.auxiliary_runtime,
             metadata=dict(ctx.msg.metadata or {}),
             attributes=dict(ctx.attributes),
             sender_id=ctx.msg.sender_id,
@@ -2168,6 +2183,7 @@ class AgentLoop:
         turn_id: str | None = None,
         open_ask_call_id: str | None = None,
         chat_model: ChatModelResolution | None = None,
+        auxiliary_runtime: LLMRuntime | None = None,
     ) -> AgentRunResult:
         """Run the agent iteration loop.
 
@@ -2490,7 +2506,6 @@ class AgentLoop:
             runtime,
             (turn_runtime, turn_reasoning_profile, turn_allow_escalation),
             chat_model,
-            request_metadata,
         )
         # Ziggy-local (TP-02 / MIT-1853): the turn's provenance record takes
         # the model, preset and resolved reasoning profile from this decision
@@ -2589,7 +2604,7 @@ class AgentLoop:
                     or shared_room_turn
                     else partial(
                         self.consolidator.summarize_transcript,
-                        runtime=runtime,
+                        runtime=auxiliary_runtime or runtime,
                         session_key=session.key,
                         tools=effective_tools.get_definitions(),
                     )
@@ -2602,7 +2617,7 @@ class AgentLoop:
                     or shared_room_turn
                     else partial(
                         self.consolidator.summarize_provider_compaction,
-                        runtime=runtime,
+                        runtime=auxiliary_runtime or runtime,
                         session_key=session.key,
                         tools=effective_tools.get_definitions(),
                     )
@@ -3814,8 +3829,11 @@ class AgentLoop:
         session = ctx.require_session()
         runtime = ctx.runtime
         if runtime is None:
-            runtime = self._apply_chat_model(ctx, session, self.runtime_for_session(session))
+            session_runtime = self.runtime_for_session(session)
+            runtime = self._apply_chat_model(ctx, session, session_runtime)
             ctx.runtime = runtime
+            if runtime is not session_runtime:
+                ctx.auxiliary_runtime = session_runtime
         if ctx.session_key.startswith("dream:"):
             logger.info(
                 "Dream run using model={} (preset={})",
@@ -3872,7 +3890,11 @@ class AgentLoop:
                 session.provider_state = None
                 self.sessions.save(session)
             ctx.input_persisted_early = True
-        await ctx.delivery.runtime_admitted(runtime, model_note=self._turn_model_note(ctx))
+        await ctx.delivery.runtime_admitted(
+            runtime,
+            model_note=self._turn_model_note(ctx),
+            auxiliary_runtime=ctx.auxiliary_runtime,
+        )
 
         ctx.request_context = self._request_context_for_turn(ctx)
         if ctx.kind is TurnKind.USER:
@@ -4140,6 +4162,7 @@ class AgentLoop:
                 turn_id=ctx.effective_turn_id or ctx.turn_id,
                 open_ask_call_id=ctx.open_ask_call_id,
                 chat_model=ctx.chat_model,
+                auxiliary_runtime=ctx.auxiliary_runtime,
             )
         ctx.final_content = result.final_content
         ctx.all_messages = result.messages
