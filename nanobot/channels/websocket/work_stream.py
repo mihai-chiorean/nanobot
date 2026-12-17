@@ -31,6 +31,11 @@ from urllib.parse import unquote
 
 from loguru import logger
 
+from nanobot.agent.tools.allowed_tools import (
+    AllowedToolsError,
+    SkillResolutionError,
+    resolve_skill_turn_metadata,
+)
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY, read_only_value
 from nanobot.bus.events import InboundMessage
 from nanobot.webui.session_identity import is_valid_webui_chat_id
@@ -276,6 +281,33 @@ class WorkStreamHub:
         ):
             await self._error(connection, "invalid idempotency key")
             return
+        # MIT-1827: an optional skill scopes the run to the skill's
+        # ``allowed-tools`` and injects the skill content. Validated before
+        # the task is created so an unknown or unreadable name costs no turn:
+        # a malformed ``allowed-tools`` field fails here as ``invalid skill``
+        # rather than starting a turn with the full registry.
+        skill = envelope.get("skill")
+        if skill is not None:
+            if not isinstance(skill, str) or not skill.strip():
+                await self._error(connection, "invalid skill")
+                return
+            skill = skill.strip()
+            loader = self._skills()
+            try:
+                # ``skill_exists`` only walks the directory; it does not parse
+                # frontmatter, so a skill with broken metadata would pass here
+                # and only blow up at enqueue time -- after the task row
+                # exists. Probe the turn metadata too: it re-reads and parses
+                # the frontmatter and raises on a malformed allowed-tools
+                # field, so a broken skill costs no task row.
+                skill_resolves = loader.skill_exists(skill)
+                loader.build_skill_turn_metadata(skill)
+            except AllowedToolsError:
+                await self._error(connection, "invalid skill", skill=skill)
+                return
+            if not skill_resolves:
+                await self._error(connection, "unknown skill", skill=skill)
+                return
         if await self._reject_room_media(connection, str(chat_id), envelope.get("media")):
             return
         media_paths, media_error = self._envelope_media(envelope.get("media"))
@@ -298,6 +330,7 @@ class WorkStreamHub:
             reasoning_profile=profile,
             read_only=read_only,
             request_id=request_id,
+            skill=skill,
         )
         was_created = bool(task.pop("_was_created", True))
         was_dispatched = bool(task.pop("_was_dispatched", False))
@@ -329,6 +362,7 @@ class WorkStreamHub:
                 content=content,
                 media=media_paths,
                 remote=getattr(connection, "remote_address", None),
+                skill=skill,
             )
         except Exception:
             logger.exception("failed to enqueue WebSocket Work task {}", task_id)
@@ -438,6 +472,13 @@ class WorkStreamHub:
                 content=content,
                 remote=getattr(connection, "remote_address", None),
             )
+        except (AllowedToolsError, SkillResolutionError) as exc:
+            # MIT-1827 (PR review round two): a stored skill that no longer
+            # resolves fails the turn closed. Distinguish that refusal from a
+            # bus failure so the client sees why nothing was enqueued.
+            logger.warning("skill refused for Work task {}: {}", task_id, exc)
+            await self._error(connection, f"invalid skill: {exc}")
+            return
         except Exception:
             logger.exception("failed to enqueue message for Work task {}", task_id)
             if command_id is not None:
@@ -465,6 +506,21 @@ class WorkStreamHub:
 
     # -- shared task operations --------------------------------------------
 
+    def _skills(self) -> Any:
+        """Skill resolver for this workspace (import kept lazy for startup).
+
+        Prefers the runtime's configured loader, so a skill the tenant
+        disabled resolves as unknown instead of scoping a turn. Falls back to
+        a fresh loader when the transport cannot supply one (tests, other
+        channels).
+        """
+        from nanobot.agent.skills import SkillsLoader
+
+        transport_skills = getattr(self._transport, "skills_loader", None)
+        if transport_skills is not None:
+            return transport_skills
+        return SkillsLoader(self._store.workspace)
+
     async def publish_work_inbound(
         self,
         task: dict[str, Any],
@@ -473,13 +529,26 @@ class WorkStreamHub:
         content: str,
         media: list[str] | None = None,
         remote: Any = None,
+        skill: str | None = None,
     ) -> None:
-        """Enqueue a turn bound to *task*'s own durable session."""
+        """Enqueue a turn bound to *task*'s own durable session.
+
+        The skill comes from the creating envelope on ``work.create``, and
+        from the *task row* on every later turn (``work.message``, the
+        cancel signal): the row is what survives a restart, so follow-ups
+        stay scoped even when the caller sends no skill of its own.
+        """
         task_id = str(task["task_id"])
         session_key = str(task.get("session_key") or "")
         chat_id = str(task.get("chat_id") or "")
         if not session_key or not is_valid_webui_chat_id(chat_id):
             raise ValueError("Work task routing is invalid")
+        # MIT-1827: the stored skill wins. The creating envelope already
+        # validated it; a stored value is re-resolved so the metadata is
+        # rebuilt the same way on every turn of the task.
+        task_skill = task.get("skill")
+        if isinstance(task_skill, str) and task_skill.strip():
+            skill = task_skill.strip()
         metadata: dict[str, Any] = {
             "_wants_stream": True,
             "work_task_id": task_id,
@@ -490,6 +559,15 @@ class WorkStreamHub:
         }
         if read_only_value(task.get("read_only", False)):
             metadata[READ_ONLY_META_KEY] = True
+        if skill:
+            # MIT-1827 (PR review round two): re-resolve at every admission.
+            # The stored skill wins, and it must still resolve *now*: a skill
+            # deleted, disabled or broken while the task waits raises instead
+            # of admitting an unscoped follow-up (the old path returned an
+            # empty dict and scoped nothing).
+            metadata.update(
+                resolve_skill_turn_metadata(self._skills(), skill)
+            )
         if remote is not None:
             metadata["remote"] = remote
         await self._bus.publish_inbound(
@@ -544,7 +622,47 @@ class WorkStreamHub:
             return "terminal"
         await self.broadcast_event(event)
         try:
-            await self.publish_work_inbound(task, sender_id=sender_id, content="/stop")
+            # MIT-1827 (PR review round two): cancellation must not depend on
+            # skill resolution. If the skill became unreadable while the task
+            # runs, building the turn metadata raises -- but the row is
+            # already cancelled and the model and its tools keep going until
+            # the /stop signal arrives, so the signal goes out with plain
+            # routing metadata and lets the loop's command short-circuit end
+            # the turn. The stored skill stays on the row; whatever the next
+            # admission resolves is a separate question.
+            skill = task.get("skill")
+            metadata: dict[str, Any] = {
+                "_wants_stream": True,
+                "work_task_id": task_id,
+                "work_mode": "background",
+                "reasoning_profile": str(
+                    task.get("reasoning_profile") or DEFAULT_REASONING_PROFILE
+                ),
+            }
+            if read_only_value(task.get("read_only", False)):
+                metadata[READ_ONLY_META_KEY] = True
+            if isinstance(skill, str) and skill.strip():
+                try:
+                    metadata.update(
+                        resolve_skill_turn_metadata(self._skills(), skill.strip())
+                    )
+                except Exception:
+                    # Scoped metadata is best-effort here; the stop is not.
+                    logger.warning(
+                        "cancelled Work task {} resolves no skill metadata; "
+                        "signalling /stop unscoped",
+                        task_id,
+                    )
+            await self._bus.publish_inbound(
+                InboundMessage(
+                    channel=self._transport.name,
+                    sender_id=sender_id,
+                    chat_id=str(task.get("chat_id") or ""),
+                    content="/stop",
+                    metadata=metadata,
+                    session_key_override=str(task.get("session_key") or ""),
+                )
+            )
         except Exception:
             # The row already reads cancelled; the running turn will finish
             # against a terminal row and its outcome write will no-op.

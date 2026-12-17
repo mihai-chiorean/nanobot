@@ -124,6 +124,84 @@ def _plan_task_id(routing: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and value.startswith("work_") else None
 
 
+def _work_skill_loader(agent: WorkCronAgent) -> Any:
+    """The skill resolver a scheduled run validates and scopes itself with.
+
+    Prefers the agent loop's configured loader (which honors
+    ``disabled_skills``) so a disabled skill resolves as unknown, and falls
+    back to a fresh loader for test doubles that carry no ``context``.
+    """
+    from nanobot.agent.skills import SkillsLoader
+
+    context = getattr(agent, "context", None)
+    loader = getattr(context, "skills", None) if context is not None else None
+    if loader is not None:
+        return loader
+    return SkillsLoader(agent.workspace)
+
+
+async def _fail_missing_skill(
+    store: WorkStore,
+    job: CronJob,
+    plan_task_id: str | None,
+    skill: str,
+    model: str,
+    reason: str,
+) -> None:
+    """Mark the scheduled run failed, naming the skill, before any turn.
+
+    A Work row is created first so the failure is visible in the Work app and
+    the scheduler's plan task records why nothing ran. No model call happens:
+    the caller returns before ``process_direct``.
+    """
+    from nanobot.work.context import reset_work_context, set_work_context
+
+    task = await store.run_io(
+        store.create_task,
+        session_key=work_session_key(job),
+        chat_id=str(
+            work_routing(job).get("work_chat_id")
+            or job.payload.origin_chat_id
+            or job.payload.to
+            or f"scheduled:{job.id}"
+        ),
+        content=job.payload.message,
+        mode="scheduled",
+        title=str(work_routing(job).get("work_title") or job.name or "Scheduled work"),
+        model=model,
+        skill=skill,
+    )
+    task_id = str(task["task_id"])
+    logger.warning(
+        "Cron: job '{}' names skill '{}' which cannot run ({}); the run fails",
+        job.name,
+        skill,
+        reason,
+    )
+    tokens = set_work_context(store=store, task_id=task_id, workspace=None)
+    try:
+        await store.run_io(
+            store.update_status,
+            task_id,
+            "failed",
+            error=f"Scheduled work failed: skill '{skill}' cannot run ({reason})",
+        )
+    finally:
+        reset_work_context(tokens)
+    if plan_task_id:
+        await store.run_io(
+            store.append_event,
+            plan_task_id,
+            "scheduled_run.failed",
+            {
+                "cron_job_id": job.id,
+                "run_task_id": task_id,
+                "error_type": "SkillUnavailable",
+            },
+            actor="scheduler",
+        )
+
+
 async def run_work_task_cron_job(
     job: CronJob,
     *,
@@ -154,7 +232,40 @@ async def run_work_task_cron_job(
     title = str(routing.get("work_title") or job.name or "Scheduled work")
     plan_task_id = _plan_task_id(routing)
     read_only = read_only_value(routing.get(WORK_TASK_ROUTING_READ_ONLY, False))
+    # MIT-1827: a job created for a skill runs scoped to that skill's
+    # ``allowed-tools`` list, with the skill content injected the way an
+    # explicit ``$skill`` invocation injects it.
+    skill = job.payload.skill
+    skill = skill.strip() if isinstance(skill, str) and skill.strip() else None
 
+    # MIT-1827 (PR review): a job naming a skill that is gone, disabled, or
+    # unreadable fails the run *before* any model call. Running unscoped was
+    # the one outcome that could silently hand a scoped pipeline the full
+    # registry; a failed Work row naming the skill is visible instead.
+    if skill is not None:
+        from nanobot.agent.tools.allowed_tools import AllowedToolsError
+
+        loader = _work_skill_loader(agent)
+        try:
+            skill_resolves = loader.skill_exists(skill)
+            # ``skill_exists`` only walks the directory and never parses
+            # frontmatter; probe the turn metadata so a skill with a malformed
+            # allowed-tools field fails here -- before the task row and before
+            # any model call -- rather than surfacing mid-turn.
+            loader.build_skill_turn_metadata(skill)
+        except AllowedToolsError as exc:
+            await _fail_missing_skill(store, job, plan_task_id, skill, agent.model, str(exc))
+            return None
+        if not skill_resolves:
+            await _fail_missing_skill(
+                store,
+                job,
+                plan_task_id,
+                skill,
+                agent.model,
+                f"skill '{skill}' is not installed or is disabled",
+            )
+            return None
     task = await store.run_io(
         store.create_task,
         session_key=session_key,
@@ -164,6 +275,7 @@ async def run_work_task_cron_job(
         title=title,
         model=agent.model,
         read_only=read_only,
+        skill=skill,
     )
     task_id = str(task["task_id"])
     logger.info(
@@ -203,6 +315,52 @@ async def run_work_task_cron_job(
         }
         if read_only_value(task.get("read_only", False)):
             turn_metadata[WORK_TASK_META_READ_ONLY] = True
+        if skill:
+            # MIT-1827 (PR review round two): the turn admission re-resolves
+            # the skill through the one fail-closed helper. Store reads and
+            # task creation were awaited since the pre-check above, so the
+            # skill may have been deleted, disabled or broken in between;
+            # an unresolvable name fails the run here (the task row is
+            # marked failed) rather than starting an unscoped turn with the
+            # full registry.
+            from nanobot.agent.tools.allowed_tools import (
+                SkillResolutionError,
+                resolve_skill_turn_metadata,
+            )
+
+            try:
+                turn_metadata.update(
+                    resolve_skill_turn_metadata(_work_skill_loader(agent), skill)
+                )
+            except (AllowedToolsError, SkillResolutionError) as exc:
+                logger.warning(
+                    "Cron: scheduled run for job '{}' lost its skill '{}' "
+                    "before admission ({}); the run fails",
+                    job.name,
+                    skill,
+                    exc,
+                )
+                await store.run_io(
+                    store.update_status,
+                    task_id,
+                    "failed",
+                    error=f"Scheduled work failed: skill '{skill}' cannot run ({exc})",
+                )
+                if plan_task_id:
+                    await store.run_io(
+                        store.append_event,
+                        plan_task_id,
+                        "scheduled_run.failed",
+                        {
+                            "cron_job_id": job.id,
+                            "run_task_id": task_id,
+                            "error_type": "SkillUnavailable",
+                        },
+                        actor="scheduler",
+                    )
+                raise CronRunFailedError(
+                    f"Work task {task_id}: skill '{skill}' cannot run"
+                ) from exc
         response = await agent.process_direct(
             job.payload.message,
             session_key=session_key,

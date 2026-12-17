@@ -24,23 +24,24 @@ from nanobot.agent.tools.context import (
 from nanobot.agent.tools.exec_session import ExecSessionManager
 from nanobot.agent.tools.file_state import FileStates
 from nanobot.agent.tools.loader import ToolLoader
-# Ziggy-local (fork, MIT-202/MIT-186): Langfuse subagent span helpers.
-from nanobot.observability import capture_trace_context, observe_subagent
 from nanobot.agent.tools.registry import ToolRegistry
-from nanobot.bus.events import INBOUND_META_ROOM_SCOPE, InboundMessage
-from nanobot.bus.queue import MessageBus
-from nanobot.config.schema import AgentDefaults, ToolsConfig
 from nanobot.agent.turn_provenance import (
     TurnProvenance,
     bind_turn_provenance,
     log_recording_failure,
     reset_turn_provenance,
 )
+from nanobot.bus.events import INBOUND_META_ROOM_SCOPE, InboundMessage
+from nanobot.bus.queue import MessageBus
+from nanobot.config.schema import AgentDefaults, ToolsConfig
 from nanobot.llm_usage.context import (
     LLMUsageSource,
     current_llm_usage_source,
     current_llm_usage_turn_id,
 )
+
+# Ziggy-local (fork, MIT-202/MIT-186): Langfuse subagent span helpers.
+from nanobot.observability import capture_trace_context, observe_subagent
 from nanobot.providers.base import LLMProvider, LLMUsage
 from nanobot.security.workspace_access import (
     WorkspaceScope,
@@ -62,6 +63,45 @@ def _inherited_room_scope() -> dict[str, Any] | None:
     return room_scope(ctx.metadata) if ctx is not None else None
 
 
+def _inherited_allowed_tools() -> frozenset[str] | None:
+    """The spawning turn's tool allowlist, so a child cannot escape it.
+
+    A turn scoped to a skill's ``allowed-tools`` (MIT-1827) must pass the
+    same ceiling to every subagent it spawns, background or inline: the
+    child's registry gate re-checks the metadata the child is bound with.
+    ``None`` (no scoping on the parent) leaves the child unchanged.
+    """
+    from nanobot.agent.tools.allowed_tools import allowed_tools_for_turn
+    from nanobot.agent.tools.context import current_request_context
+
+    ctx = current_request_context()
+    return allowed_tools_for_turn(ctx.metadata) if ctx is not None else None
+
+
+def _inherited_work_task_id() -> str | None:
+    """The spawning turn's Work task id, so its inbounds stay attributable.
+
+    A background subagent spawned from a Work-scoped turn announces its
+    result as a new inbound; carrying the originating ``work_task_id`` keeps
+    that announcement bound to the task (and to the skill ceiling resolved
+    for it) instead of opening a fresh unrelated turn (MIT-1827, PR review
+    round two). The turn's contextvars binding is authoritative (the agent
+    loop binds it per turn); the request metadata is the fallback for callers
+    that stamp the id without running under the loop's binding.
+    """
+    from nanobot.agent.tools.context import current_request_context
+    from nanobot.work.context import current_task_id
+
+    bound = current_task_id.get()
+    if bound:
+        return bound
+    ctx = current_request_context()
+    if ctx is None:
+        return None
+    value = ctx.metadata.get("work_task_id") if isinstance(ctx.metadata, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 class _SubagentOrigin(TypedDict):
     channel: str
     chat_id: str
@@ -72,6 +112,17 @@ class _SubagentOrigin(TypedDict):
     # building its RequestContext without this silently drops the gate that
     # ToolRegistry.prepare_call keys off.
     room_scope: NotRequired[dict[str, Any] | None]
+    # Ziggy-local (MIT-1827): the parent turn's tool allowlist, if any. A
+    # turn scoped to a skill's ``allowed-tools`` must not be able to hand the
+    # restriction to a subagent that then calls everything else.
+    allowed_tools: NotRequired[frozenset[str] | None]
+    # Ziggy-local (MIT-1827, PR review round two): the parent turn's identity,
+    # carried onto every inbound the child generates. A background child that
+    # finishes after its parent turn publishes a result announcement; without
+    # the parent's ceiling and Work task id on it, that announcement starts a
+    # fresh, unrestricted turn in the parent's session.
+    allowed_tools_list: NotRequired[list[str] | None]
+    work_task_id: NotRequired[str | None]
     # Ziggy-local (TP-05 / MIT-1862): the spawning turn's effective turn id,
     # captured at spawn time. The child's provider usage rows and model_call
     # log lines carry it; the child keeps its own provenance record (with
@@ -283,6 +334,11 @@ class SubagentManager:
             "llm_usage_source": current_llm_usage_source(),
             "room_scope": _inherited_room_scope(),
             "parent_turn_id": current_llm_usage_turn_id(),
+            "allowed_tools": _inherited_allowed_tools(),
+            "allowed_tools_list": (
+                sorted(allowed) if (allowed := _inherited_allowed_tools()) is not None else None
+            ),
+            "work_task_id": _inherited_work_task_id(),
         }
 
         status = SubagentStatus(
@@ -357,6 +413,11 @@ class SubagentManager:
             "llm_usage_source": current_llm_usage_source(),
             "room_scope": _inherited_room_scope(),
             "parent_turn_id": current_llm_usage_turn_id(),
+            "allowed_tools": _inherited_allowed_tools(),
+            "allowed_tools_list": (
+                sorted(allowed) if (allowed := _inherited_allowed_tools()) is not None else None
+            ),
+            "work_task_id": _inherited_work_task_id(),
         }
         status = SubagentStatus(
             task_id=task_id,
@@ -467,17 +528,26 @@ class SubagentManager:
 
             sess_key = origin.get("session_key")
             inherited_room_scope = origin.get("room_scope")
+            # MIT-1827: the parent turn's allowlist, if any, is the child's
+            # ceiling. Both filters compose (read-only applies on its own
+            # metadata), so the metadata carries the parent's value verbatim.
+            inherited_allowed_tools = origin.get("allowed_tools")
+            child_metadata: dict[str, Any] = (
+                {INBOUND_META_ROOM_SCOPE: inherited_room_scope}
+                if inherited_room_scope
+                else {}
+            )
+            if inherited_allowed_tools is not None:
+                from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+                child_metadata[ALLOWED_TOOLS_META_KEY] = sorted(inherited_allowed_tools)
             request_token = bind_request_context(RequestContext(
                 channel=origin["channel"],
                 chat_id=origin["chat_id"],
                 message_id=origin_message_id,
                 session_key=sess_key,
                 runtime=runtime,
-                metadata=(
-                    {INBOUND_META_ROOM_SCOPE: inherited_room_scope}
-                    if inherited_room_scope
-                    else {}
-                ),
+                metadata=child_metadata,
             ))
             token = bind_workspace_scope(workspace_scope) if workspace_scope is not None else None
             # Ziggy-local (MIT-1010): a subagent coroutine is created with a
@@ -613,10 +683,23 @@ class SubagentManager:
         # routed to the correct pending queue (mid-turn injection) instead of
         # being dispatched as a competing independent task.
         override = origin.get("session_key") or f"{origin['channel']}:{origin['chat_id']}"
+        # MIT-1827 (PR review round two): a background child that finishes
+        # after its parent turn announces its result as a new inbound. The
+        # announcement must carry the parent turn's ceiling (``allowed_tools``)
+        # and its Work task identity, so the follow-up turn it starts is
+        # scoped the same way instead of opening fresh and unrestricted.
         metadata: dict[str, Any] = {
             "injected_event": "subagent_result",
             "subagent_task_id": task_id,
         }
+        inherited_allowed = origin.get("allowed_tools_list")
+        if inherited_allowed is not None:
+            from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+            metadata[ALLOWED_TOOLS_META_KEY] = sorted(inherited_allowed)
+        parent_work_task_id = origin.get("work_task_id")
+        if parent_work_task_id:
+            metadata["work_task_id"] = parent_work_task_id
         if origin_message_id:
             metadata["origin_message_id"] = origin_message_id
         msg = InboundMessage(

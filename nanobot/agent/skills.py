@@ -33,7 +33,13 @@ def skill_file_sha(path: Path | str) -> str:
 
 
 def parse_skill_metadata(content: str) -> dict[str, object] | None:
-    """Parse a skill document's YAML frontmatter."""
+    """Parse a skill document's YAML frontmatter.
+
+    Returns ``None`` both for "no frontmatter at all" and for a malformed
+    one; :func:`skill_frontmatter_is_unparseable` tells the two apart when
+    the difference matters (an unreadable ``allowed-tools`` must not pass as
+    "no policy").
+    """
     if not (match := _STRIP_SKILL_FRONTMATTER.match(content)):
         return None
     try:
@@ -43,6 +49,33 @@ def parse_skill_metadata(content: str) -> dict[str, object] | None:
     if not isinstance(parsed, dict):
         return None
     return {str(key): value for key, value in cast(dict[object, object], parsed).items()}
+
+
+def skill_frontmatter_is_unparseable(content: str) -> bool:
+    """Whether *content* has a ``---`` frontmatter block that fails to read.
+
+    Distinguishes "no frontmatter at all" (``False``) from "frontmatter
+    present but unreadable" (``True``): a skill whose metadata cannot be read
+    must not silently look like one that simply declares nothing, or its
+    ``allowed-tools`` restriction would be dropped.
+
+    "Unreadable" covers more than a YAML syntax error (PR review, MIT-1827):
+    frontmatter that never terminates, and YAML whose root is not a mapping
+    (a bare list or scalar), also leave the policy unreadable -- reading it
+    as "declares nothing" would run the skill with the full registry.
+    """
+    if not (match := _STRIP_SKILL_FRONTMATTER.match(content or "")):
+        # Unterminated frontmatter: a block that opens with ``---`` but never
+        # closes. The regex above needs the closing delimiter, so treat an
+        # unterminated block as unreadable rather than "no frontmatter".
+        if re.match(r"^---\s*\r?\n", content or ""):
+            return True
+        return False
+    try:
+        parsed = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return True
+    return not isinstance(parsed, dict)
 
 
 def valid_skill_metadata(metadata: dict[str, object], name: str) -> bool:
@@ -326,6 +359,87 @@ class SkillsLoader:
             "missing_bins": [value for value in bins if not shutil.which(value)],
             "missing_env": [value for value in env if not os.environ.get(value)],
         }
+
+    def skill_exists(self, name: str) -> bool:
+        """Whether *name* resolves to an installed, non-disabled skill."""
+        return self.load_skill(name) is not None
+
+    def skill_allowed_tools(self, name: str) -> frozenset[str] | None:
+        """Parse the skill's ``allowed-tools`` frontmatter field.
+
+        The Agent Skills spec declares the field as space-separated tool
+        names; comma-separated strings and YAML lists are accepted too.
+
+        * A skill with no readable frontmatter at all (plain markdown, an
+          unknown skill) means no filter.
+        * A key that is absent from readable frontmatter means no filter.
+        * A field that is present but empty (``allowed-tools:`` bare, an
+          explicit YAML ``null``, ``""``, blank, an empty list) parses to an
+          **empty allowlist**: the run is scoped to nothing (PR review,
+          MIT-1827 -- a bare key is a declaration, not an omission).
+        * A field of the wrong shape raises :class:`AllowedToolsError`.
+        * A skill whose frontmatter cannot be read at all (unparseable,
+          unterminated, or a non-mapping root) raises
+          :class:`AllowedToolsError` too: its declared restriction is
+          unreadable, and running it unscoped would expose every tool.
+        """
+        from nanobot.agent.tools.allowed_tools import AllowedToolsError, normalize_allowed_tools
+
+        content = self.load_skill(name)
+        if content is None:
+            return None
+        if skill_frontmatter_is_unparseable(content):
+            raise AllowedToolsError(
+                f"skill '{name}' has unreadable frontmatter; "
+                "its allowed-tools list cannot be read"
+            )
+        metadata = parse_skill_metadata(content)
+        if metadata is None:
+            # No frontmatter block at all: the skill declares nothing.
+            return None
+        if "allowed-tools" not in metadata:
+            return None
+        if metadata["allowed-tools"] is None:
+            # A bare ``allowed-tools:`` key and an explicit YAML null are a
+            # declaration with an empty list, not an omission (PR review,
+            # MIT-1827): scope the run to nothing instead of everything.
+            return frozenset()
+        return normalize_allowed_tools(metadata["allowed-tools"])
+
+    def build_skill_turn_metadata(self, name: str) -> dict[str, object]:
+        """Turn metadata that scopes a turn to *name*.
+
+        Carries the skill's ``allowed-tools`` filter and, when the skill is
+        available and not already always-on, the same explicit-``$skill``
+        runtime context block an interactive ``$name`` invocation injects.
+        Returns ``{}`` when the skill declares nothing and injects nothing.
+
+        Raises :class:`AllowedToolsError` when the skill's ``allowed-tools``
+        field (or its frontmatter) is malformed -- callers fail the request
+        instead of starting an unscoped turn.
+        """
+        from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+        from nanobot.runtime_context import RUNTIME_CONTEXT_INPUT_META
+
+        metadata: dict[str, object] = {}
+        allowed = self.skill_allowed_tools(name)
+        if allowed is not None:
+            # Sorted list, not frozenset: turn metadata stays JSON-safe for
+            # recovery journaling; the registry normalizes it back to a set.
+            # An empty allowlist is carried as an empty list, so "deny all"
+            # survives the round trip.
+            metadata[ALLOWED_TOOLS_META_KEY] = sorted(allowed)
+        elif "allowed-tools" in (self.get_skill_metadata(name) or {}):
+            # Defense in depth (PR review, MIT-1827): the skill declared the
+            # key but the value resolved to "no allowlist". Unreadable
+            # frontmatter already raised above, so this branch is only
+            # reachable through a metadata shape ``skill_allowed_tools``
+            # treats as absent. Deny all rather than run unscoped.
+            metadata[ALLOWED_TOOLS_META_KEY] = []
+        block = self.build_explicit_skill_runtime_context(f"${name}")
+        if block is not None:
+            metadata[RUNTIME_CONTEXT_INPUT_META] = [block]
+        return metadata
 
     def get_skill_description(self, name: str) -> str:
         """Get the description of a skill from its frontmatter."""

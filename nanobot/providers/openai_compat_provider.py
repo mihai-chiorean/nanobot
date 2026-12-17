@@ -59,7 +59,7 @@ from nanobot.providers.openai_responses import (
     resolve_compact_threshold,
     responses_state_matches,
 )
-from nanobot.providers.request_context import current_scheduling_class
+from nanobot.providers.request_context import current_scheduling_class, current_turn_allowed_tools
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI as AsyncOpenAIType
@@ -1544,10 +1544,28 @@ class OpenAICompatProvider(LLMProvider):
         extra_body = getattr(self, "_extra_body", {})
         default_tools = getattr(self._spec, "responses_default_tools", ())
         if "tools" not in extra_body and default_tools:
-            body["tools"] = [
-                *cast(list[object], body.get("tools", [])),
-                *({"type": tool_type} for tool_type in default_tools),
-            ]
+            # MIT-1827 (PR review round two): a skill-scoped turn must not be
+            # offered hosted tools its allowlist does not name. Hosted tools
+            # run provider-side and never pass the registry's ``prepare_call``
+            # gate, so appending them after the filter would hand a deny-all
+            # turn a live search.
+            allowed = current_turn_allowed_tools()
+            if allowed is None:
+                body["tools"] = [
+                    *cast(list[object], body.get("tools", [])),
+                    *({"type": tool_type} for tool_type in default_tools),
+                ]
+            else:
+                from nanobot.agent.tools.allowed_tools import hosted_tool_allowed
+
+                body["tools"] = [
+                    *cast(list[object], body.get("tools", [])),
+                    *(
+                        {"type": tool_type}
+                        for tool_type in default_tools
+                        if hosted_tool_allowed(tool_type, allowed)
+                    ),
+                ]
         if extra_body:
             body = _merge_responses_extra_body(body, extra_body)
 

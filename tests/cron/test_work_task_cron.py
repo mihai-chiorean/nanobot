@@ -14,6 +14,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -601,6 +602,213 @@ def test_cron_payload_kind_literal_includes_work_task() -> None:
     """Guard the Literal itself: a silent drop is how C4 happened."""
     payload = CronPayload.from_store_dict({"kind": "work_task", "message": "x"})
     assert payload.kind == "work_task"
+
+
+# --------------------------------------------------------------------------
+# Skill-scoped runs (MIT-1827)
+# --------------------------------------------------------------------------
+
+
+def _write_fare_watch_skill(workspace: Path) -> None:
+    skill_dir = workspace / "skills" / "fare-watch"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: fare-watch\n"
+        "description: Watch fares.\n"
+        "allowed-tools: read_file message\n"
+        "---\n"
+        "\n"
+        "Check the fare table and report.\n",
+        encoding="utf-8",
+    )
+
+
+def _skill_job_entry() -> dict[str, Any]:
+    entry = json.loads(json.dumps(OWNER_WORK_JOBS[3]))
+    entry["payload"]["skill"] = "fare-watch"
+    return entry
+
+
+def test_cron_payload_skill_round_trips() -> None:
+    job = CronJob.from_store_dict(_skill_job_entry())
+    assert job.payload.skill == "fare-watch"
+    # The store persists jobs via dataclasses.asdict; skill must survive it.
+    from dataclasses import asdict
+
+    assert asdict(job)["payload"]["skill"] == "fare-watch"
+
+    plain = CronJob.from_store_dict(OWNER_WORK_JOBS[3])
+    assert plain.payload.skill is None
+
+
+@pytest.mark.asyncio
+async def test_work_task_job_with_skill_scopes_the_run(tmp_path: Path) -> None:
+    """``payload.skill`` reaches the run as the tool filter + content."""
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+
+    await run_work_task_cron_job(job, agent=agent)
+
+    (call,) = agent.calls
+    # Raw keys, not the module constants: the wire shape the registry reads.
+    assert call["metadata"]["allowed_tools"] == ["message", "read_file"]
+    [block] = call["metadata"]["_runtime_context_blocks"]
+    assert block.source == "explicit_skills"
+    assert "Check the fare table and report." in block.content
+    assert "fare-watch" in block.content
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_missing_skill_fails_before_any_model_call(
+    tmp_path: Path,
+) -> None:
+    """A job whose skill is gone fails the run: a failed Work row naming the
+    skill, a ``scheduled_run.failed`` event with ``SkillUnavailable``, and no
+    ``process_direct`` -- the one outcome that silently handed a scoped
+    pipeline the full registry must not exist."""
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)  # no skill written at all
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []  # no model call
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_disabled_skill_fails_naming_it(
+    tmp_path: Path,
+) -> None:
+    """The runner resolves skills through the agent's loader (which honors
+    ``disabled_skills``), so a tenant-disabled skill cannot scope a run."""
+    from nanobot.agent.skills import SkillsLoader
+
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+    agent.context = SimpleNamespace(
+        skills=SkillsLoader(tmp_path, disabled_skills={"fare-watch"}),
+    )
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_broken_skill_fails_before_the_task_turn(
+    tmp_path: Path,
+) -> None:
+    """Unparseable frontmatter fails the run before any model call: the
+    skill's restriction is unreadable, so running unscoped is not an option."""
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    skill_dir = tmp_path / "skills" / "fare-watch"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: fare-watch\ndescription: Watch fares.\n"
+        "allowed-tools: [unclosed\n---\nbody",
+        encoding="utf-8",
+    )
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
+
+
+@pytest.mark.asyncio
+async def test_work_task_job_without_skill_is_unscoped(tmp_path: Path) -> None:
+    job = CronJob.from_store_dict(OWNER_WORK_JOBS[3])
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+
+    await run_work_task_cron_job(job, agent=agent)
+
+    (call,) = agent.calls
+    assert "allowed_tools" not in call["metadata"]
+    assert "_runtime_context_blocks" not in call["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_a_skill_deleted_between_the_precheck_and_admission_fails_the_run(
+    tmp_path: Path,
+) -> None:
+    """Regression (PR review round two, MIT-1827 finding 1, cron side): the
+    runner re-resolves the skill at the turn admission itself.
+
+    The pre-check passes while the skill exists; awaited store operations
+    (task creation) happen between the check and the admission, and the
+    skill is gone by then. The run must fail closed -- the old path built
+    the metadata again without re-checking and admitted an unscoped turn."""
+    import shutil
+
+    job = CronJob.from_store_dict(_skill_job_entry())
+
+    class _DeletingStore(_FakeWorkStore):
+        """Deletes the skill inside create_task: after the pre-check, before
+        the admission re-resolve."""
+
+        def __init__(self, workspace: Path) -> None:
+            super().__init__()
+            self._workspace = workspace
+
+        def create_task(self, **kwargs: Any) -> dict[str, Any]:
+            shutil.rmtree(self._workspace / "skills" / "fare-watch")
+            return super().create_task(**kwargs)
+
+    store = _DeletingStore(tmp_path)
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+
+    with pytest.raises(CronRunFailedError) as caught:
+        await run_work_task_cron_job(job, agent=agent)
+
+    assert "skill" in str(caught.value)
+    # No model call ever saw the turn: the admission refused it.
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_work_task_skill_also_honours_read_only(tmp_path: Path) -> None:
+    """Both filters reach the same turn; the registry intersects them."""
+    entry = _skill_job_entry()
+    entry["payload"]["channelMeta"]["work_read_only"] = True
+    entry["payload"]["originMetadata"] = entry["payload"]["channelMeta"]
+    job = CronJob.from_store_dict(entry)
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+
+    await run_work_task_cron_job(job, agent=agent)
+
+    (call,) = agent.calls
+    assert call["metadata"]["read_only"] is True
+    assert call["metadata"]["allowed_tools"] == ["message", "read_file"]
 
 
 # --------------------------------------------------------------------------

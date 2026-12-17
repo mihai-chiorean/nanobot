@@ -602,3 +602,47 @@ def test_full_round_trip_survives_repeated_save_load(tmp_path: Path) -> None:
     s2._load_store()
     assert s2._store is not None
     assert [j.name for j in s2._store.jobs] == ["Daily Loving Message"]
+
+
+def test_save_store_persists_the_payload_skill(tmp_path: Path) -> None:
+    """Regression (PR review round two, MIT-1827 finding 4): the real
+    ``jobs.json`` serializer must carry ``payload.skill``.
+
+    ``_save_store`` runs at startup, so a store saved without the skill
+    loses the restriction before the job's next run: the scheduled work
+    task would come back unscoped. ``dataclasses.asdict`` round-trips fine
+    (covered by ``test_cron_payload_skill_round_trips``); this exercises
+    the actual serializer the service writes."""
+    store_path = tmp_path / "cron" / "jobs.json"
+    service = CronService(store_path)
+    job = service.add_job(
+        name="Scoped digest",
+        schedule=CronSchedule(kind="cron", expr="0 10 * * *", tz="UTC"),
+        message="build the digest",
+        payload_kind="work_task",
+        session_key="websocket:owner",
+    )
+    # Stamp the skill the way the schedule-work path does, then save through
+    # the real serializer.
+    job.payload.skill = "fare-watch"
+    service._running = True
+    try:
+        service._load_store()
+        assert service._store is not None
+        for stored in service._store.jobs:
+            if stored.id == job.id:
+                stored.payload.skill = "fare-watch"
+        service._save_store()
+    finally:
+        service._running = False
+
+    on_disk = json.loads(store_path.read_text(encoding="utf-8"))
+    (entry,) = on_disk["jobs"]
+    assert entry["payload"]["skill"] == "fare-watch"
+
+    # And a fresh service over the same file loads it back.
+    reloaded = CronService(store_path)
+    reloaded._load_store()
+    assert reloaded._store is not None
+    (restored,) = reloaded._store.jobs
+    assert restored.payload.skill == "fare-watch"

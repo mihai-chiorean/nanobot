@@ -513,6 +513,13 @@ class WebSocketChannel(BaseChannel):
                 ),
                 bus=bus,
             )
+            # MIT-1827: resolve Work skills through the gateway's loader so a
+            # skill the tenant disabled is an unknown skill, not an unscoped
+            # run. Kept as a startup snapshot only as a fallback; the
+            # ``skills_loader`` property rebuilds from the live disabled set
+            # on every access, so a skill disabled mid-run is unknown to the
+            # next ``work.create`` (PR review round two).
+            self._work_skills_loader = self._build_skills_loader(gateway)
             gateway.http.work = WorkRouter(
                 hub=self.work,
                 # Owner API token only -- deliberately not
@@ -998,6 +1005,44 @@ class WebSocketChannel(BaseChannel):
         from nanobot.channels.websocket.room_work import RoomWorkStore
 
         return RoomWorkStore(self.gateway.session_manager.workspace)
+
+    # -- Work skill resolution (MIT-1827) -----------------------------------
+
+    def _build_skills_loader(self, gateway: Any) -> Any:
+        """The loader Work skill resolution uses, honoring disabled skills.
+
+        Returns the gateway's live ``skills_loader`` when it has one, and a
+        loader built from the same disabled set otherwise; ``None`` only for
+        a transport without a session manager, where
+        :meth:`WorkStreamHub._skills` falls back to a fresh loader.
+        """
+        loader = getattr(gateway.http, "skills_loader", None)
+        if loader is not None:
+            return loader
+        if gateway.session_manager is None:
+            return None
+        from nanobot.agent.skills import SkillsLoader
+
+        return SkillsLoader(
+            gateway.session_manager.workspace,
+            disabled_skills=set(getattr(gateway.http, "disabled_skills", None) or ()),
+        )
+
+    @property
+    def skills_loader(self) -> Any:
+        """The disabled-skills-aware loader Work turn metadata is built with.
+
+        Read on every access rather than cached at startup (PR review round
+        two, MIT-1827): the gateway's own ``skills_loader`` property rebuilds
+        from the live ``disabled_skills`` set on each read, and the fallback
+        built here must track that set too -- a skill disabled after startup
+        has to be unknown to the next ``work.create``, not frozen at the
+        snapshot this channel was constructed with.
+        """
+        loader = self._build_skills_loader(self.gateway)
+        if loader is not None:
+            return loader
+        return self._work_skills_loader
 
     async def handle_room_editorial(
         self,

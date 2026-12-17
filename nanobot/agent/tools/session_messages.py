@@ -57,6 +57,11 @@ class _PendingReply:
     target_handle: str
     request: SessionMessageEnvelope
     timer: _CancelHandle | None = None
+    # MIT-1827 (PR review round two): the sending turn's tool ceiling and
+    # Work task identity, replayed onto the timeout notice so the follow-up
+    # turn it starts in the source session is scoped like the sender was.
+    allowed_tools: list[str] | None = None
+    work_task_id: str | None = None
 
 
 @tool_parameters(tool_parameters_schema())
@@ -188,6 +193,15 @@ class SendSessionMessageTool(Tool):
         request = current_request_context()
         if request is None or not request.session_key:
             return ToolResult.error("Error: session context is unavailable")
+        # MIT-1827 (PR review round two): a message an allowed tool sends
+        # starts a turn in the recipient session. It must carry the sending
+        # turn's tool ceiling and Work task identity, so the turn it starts
+        # in the recipient is scoped the same way instead of unrestricted.
+        from nanobot.agent.tools.allowed_tools import allowed_tools_for_turn
+        from nanobot.work.context import current_task_id
+
+        inherited = allowed_tools_for_turn(request.metadata)
+        work_task_id = current_task_id.get()
         try:
             target = await self.enqueue(
                 source_session_key=request.session_key,
@@ -195,6 +209,8 @@ class SendSessionMessageTool(Tool):
                 content=strip_think(content),
                 expect_reply=expect_reply,
                 reply_timeout_seconds=reply_timeout_seconds,
+                allowed_tools=sorted(inherited) if inherited is not None else None,
+                work_task_id=work_task_id,
             )
         except SessionMessageError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -213,6 +229,8 @@ class SendSessionMessageTool(Tool):
         content: str,
         expect_reply: bool,
         reply_timeout_seconds: int | None = None,
+        allowed_tools: list[str] | None = None,
+        work_task_id: str | None = None,
     ) -> str:
         timeout_seconds = self._validate_reply_timeout(expect_reply, reply_timeout_seconds)
         try:
@@ -254,12 +272,22 @@ class SendSessionMessageTool(Tool):
                     f"session message rate limit reached ({self._max_messages_per_minute}/minute)",
                 )
 
+            metadata: dict[str, Any] = {SESSION_MESSAGE_METADATA_KEY: envelope}
+            # MIT-1827 (PR review round two): the recipient turn inherits the
+            # sender's tool ceiling and Work task identity, so a scoped turn
+            # cannot start an unrestricted one in another session.
+            if allowed_tools is not None:
+                from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+                metadata[ALLOWED_TOOLS_META_KEY] = sorted(allowed_tools)
+            if work_task_id:
+                metadata["work_task_id"] = work_task_id
             await self._bus.publish_inbound(InboundMessage(
                 channel="system",
                 sender_id="session",
                 chat_id=target.session_key,
                 content=content,
-                metadata={SESSION_MESSAGE_METADATA_KEY: envelope},
+                metadata=metadata,
                 session_key_override=target.session_key,
                 input_role="user",
             ))
@@ -274,6 +302,8 @@ class SendSessionMessageTool(Tool):
                     timeout_seconds,
                     target.name,
                     envelope,
+                    allowed_tools=allowed_tools,
+                    work_task_id=work_task_id,
                 )
 
         return f"@{target.name}"
@@ -316,11 +346,16 @@ class SendSessionMessageTool(Tool):
         timeout_seconds: int,
         target_handle: str,
         request: SessionMessageEnvelope,
+        *,
+        allowed_tools: list[str] | None = None,
+        work_task_id: str | None = None,
     ) -> None:
         pending = _PendingReply(
             timeout_seconds=timeout_seconds,
             target_handle=target_handle,
             request=request,
+            allowed_tools=allowed_tools,
+            work_task_id=work_task_id,
         )
         self._pending_replies[key] = pending
 
@@ -351,6 +386,13 @@ class SendSessionMessageTool(Tool):
                 return
             self._pending_replies.pop(key, None)
             source_session_key = expected.request["source_session_key"]
+            metadata: dict[str, Any] = {}
+            if expected.allowed_tools is not None:
+                from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+                metadata[ALLOWED_TOOLS_META_KEY] = sorted(expected.allowed_tools)
+            if expected.work_task_id:
+                metadata["work_task_id"] = expected.work_task_id
             await self._bus.publish_inbound(InboundMessage(
                 channel="system",
                 sender_id="session_timeout",
@@ -359,6 +401,7 @@ class SendSessionMessageTool(Tool):
                     f"No reply from @{expected.target_handle} after "
                     f"{expected.timeout_seconds} seconds."
                 ),
+                metadata=metadata,
                 session_key_override=source_session_key,
                 input_role="user",
             ))

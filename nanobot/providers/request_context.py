@@ -47,6 +47,33 @@ def reset_scheduling_class(token: Token[SchedulingClass]) -> None:
     _current_scheduling_class.reset(token)
 
 
+_current_turn_allowed_tools: ContextVar[frozenset[str] | None] = ContextVar(
+    "turn_allowed_tools",
+    default=None,
+)
+
+
+def current_turn_allowed_tools() -> frozenset[str] | None:
+    """Return the tool allowlist inherited by model calls in this task context.
+
+    ``None`` means the turn is not skill-scoped. A set means the turn was
+    admitted with an ``allowed-tools`` ceiling (MIT-1827): providers must not
+    append hosted tools outside it, because hosted tools run on the provider's
+    side and never pass the registry's ``prepare_call`` gate.
+    """
+    return _current_turn_allowed_tools.get()
+
+
+def set_turn_allowed_tools(allowed: frozenset[str] | None) -> Token[frozenset[str] | None]:
+    """Bind the running turn's tool allowlist for one request tree."""
+    return _current_turn_allowed_tools.set(allowed)
+
+
+def reset_turn_allowed_tools(token: Token[frozenset[str] | None]) -> None:
+    """Restore the allowlist context associated with *token*."""
+    _current_turn_allowed_tools.reset(token)
+
+
 _pinned_fallback_route: ContextVar[str | None] = ContextVar(
     "pinned_fallback_route",
     default=None,
