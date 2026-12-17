@@ -22,7 +22,8 @@ from nanobot.agent.tools.schema import (
     tool_parameters_schema,
 )
 from nanobot.config_base import Base
-from nanobot.security.workspace_access import current_tool_workspace
+from nanobot.security.workspace_access import ToolWorkspace, current_tool_workspace
+from nanobot.security.workspace_policy import is_path_allowed
 from nanobot.utils.file_edit_events import FileDiff, FileEditResult, display_file_edit_path
 from nanobot.utils.gitstore import history_dir_for
 from nanobot.utils.helpers import build_image_content_blocks, detect_image_mime
@@ -88,6 +89,20 @@ class FileToolsConfig(Base):
     """Filesystem tools configuration."""
 
     enable: bool = True  # built-in file tools on by default
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadAuthorization:
+    """Containment inputs one read authorization is checked against.
+
+    Computed once per tool call (turn-invariant part), shared by the direct
+    resolve path and the traversing tools' walk so both apply the identical
+    boundary (MIT-2402 review).
+    """
+
+    access: ToolWorkspace
+    allowed_root: Path | None
+    allowed_roots: list[Path]
 
 
 class _FsTool(Tool):
@@ -188,6 +203,102 @@ class _FsTool(Tool):
             return access_allowed_root
         return allowed_dir
 
+    def _read_authorization(
+        self,
+        *,
+        include_plugin_skill_dirs: bool = False,
+    ) -> _ReadAuthorization:
+        """Turn-invariant containment inputs shared by direct reads and walks.
+
+        MIT-2402 review: the direct path (``_resolve_read``) and the
+        traversing tools' walk must consult the *same* authorization, so a
+        walked entry is searchable exactly when a direct read of that entry
+        would be allowed. This resolves the current turn's workspace access
+        and effective allowed root once; ``_resolve_read`` feeds the result
+        into ``resolve_workspace_path`` and the walk uses ``allowed_roots``
+        for its per-entry containment check.
+        """
+        access = current_tool_workspace(
+            self._workspace,
+            restrict_to_workspace=self._restrict_to_workspace,
+            sandbox_restricts_workspace=self._sandbox_restricts_workspace,
+        )
+        allowed_root = self._effective_allowed_root(access.allowed_root)
+        allowed_roots: list[Path] = []
+        if allowed_root is not None:
+            allowed_roots.append(allowed_root)
+            # Same roots a direct read gets: resolve_workspace_path prepends
+            # the instance media dir (attachment/ingress root) whenever an
+            # allowed root is configured, and _resolve_read adds the enabled
+            # plugin skill dirs. The walk takes the union of those dirs (the
+            # set a direct read of any file inside them would be allowed).
+            from nanobot.agent.tools.path_utils import get_media_dir
+
+            allowed_roots.append(get_media_dir())
+            allowed_roots.extend(self._extra_read_allowed_dirs)
+            if include_plugin_skill_dirs:
+                allowed_roots.extend(self._enabled_plugin_skill_dirs())
+        return _ReadAuthorization(
+            access=access,
+            allowed_root=allowed_root,
+            allowed_roots=allowed_roots,
+        )
+
+    def _enabled_plugin_skill_dirs(self) -> list[Path]:
+        """All enabled plugin skill dirs, when a read boundary is configured.
+
+        ``_resolve_read`` authorizes a direct read of a plugin skill file
+        through the same source (``enabled_agent_plugin_skill_dirs``); the
+        walk needs them as containment roots. Empty when unrestricted or on
+        any resolution problem, matching the direct path's failure mode.
+        """
+        if self._workspace is None:
+            return []
+        from nanobot.agent.plugins import enabled_agent_plugin_skill_dirs
+
+        try:
+            return list(enabled_agent_plugin_skill_dirs(Path(self._workspace)))
+        except (OSError, RuntimeError):
+            return []
+
+    def _walk_path_allowed(self, resolved: Path, authorization: _ReadAuthorization) -> bool:
+        """True when a direct read of the *resolved* entry would be allowed.
+
+        Uses exactly the containment roots ``_resolve_read`` builds (effective
+        allowed root + media dir + extra read-allowed dirs), so the walk and
+        the direct path can never disagree. ``allowed_roots`` is empty when
+        the tool is unrestricted for this turn, matching a direct read with
+        no boundary.
+        """
+        if not authorization.allowed_roots:
+            return True
+        return is_path_allowed(resolved, authorization.allowed_roots)
+
+    def _walk_entry_allowed(
+        self,
+        path: Path,
+        authorization: _ReadAuthorization,
+    ) -> Path | None:
+        """The path a direct read would open for the walked *path*, or ``None``.
+
+        History paths are refused first; otherwise the containment check is
+        the shared ``_walk_path_allowed`` over the same roots ``_resolve_read``
+        builds. The returned path is fully resolved so the caller opens what
+        was authorized — never the walked name itself.
+        """
+        if self._is_history_path(path):
+            return None
+        if not authorization.allowed_roots:
+            try:
+                return Path(path).resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                return None
+        try:
+            resolved = Path(path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return resolved if self._walk_path_allowed(resolved, authorization) else None
+
     def _resolve_with_extra(
         self,
         path: str,
@@ -262,26 +373,22 @@ class _FsTool(Tool):
         return None
 
     def _resolve_read(self, path: str) -> Path:
+        authorization = self._read_authorization()
         plugin_skill_dirs: list[Path] = []
-        if self._workspace is not None:
+        if self._workspace is not None and authorization.allowed_root is not None:
             from nanobot.agent.plugins import enabled_agent_plugin_skill_dirs
 
             try:
-                access = current_tool_workspace(
-                    self._workspace,
-                    restrict_to_workspace=self._restrict_to_workspace,
-                    sandbox_restricts_workspace=self._sandbox_restricts_workspace,
-                )
-                if self._effective_allowed_root(access.allowed_root) is not None:
-                    candidate = Path(path).expanduser()
-                    if not candidate.is_absolute() and access.project_path is not None:
-                        candidate = access.project_path / candidate
-                    plugin_skill_dirs = list(
-                        enabled_agent_plugin_skill_dirs(
-                            Path(self._workspace),
-                            requested_path=candidate.resolve(strict=False),
-                        )
+                access = authorization.access
+                candidate = Path(path).expanduser()
+                if not candidate.is_absolute() and access.project_path is not None:
+                    candidate = access.project_path / candidate
+                plugin_skill_dirs = list(
+                    enabled_agent_plugin_skill_dirs(
+                        Path(self._workspace),
+                        requested_path=candidate.resolve(strict=False),
                     )
+                )
             except (OSError, RuntimeError):
                 pass
         return self._resolve_with_extra(
