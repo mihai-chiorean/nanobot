@@ -263,12 +263,14 @@ class ToolRegistry:
                 if room_policy_for(self._schema_name(schema)) is RoomPolicy.ALLOWED
             ]
         # MIT-1827: the turn's authority (allowlist, read_only, minting tools).
-        # Unrestricted returns the same list object.
-        definitions = ctx.authority.filter_definitions(
-            definitions,
-            tool_is_read_only=self.is_read_only,
-            original_name=self._original_name,
-        )
+        # Guarded here so a turn without registry restrictions does no new
+        # work: no callbacks, no read_only reads, the same list object.
+        if ctx.authority.restricts_registry:
+            definitions = ctx.authority.filter_definitions(
+                definitions,
+                tool_is_read_only=self.is_read_only,
+                original_name=self._original_name,
+            )
         # Ziggy-local: a scheduled / cron turn has nobody to answer ask_user,
         # so it is not offered there (prepare_call refuses it as well).
         if not in_room and ask_user_unanswerable(ctx.metadata, ctx.session_key):
@@ -334,7 +336,9 @@ class ToolRegistry:
         # Read-only turns accept only tools whose implementation declares
         # itself side-effect free. The check is deliberately before
         # coercion/validation so an injected call cannot probe parameter shapes.
-        if ctx is not None:
+        # Guarded so a turn without registry restrictions reads neither
+        # tool.read_only nor the MCP original name.
+        if ctx is not None and ctx.authority.restricts_registry:
             denial = ctx.authority.denial(
                 tool.name,
                 bool(tool.read_only),

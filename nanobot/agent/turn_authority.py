@@ -8,10 +8,22 @@ each enforcement point; nothing copies it through message metadata.
   unchanged for it, so unrestricted turns behave exactly as before.
 * ``intersect`` is the only way to combine two authorities. The result is never
   wider than either input.
+* Two predicates, kept apart. ``restricts_registry`` (an allowlist, ``read_only``
+  or a skill binding) narrows what the registry offers and runs, and denies the
+  minting tools. ``hosted_denied`` acts only on the provider tool list: it
+  removes every provider-hosted or configured tool and keeps the entries the
+  call site passed itself.
 * ``HOSTED_DENIED`` is the authority of an auxiliary call (title, evaluator,
-  structured output, runner finalize) made for a restricted turn: it removes
-  every provider-hosted or configured tool and keeps the function definitions
-  the call site passes itself. ``for_auxiliary`` picks it.
+  structured output, runner finalize) made for a restricted turn. It sets only
+  ``hosted_denied``, so the registry sees it as unrestricted. Intersected with
+  a real restriction it keeps that restriction. ``for_auxiliary`` picks it.
+* A skill with no ``allowed-tools`` key has **no allowlist filter**; it is not
+  unrestricted. The session stays bound to its skill: the binding is stored,
+  the skill is resolved again every turn (and narrows the turn if it later
+  gains a list), a different skill refuses, and the minting tools stay denied.
+* Tool names (stored and granted) follow one identifier rule: ASCII letters,
+  digits and ``_ - . :``, at most ``MAX_TOOL_NAME_LENGTH`` characters, at most
+  ``MAX_TOOLS`` names. Anything else refuses.
 
 This module is pure: no I/O, no provider or loop imports.
 """
@@ -23,10 +35,13 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from nanobot.agent.tools.allowed_tools import (
+    MAX_ALLOWED_TOOL_NAME_LENGTH,
+    MAX_ALLOWED_TOOLS,
     AllowedToolsError,
     allowed_tools_denial_message,
     hosted_tool_name,
     normalize_allowed_tools,
+    tool_identifier_problem,
 )
 from nanobot.agent.tools.read_only import read_only_denial_message
 
@@ -36,6 +51,10 @@ TURN_AUTHORITY_METADATA_KEY = "turn_authority"
 TURN_GRANT_METADATA_KEY = "turn_grant"
 #: Version of the stored form; any other version refuses.
 STORED_VERSION = 1
+#: Longest tool name and most names an authority may hold; the reasons are on
+#: the constants in ``allowed_tools`` (provider and MCP name limits).
+MAX_TOOL_NAME_LENGTH = MAX_ALLOWED_TOOL_NAME_LENGTH
+MAX_TOOLS = MAX_ALLOWED_TOOLS
 
 #: Registry tools that start turns outside the session. Denied on every
 #: restricted turn, even when an allowlist names them.
@@ -63,10 +82,12 @@ class TurnAuthority:
 
     ``tools`` is the allowlist (``None``: no list). ``read_only`` admits only
     tools that declare themselves side-effect free. ``skill`` names the skill
-    the session is scoped to. ``origin_task_id`` is provenance for logs only:
-    it is never read for ownership and takes no part in comparison or width.
-    ``hosted_denied`` removes every provider-hosted or configured tool; only
-    the auxiliary value sets it, and it is never stored.
+    the session is scoped to; with no allowlist the turn is still bound to it
+    and still denied the minting tools. ``origin_task_id`` is provenance for
+    logs only: it is never read for ownership and takes no part in comparison,
+    hashing or width. ``hosted_denied`` removes every provider-hosted or
+    configured tool from the provider list and touches nothing in the
+    registry; only the auxiliary value sets it, and it is never stored.
     """
 
     tools: frozenset[str] | None = None
@@ -76,13 +97,14 @@ class TurnAuthority:
     hosted_denied: bool = False
 
     @property
+    def restricts_registry(self) -> bool:
+        """An allowlist, ``read_only`` or a skill binding: the registry narrows."""
+        return self.tools is not None or self.read_only or self.skill is not None
+
+    @property
     def is_unrestricted(self) -> bool:
-        return (
-            self.tools is None
-            and not self.read_only
-            and self.skill is None
-            and not self.hosted_denied
-        )
+        """Nothing narrows anything: neither the registry nor the provider list."""
+        return not self.restricts_registry and not self.hosted_denied
 
     # -- combination -------------------------------------------------------
 
@@ -132,7 +154,7 @@ class TurnAuthority:
         original_name: str | None = None,
     ) -> str | None:
         """The refusal text for running *name*, or ``None`` when it may run."""
-        if self.is_unrestricted:
+        if not self.restricts_registry:
             return None
         if self.tools is not None and name not in self.tools:
             return allowed_tools_denial_message(name)
@@ -157,8 +179,12 @@ class TurnAuthority:
         tool_is_read_only: Callable[[str], bool],
         original_name: Callable[[str], str | None] = lambda _name: None,
     ) -> list[dict[str, Any]]:
-        """Registry definitions this turn may see. Unrestricted: the same list."""
-        if self.is_unrestricted:
+        """Registry definitions this turn may see.
+
+        Without a registry restriction (unrestricted or ``HOSTED_DENIED``
+        alone): the same list object.
+        """
+        if not self.restricts_registry:
             return definitions
         return [
             schema
@@ -174,48 +200,79 @@ class TurnAuthority:
 
     def filter_provider_tools(
         self,
-        tools: list[dict[str, Any]] | None,
+        call_site_tools: list[dict[str, Any]] | None,
+        added_tools: list[dict[str, Any]] | None = None,
         *,
         keep_names: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]] | None:
         """The final provider tool list this call may send.
 
-        Pure, and not yet called by any provider (step 6 wires it). Entries:
+        Pure, and not yet called by any provider (step 6 wires it). The
+        provider passes the two sources separately, because names cannot tell
+        them apart:
 
-        * Function tools (Chat ``{"type": "function", "function": {...}}``,
-          Responses ``{"type": "function", "name": ...}``, Bedrock
-          ``{"toolSpec": {...}}``) were already narrowed by the registry, which
-          knows ``read_only``; here they are checked against the allowlist and
-          the minting tools. ``hosted_denied`` keeps them: an auxiliary call's
-          own function tools are harness devices, not registry tools.
-        * Hosted tools (any other entry with a string ``type``) run at the
-          provider and never pass the registry. They go when ``hosted_denied``
-          or ``read_only`` is set (nothing proves a hosted tool side-effect
-          free), and otherwise only when the allowlist names their type.
-        * Entries named in *keep_names* stay: protocol plumbing such as
+        * *call_site_tools*: the list the call site passed (registry
+          definitions for a turn, an auxiliary call's own functions), or
+          ``None`` when the provider does not send it (Codex, when configured
+          tools replace it).
+        * *added_tools*: everything the provider adds or configuration
+          supplies (``extra_body.tools``, hosted tools such as ``web_search``,
+          protocol plumbing).
+
+        The result is the provider's own concatenation, call site first.
+        Unrestricted returns the input object whenever one source is empty.
+
+        * ``hosted_denied`` drops every added entry: only call-site entries
+          survive, so a configured function named like the call site's own
+          is still dropped.
+        * A registry restriction checks call-site entries again (allowlist,
+          minting tools; the registry already applied ``read_only``) and
+          checks added entries strictly: functions and hosted tools must be
+          named by the allowlist (hosted tools by their ``type``), minting
+          names never pass, and ``read_only`` drops them all, since nothing
+          proves an added tool side-effect free.
+        * With ``hosted_denied`` alone the call-site entries pass unchanged.
+        * Added entries named in *keep_names* stay: protocol plumbing such as
           Bedrock's placeholder tool, which the model cannot act with.
         * Anything unrecognised is dropped on a restricted call.
         """
-        if self.is_unrestricted or tools is None:
-            return tools
+        if self.is_unrestricted:
+            if not added_tools:
+                return call_site_tools
+            if call_site_tools is None:
+                return added_tools
+            return [*call_site_tools, *added_tools]
+        if call_site_tools is None and added_tools is None:
+            return None
         kept: list[dict[str, Any]] = []
-        for entry in tools:
+        for entry in call_site_tools or []:
+            if not self.restricts_registry or self._admits_call_site_entry(entry):
+                kept.append(entry)
+        for entry in added_tools or []:
             kind, name = provider_tool_identity(entry)
-            if name is not None and name in keep_names:
+            if name is not None and kind != "unknown" and name in keep_names:
                 kept.append(entry)
-            elif kind == "function" and name is not None:
-                if self.tools is not None and name not in self.tools:
-                    continue
-                if is_minting_tool(name):
-                    continue
-                kept.append(entry)
-            elif kind == "hosted" and name is not None:
-                if self.hosted_denied or self.read_only:
-                    continue
-                if self.tools is not None and hosted_tool_name(name) not in self.tools:
-                    continue
+            elif not self.hosted_denied and self._admits_added_entry(kind, name):
                 kept.append(entry)
         return kept
+
+    def _admits_call_site_entry(self, entry: object) -> bool:
+        kind, name = provider_tool_identity(entry)
+        if name is None:
+            return False
+        if kind == "hosted":
+            return self._admits_added_entry(kind, name)
+        if self.tools is not None and name not in self.tools:
+            return False
+        return not is_minting_tool(name)
+
+    def _admits_added_entry(self, kind: str, name: str | None) -> bool:
+        if name is None or kind == "unknown" or self.read_only:
+            return False
+        listed = hosted_tool_name(name) if kind == "hosted" else name
+        if self.tools is not None and listed not in self.tools:
+            return False
+        return not is_minting_tool(listed)
 
     # -- stored form -------------------------------------------------------
 
@@ -264,11 +321,18 @@ def from_stored(value: object) -> TurnAuthority:
     tools: frozenset[str] | None
     if raw_tools is None:
         tools = None
-    elif isinstance(raw_tools, list) and all(
-        isinstance(item, str) and item and item == item.strip() and " " not in item
-        for item in cast(list[object], raw_tools)
-    ):
-        names = cast(list[str], raw_tools)
+    elif isinstance(raw_tools, list):
+        items = cast(list[object], raw_tools)
+        if len(items) > MAX_TOOLS:
+            raise AuthorityRefused(
+                f"stored turn authority lists {len(items)} tools; at most {MAX_TOOLS}"
+            )
+        for item in items:
+            # Stored entries are never split: each must already be one name.
+            problem = tool_identifier_problem(item)
+            if problem is not None:
+                raise AuthorityRefused(f"stored turn authority has a malformed tool: {problem}")
+        names = cast(list[str], items)
         if len(set(names)) != len(names):
             raise AuthorityRefused("stored turn authority lists a tool twice")
         tools = frozenset(names)
@@ -378,6 +442,8 @@ def intersect_all(authorities: Iterable[TurnAuthority]) -> TurnAuthority:
 __all__ = [
     "AuthorityRefused",
     "HOSTED_DENIED",
+    "MAX_TOOLS",
+    "MAX_TOOL_NAME_LENGTH",
     "MINTING_MCP_ORIGINAL_NAMES",
     "MINTING_TOOLS",
     "STORED_VERSION",

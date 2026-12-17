@@ -42,6 +42,12 @@ from nanobot.agent.tools.allowed_tools import (
         (["read_file", 7], AllowedToolsError),
         (5, AllowedToolsError),
         ({"read_file": 1}, AllowedToolsError),
+        # Each token after splitting is one identifier.
+        ("read_file;exec", AllowedToolsError),
+        (["caf\u00e9"], AllowedToolsError),
+        ("a" * 65, AllowedToolsError),
+        (" ".join(f"t{index}" for index in range(129)), AllowedToolsError),
+        ("mcp_work-conn_x openrouter:web_search", {"mcp_work-conn_x", "openrouter:web_search"}),
         # Absent means no list.
         (None, None),
     ],

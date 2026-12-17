@@ -15,6 +15,8 @@ from nanobot.agent.tools.allowed_tools import allowed_tools_denial_message
 from nanobot.agent.tools.read_only import read_only_denial_message
 from nanobot.agent.turn_authority import (
     HOSTED_DENIED,
+    MAX_TOOL_NAME_LENGTH,
+    MAX_TOOLS,
     MINTING_MCP_ORIGINAL_NAMES,
     MINTING_TOOLS,
     STORED_VERSION,
@@ -59,8 +61,8 @@ def _at_most(narrow: TurnAuthority, wide: TurnAuthority) -> bool:
         ):
             return False
     hosted = [{"type": "web_search"}, {"type": "x_search"}]
-    narrow_hosted = narrow.filter_provider_tools(hosted) or []
-    wide_hosted = wide.filter_provider_tools(hosted) or []
+    narrow_hosted = narrow.filter_provider_tools(None, hosted) or []
+    wide_hosted = wide.filter_provider_tools(None, hosted) or []
     return all(entry in wide_hosted for entry in narrow_hosted)
 
 
@@ -137,6 +139,46 @@ def test_origin_task_id_is_provenance_only() -> None:
 # -- registry checks ----------------------------------------------------------
 
 
+def test_origin_task_id_takes_no_part_in_hash_or_set_membership() -> None:
+    left = TurnAuthority(tools=frozenset({"read_file"}), origin_task_id="task-a")
+    right = TurnAuthority(tools=frozenset({"read_file"}), origin_task_id="task-b")
+    assert left == right and hash(left) == hash(right)
+    assert len({left, right}) == 1
+    assert right in {left}
+    assert {left: 1}[right] == 1
+
+
+# -- registry predicate vs provider flag --------------------------------------
+
+
+def test_hosted_denied_alone_is_transparent_to_the_registry() -> None:
+    assert not HOSTED_DENIED.restricts_registry
+    assert not HOSTED_DENIED.is_unrestricted
+    for name in [*NAMES, *MINTING_TOOLS]:
+        assert HOSTED_DENIED.denial(name, False) is None, name
+    for original in MINTING_MCP_ORIGINAL_NAMES:
+        assert HOSTED_DENIED.denial("mcp_work_x", False, original) is None
+    definitions = [{"type": "function", "function": {"name": "cron"}}]
+    assert (
+        HOSTED_DENIED.filter_definitions(definitions, tool_is_read_only=lambda _name: False)
+        is definitions
+    )
+
+
+def test_intersecting_hosted_denied_with_a_restriction_keeps_the_restriction() -> None:
+    labellings = (frozenset(), frozenset({"read_file", "web_search"}), frozenset(NAMES))
+    for authority in UNIVERSE:
+        if not authority.restricts_registry:
+            continue
+        for combined in (authority.intersect(HOSTED_DENIED), HOSTED_DENIED.intersect(authority)):
+            assert combined.restricts_registry and combined.hosted_denied, authority
+            for read_only_tools in labellings:
+                for name in [*NAMES, *MINTING_TOOLS]:
+                    assert combined.denial(name, name in read_only_tools) == authority.denial(
+                        name, name in read_only_tools
+                    ), (authority, name)
+
+
 def test_unrestricted_allows_everything_including_minting_tools() -> None:
     for name in [*NAMES, *MINTING_TOOLS]:
         assert UNRESTRICTED.denial(name, False) is None
@@ -202,42 +244,94 @@ _HOSTED_CODE = {"type": "code_interpreter", "container": {"type": "auto"}}
 _ODD = {"something": "else"}
 
 
+_CONFIGURED_EVALUATE = {
+    "type": "function",
+    "function": {"name": "evaluate", "parameters": {"configured": True}},
+}
+_CALL_SITE_EVALUATE = {"type": "function", "function": {"name": "evaluate", "parameters": {}}}
+_CONFIGURED_LOOKUP = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+
+
 def test_filter_provider_tools_returns_the_same_object_when_unrestricted() -> None:
-    tools: list[dict[str, Any]] = [_CHAT_FN, _HOSTED_SEARCH, _ODD]
-    assert UNRESTRICTED.filter_provider_tools(tools) is tools
+    call_site: list[dict[str, Any]] = [_CHAT_FN, _ODD]
+    added: list[dict[str, Any]] = [_HOSTED_SEARCH, _CONFIGURED_LOOKUP]
+    assert UNRESTRICTED.filter_provider_tools(call_site) is call_site
+    assert UNRESTRICTED.filter_provider_tools(call_site, None) is call_site
+    assert UNRESTRICTED.filter_provider_tools(call_site, []) is call_site
+    assert UNRESTRICTED.filter_provider_tools(None, added) is added
     assert UNRESTRICTED.filter_provider_tools(None) is None
+    # Both sources: the provider's own concatenation, call site first.
+    assert UNRESTRICTED.filter_provider_tools(call_site, added) == [*call_site, *added]
 
 
-def test_hosted_denied_keeps_call_site_functions_and_drops_every_hosted_tool() -> None:
-    tools = [_CHAT_FN, _HOSTED_SEARCH, _RESPONSES_FN, _HOSTED_CODE, _ODD]
-    assert HOSTED_DENIED.filter_provider_tools(tools) == [_CHAT_FN, _RESPONSES_FN]
+def test_hosted_denied_keeps_only_the_call_site_entries() -> None:
+    call_site = [_CHAT_FN, _RESPONSES_FN, _MINTING_FN]
+    added = [_HOSTED_SEARCH, _CONFIGURED_LOOKUP, _HOSTED_CODE, _ODD]
+    kept = HOSTED_DENIED.filter_provider_tools(call_site, added)
+    assert kept == call_site
+    assert all(entry is original for entry, original in zip(kept or [], call_site, strict=True))
+
+
+def test_hosted_denied_tells_a_configured_function_from_the_call_sites_by_source() -> None:
+    """A configured function with the call site's own name is still configured."""
+    kept = HOSTED_DENIED.filter_provider_tools([_CALL_SITE_EVALUATE], [_CONFIGURED_EVALUATE])
+    assert kept == [_CALL_SITE_EVALUATE]
+    assert kept is not None and kept[0] is _CALL_SITE_EVALUATE
+
+
+def test_hosted_denied_when_configured_tools_replace_the_call_sites() -> None:
+    """Codex: configured ``extra_body.tools`` replace the supplied functions."""
+    replaced = HOSTED_DENIED.filter_provider_tools(
+        None, [_CONFIGURED_EVALUATE, _CONFIGURED_LOOKUP, _HOSTED_SEARCH]
+    )
+    assert replaced == []
+    allowlisted = TurnAuthority(tools=frozenset({"lookup", "web_search"}))
+    assert allowlisted.filter_provider_tools(
+        None, [_CONFIGURED_EVALUATE, _CONFIGURED_LOOKUP, _HOSTED_SEARCH]
+    ) == [_CONFIGURED_LOOKUP, _HOSTED_SEARCH]
+
+
+def test_hosted_denied_with_a_restriction_also_checks_the_call_site() -> None:
+    authority = TurnAuthority(tools=frozenset({"read_file", "lookup"})).intersect(HOSTED_DENIED)
+    kept = authority.filter_provider_tools(
+        [_CHAT_FN, _RESPONSES_FN, _MINTING_FN], [_CONFIGURED_LOOKUP, _HOSTED_SEARCH]
+    )
+    assert kept == [_CHAT_FN]
 
 
 def test_allowlist_names_hosted_tools_by_type() -> None:
     authority = TurnAuthority(tools=frozenset({"read_file", "web_search"}))
-    tools = [_CHAT_FN, _RESPONSES_FN, _HOSTED_SEARCH, _HOSTED_CODE, _MINTING_FN]
-    assert authority.filter_provider_tools(tools) == [_CHAT_FN, _HOSTED_SEARCH]
+    kept = authority.filter_provider_tools(
+        [_CHAT_FN, _RESPONSES_FN, _MINTING_FN], [_HOSTED_SEARCH, _HOSTED_CODE]
+    )
+    assert kept == [_CHAT_FN, _HOSTED_SEARCH]
 
 
-def test_read_only_drops_hosted_tools_and_keeps_registry_functions() -> None:
+def test_read_only_keeps_call_site_functions_and_drops_every_added_tool() -> None:
+    """Nothing proves a configured function or a hosted tool side-effect free."""
     authority = TurnAuthority(read_only=True)
-    assert authority.filter_provider_tools([_CHAT_FN, _HOSTED_SEARCH]) == [_CHAT_FN]
+    kept = authority.filter_provider_tools([_CHAT_FN], [_HOSTED_SEARCH, _CONFIGURED_LOOKUP])
+    assert kept == [_CHAT_FN]
 
 
 def test_minting_functions_never_reach_a_restricted_provider_call() -> None:
     authority = TurnAuthority(tools=frozenset({"send_session_message"}))
     assert authority.filter_provider_tools([_MINTING_FN]) == []
+    assert authority.filter_provider_tools(None, [_MINTING_FN]) == []
 
 
 def test_bedrock_shapes_and_the_kept_placeholder() -> None:
+    keep = frozenset({"nanobot_noop"})
     authority = TurnAuthority(tools=frozenset())
-    tools = [_BEDROCK_FN, _BEDROCK_PLACEHOLDER]
-    assert authority.filter_provider_tools(tools, keep_names=frozenset({"nanobot_noop"})) == [
+    assert authority.filter_provider_tools([_BEDROCK_FN], [_BEDROCK_PLACEHOLDER], keep_names=keep) == [
         _BEDROCK_PLACEHOLDER
     ]
-    assert TurnAuthority(tools=frozenset({"read_file"})).filter_provider_tools(tools) == [
-        _BEDROCK_FN
-    ]
+    assert TurnAuthority(tools=frozenset({"read_file"})).filter_provider_tools(
+        [_BEDROCK_FN], [_BEDROCK_PLACEHOLDER]
+    ) == [_BEDROCK_FN]
+    assert HOSTED_DENIED.filter_provider_tools(
+        [_BEDROCK_FN], [_BEDROCK_PLACEHOLDER], keep_names=keep
+    ) == [_BEDROCK_FN, _BEDROCK_PLACEHOLDER]
 
 
 def test_for_auxiliary() -> None:
@@ -309,6 +403,15 @@ MALFORMED: list[Any] = [
     {**_VALID, "tools": [" a"]},
     {**_VALID, "tools": ["a", "a"]},
     {**_VALID, "tools": {"a": True}},
+    # One identifier rule for stored names, the grant's after splitting.
+    {**_VALID, "tools": ["a\tb"]},
+    {**_VALID, "tools": ["a\nb"]},
+    {**_VALID, "tools": ["a\u00a0b"]},
+    {**_VALID, "tools": ["a,b"]},
+    {**_VALID, "tools": ["a;b"]},
+    {**_VALID, "tools": ["caf\u00e9"]},
+    {**_VALID, "tools": ["a" * (MAX_TOOL_NAME_LENGTH + 1)]},
+    {**_VALID, "tools": [f"t{index}" for index in range(MAX_TOOLS + 1)]},
     {**_VALID, "read_only": "false"},
     {**_VALID, "read_only": 0},
     {**_VALID, "read_only": None},
@@ -330,6 +433,21 @@ def test_valid_stored_form_reads() -> None:
     assert from_stored(_VALID) == TurnAuthority(tools=frozenset({"a"}), skill="s")
 
 
+def test_stored_identifiers_at_the_limits_read() -> None:
+    names = ["mcp_ziggy-work_work_schedule_list", "openrouter:web_search", "a.b", "A9"]
+    assert from_stored({**_VALID, "tools": names}).tools == frozenset(names)
+    longest = "a" * MAX_TOOL_NAME_LENGTH
+    assert from_stored({**_VALID, "tools": [longest]}).tools == frozenset({longest})
+    most = [f"t{index}" for index in range(MAX_TOOLS)]
+    assert from_stored({**_VALID, "tools": most}).tools == frozenset(most)
+
+
+def test_the_limits_are_what_a_provider_request_can_carry() -> None:
+    """OpenAI-shaped APIs cap a function name at 64 characters and a request at 128 tools."""
+    assert MAX_TOOL_NAME_LENGTH == 64
+    assert MAX_TOOLS == 128
+
+
 # -- grants ---------------------------------------------------------------------
 
 
@@ -347,6 +465,11 @@ def test_grant_parses_and_narrows() -> None:
     authority = grant.as_authority(origin_task_id="t")
     assert authority == TurnAuthority(tools=frozenset({"a", "b"}), read_only=True, skill="s")
     assert authority.origin_task_id == "t"
+    # The grant splits on commas and any whitespace, then checks each name.
+    split = parse_turn_grant(
+        {TURN_GRANT_METADATA_KEY: {"allowed_tools": "a\tb\nc\u00a0d,e"}}
+    )
+    assert split is not None and split.allowed_tools == frozenset("abcde")
     empty = parse_turn_grant({TURN_GRANT_METADATA_KEY: {"allowed_tools": []}})
     assert empty is not None and empty.allowed_tools == frozenset()
 
@@ -364,6 +487,10 @@ def test_grant_parses_and_narrows() -> None:
         {"allowed_tools": ["a", 1]},
         {"read_only": "yes"},
         {"read_only": 1},
+        {"allowed_tools": "read_file;exec"},
+        {"allowed_tools": ["caf\u00e9"]},
+        {"allowed_tools": "a" * (MAX_TOOL_NAME_LENGTH + 1)},
+        {"allowed_tools": " ".join(f"t{index}" for index in range(MAX_TOOLS + 1))},
     ],
 )
 def test_malformed_grant_refuses(raw: Any) -> None:

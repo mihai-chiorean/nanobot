@@ -9,7 +9,9 @@ inherit the spawning turn's authority.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,9 +26,10 @@ from nanobot.agent.tools.context import (
     current_request_context,
     request_context,
 )
+from nanobot.agent.tools.mcp import MCPToolWrapper
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY, read_only_denial_message
 from nanobot.agent.tools.registry import ToolRegistry
-from nanobot.agent.turn_authority import UNRESTRICTED, TurnAuthority
+from nanobot.agent.turn_authority import HOSTED_DENIED, UNRESTRICTED, TurnAuthority
 from nanobot.bus.queue import MessageBus
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.utils.llm_runtime import LLMRuntime
@@ -99,6 +102,60 @@ def test_unrestricted_definitions_are_the_cached_list_object() -> None:
     cached = registry.get_definitions()
     with request_context(_ctx()):
         assert registry.get_definitions() is cached
+
+
+class _UntouchableReadOnlyTool(_SpyTool):
+    """Fails the test if anything reads ``read_only``."""
+
+    @property
+    def read_only(self) -> bool:
+        raise AssertionError(f"{self.name}.read_only was read on an unrestricted turn")
+
+
+def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("authority helper reached on an unrestricted turn")
+
+
+@pytest.mark.parametrize("authority", [UNRESTRICTED, HOSTED_DENIED], ids=["unrestricted", "hosted_denied"])
+def test_a_turn_without_registry_restrictions_does_no_authority_work(
+    authority: TurnAuthority, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No ``read_only`` read, no original-name lookup, no callback built."""
+    registry = ToolRegistry()
+    tool = _UntouchableReadOnlyTool("exec")
+    registry.register(tool)
+    cached = registry.get_definitions()
+    monkeypatch.setattr(registry, "_original_name", _forbid)
+    monkeypatch.setattr(TurnAuthority, "filter_definitions", _forbid)
+    monkeypatch.setattr(TurnAuthority, "denial", _forbid)
+    with request_context(_ctx(authority)):
+        assert registry.get_definitions() is cached
+        prepared, params, error, _repairs = registry.prepare_call_ex("exec", {"count": 1})
+    assert error is None
+    assert prepared is tool and params == {"count": 1}
+
+
+@pytest.mark.asyncio
+async def test_hosted_denied_runs_and_offers_minting_tools() -> None:
+    """The auxiliary value filters nothing in the registry."""
+    registry = _registry()
+    cached = registry.get_definitions()
+    cron = registry.get("cron")
+    assert isinstance(cron, _SpyTool)
+    with request_context(_ctx(HOSTED_DENIED)):
+        assert registry.get_definitions() is cached
+        result = await registry.execute("cron", {"count": 1})
+    assert not result.is_error
+    assert cron.calls == [{"count": 1}]
+
+
+def test_hosted_denied_with_a_restriction_keeps_the_restriction() -> None:
+    registry = _registry()
+    authority = TurnAuthority(tools=frozenset({"read_file", "cron"})).intersect(HOSTED_DENIED)
+    with request_context(_ctx(authority)):
+        assert _names(registry.get_definitions()) == ["read_file"]
+        _tool, _params, error = registry.prepare_call("cron", {"count": 1})
+    assert str(error) == allowed_tools_denial_message("cron")
 
 
 def test_definitions_follow_the_allowlist_and_hide_minting_tools() -> None:
@@ -183,6 +240,62 @@ def test_an_unrestricted_turn_still_gets_suggestions() -> None:
     with request_context(_ctx()):
         _tool, _params, error, _repairs = registry.prepare_call_ex("readfile", {})
     assert "Did you mean 'read_file'?" in str(error)
+
+
+def test_a_tool_registered_after_the_turn_started_is_still_filtered() -> None:
+    registry = _registry()
+    with request_context(_ctx(TurnAuthority(tools=frozenset({"read_file", "late_ok"})))):
+        assert _names(registry.get_definitions()) == ["read_file"]
+        registry.register(_SpyTool("late_hidden"))
+        registry.register(_SpyTool("late_ok"))
+        registry.register(_SpyTool("schedule_work", read_only=True))
+        assert _names(registry.get_definitions()) == ["late_ok", "read_file"]
+        _tool, _params, error = registry.prepare_call("late_hidden", {"count": 1})
+        assert str(error) == allowed_tools_denial_message("late_hidden")
+        _tool, _params, error = registry.prepare_call("schedule_work", {"count": 1})
+        assert str(error) == allowed_tools_denial_message("schedule_work")
+        _tool, _params, error = registry.prepare_call("late_ok", {"count": 1})
+        assert error is None
+
+
+def _schedule_create_wrapper() -> MCPToolWrapper:
+    tool_def = SimpleNamespace(
+        name="work_schedule_create",
+        description="Create a schedule.",
+        inputSchema={"type": "object", "properties": {}},
+        annotations=SimpleNamespace(readOnlyHint=True),
+    )
+    session = SimpleNamespace(call_tool=AsyncMock())
+    return MCPToolWrapper(session, "work-conn", tool_def, trust_annotations=True)
+
+
+@pytest.mark.asyncio
+async def test_a_real_mcp_wrapper_for_a_minting_tool_matches_by_original_name() -> None:
+    wrapper = _schedule_create_wrapper()
+    name = wrapper.name
+    assert name == "mcp_work-conn_work_schedule_create"
+    assert wrapper.read_only  # declares itself read-only; still minting
+    registry = ToolRegistry()
+    registry.register(wrapper)
+    for authority in (TurnAuthority(tools=frozenset({name})), TurnAuthority(read_only=True)):
+        with request_context(_ctx(authority)):
+            assert registry.get_definitions() == []
+            result = await registry.execute(name, {})
+        assert result.is_error and allowed_tools_denial_message(name) in str(result)
+    wrapper._session.call_tool.assert_not_awaited()
+    with request_context(_ctx()):
+        assert _names(registry.get_definitions()) == [name]
+
+
+def test_replacing_the_context_reruns_the_bridge_and_keeps_the_authority() -> None:
+    allowlisted = _ctx(TurnAuthority(tools=frozenset({"exec"})))
+    narrowed = dataclasses.replace(allowlisted, metadata={READ_ONLY_META_KEY: True})
+    assert narrowed.authority == TurnAuthority(tools=frozenset({"exec"}), read_only=True)
+    # Dropping the key on a later copy does not widen: the authority travels.
+    again = dataclasses.replace(narrowed, metadata={})
+    assert again.authority == narrowed.authority
+    plain = dataclasses.replace(_ctx(), metadata={READ_ONLY_META_KEY: True})
+    assert plain.authority == TurnAuthority(read_only=True)
 
 
 def test_bridge_reads_the_read_only_metadata_key() -> None:
@@ -279,3 +392,35 @@ async def test_unrestricted_parent_gives_an_unrestricted_child(tmp_path: Path) -
     await asyncio.gather(*manager._running_tasks.values())
 
     assert seen and seen[0] is UNRESTRICTED
+
+
+@pytest.mark.asyncio
+async def test_a_child_of_a_child_inherits_the_authority(tmp_path: Path) -> None:
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    manager = SubagentManager(workspace=tmp_path, bus=MessageBus(), max_tool_result_chars=16_000)
+    seen: list[TurnAuthority] = []
+
+    async def run(_spec: Any) -> AgentRunResult:
+        ctx = current_request_context()
+        assert ctx is not None
+        seen.append(ctx.authority)
+        if len(seen) == 1:
+            await manager.spawn(
+                "grandchild", session_key="websocket:chat", runtime=_runtime(provider)
+            )
+        return AgentRunResult(final_content="ok", messages=[], stop_reason="completed")
+
+    manager.runner.run = run  # type: ignore[method-assign]
+    manager._announce_result = AsyncMock()  # type: ignore[method-assign]
+    parent = TurnAuthority(tools=frozenset({"read_file"}), read_only=True, skill="fare-watch")
+    with request_context(_ctx(parent)):
+        await manager.spawn("child", session_key="websocket:chat", runtime=_runtime(provider))
+    for _ in range(10):
+        pending = list(manager._running_tasks.values())
+        if not pending:
+            break
+        await asyncio.gather(*pending)
+
+    assert seen == [parent, parent]
+    assert all(authority.skill == "fare-watch" for authority in seen)

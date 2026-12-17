@@ -17,9 +17,10 @@ New module `nanobot/agent/turn_authority.py`. It owns all of the following:
 | Name | What it is |
 |---|---|
 | `TurnAuthority` (frozen dataclass) | `tools: frozenset[str] \| None` (None = no list), `read_only: bool`, `skill: str \| None`, `origin_task_id: str \| None` (provenance for logs only, never read for ownership, not part of equality), `hosted_denied: bool` (set only by the auxiliary value; never stored) |
-| `UNRESTRICTED`, `HOSTED_DENIED` | Singletons. `UNRESTRICTED.is_unrestricted` is true. `HOSTED_DENIED` removes every provider-hosted or configured tool from the final provider list and keeps the function definitions the call site passes itself; it filters nothing in the registry. |
+| `UNRESTRICTED`, `HOSTED_DENIED` | Singletons. `UNRESTRICTED.is_unrestricted` is true. `HOSTED_DENIED` removes every provider-hosted or configured tool from the final provider list and keeps the entries the call site passes itself; it filters nothing in the registry. |
+| `restricts_registry`, `hosted_denied`, `is_unrestricted` | Two separate predicates. `restricts_registry` (an allowlist, `read_only` or a skill binding) is what narrows the registry's definitions and execution and denies `MINTING_TOOLS`. `hosted_denied` acts only on the provider list. `is_unrestricted` means neither. `HOSTED_DENIED` intersected with a real restriction keeps that restriction. The registry tests `restricts_registry` before calling any authority helper, so a turn without one does no new work. |
 | `TurnAuthority.intersect(other)` | The only combining operation. Sets intersect, `read_only` ORs, and different non-null skills refuse. The result is never wider than either input. |
-| `allows(name, tool_is_read_only)`, `filter_definitions(defs)`, `filter_provider_tools(tools)` | Checks used by the enforcement points. Hosted tools match by their `type` (keeps the branch's `hosted_tool_name`). In the provider list, hosted tools go on `read_only` and `hosted_denied` (nothing proves a hosted tool side-effect free), and otherwise stay only when the allowlist names their type. Function entries (Chat, Responses and Bedrock `toolSpec` shapes) are checked against the allowlist and `MINTING_TOOLS`; `read_only` was already applied to them by the registry. Names passed as `keep_names` stay (Bedrock's placeholder tool). Unrecognised entries go on a restricted call. |
+| `allows(name, tool_is_read_only)`, `filter_definitions(defs)`, `filter_provider_tools(call_site_tools, added_tools)` | Checks used by the enforcement points. The provider filter takes its two sources separately, because names cannot tell a configured function from the call site's own: `call_site_tools` is what the call site passed (`None` when the provider does not send it, as Codex does when configured tools replace it), `added_tools` is everything the provider or its configuration adds. The result is the provider's concatenation, call site first. `hosted_denied` drops every added entry. A registry restriction checks call-site functions against the allowlist and `MINTING_TOOLS` (`read_only` was already applied by the registry) and checks added entries strictly: they stay only when the allowlist names them (hosted tools by their `type`, keeping the branch's `hosted_tool_name`), never on `read_only` (nothing proves an added tool side-effect free), and never under a minting name. Added entries named in `keep_names` stay (Bedrock's placeholder tool). Unrecognised entries go on a restricted call. |
 | `for_auxiliary()` | Returns `UNRESTRICTED` for an unrestricted turn and `HOSTED_DENIED` otherwise. Used by title, evaluator, structured output and runner finalize; not by consolidation (§4d). |
 | `TurnGrant` | A request to narrow a turn: `{skill, allowed_tools, read_only}` under inbound metadata key `turn_grant`. Only minting sites create one: the Work hub, Work REST create, and the cron work runner. Channel adapters drop a client-supplied `turn_grant`. A grant can only narrow. |
 | `AuthorityRefused` | Raised when the authority cannot be resolved. |
@@ -225,8 +226,17 @@ Also settled while building steps 1 and 2:
 
 - `origin_task_id` takes no part in equality, so `intersect` is commutative and the step 4 join barrier compares
   only what limits a turn.
-- An authority that names a skill counts as restricted even without an allowlist, so `MINTING_TOOLS` are denied
-  in skill sessions (§6).
+- A skill with no `allowed-tools` key means **no allowlist filter**, not "unrestricted". The authority still names
+  the skill, so the session stays bound to it: the binding is stored with the session, the skill is resolved
+  again every turn (and narrows the turn if the skill later gains a list), a turn for a different skill refuses,
+  and `MINTING_TOOLS` stay denied in the skill session (§6).
+- `restricts_registry` and `hosted_denied` are separate predicates (review of steps 1-2): `HOSTED_DENIED` alone
+  leaves the registry untouched, minting tools included, and only empties the provider-added part of the list.
+- Tool names follow one identifier rule wherever an authority holds them: ASCII letters, digits and `_ - . :`, at
+  most 64 characters, at most 128 names. A grant or skill value is split on commas and whitespace first and each
+  token is checked; a stored entry is never split, so a tab, newline, non-breaking space or comma inside it
+  refuses. 64 is the function-name limit of OpenAI-shaped APIs and the MCP wrapper's own limit; 128 is the most
+  tools one such request carries. Anything outside refuses (`AuthorityRefused`).
 - `MINTING_TOOLS` are hidden and refused on every restricted turn, including a `read_only` turn whose minting tool
   declares itself read-only. The Work connector tools matched by MCP original name are `work_schedule_create`
   and `work_schedule_update`.
