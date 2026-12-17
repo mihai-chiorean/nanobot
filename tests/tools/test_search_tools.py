@@ -848,7 +848,7 @@ async def test_unrestricted_grep_still_follows_file_symlink(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_restricted_find_files_skips_file_symlink_pointing_outside_workspace(
+async def test_restricted_find_files_still_lists_file_symlink_pointing_outside_workspace(
     tmp_path: Path,
 ) -> None:
     outside_dir = tmp_path.parent / "outside-find-symlink"
@@ -858,21 +858,16 @@ async def test_restricted_find_files_skips_file_symlink_pointing_outside_workspa
     (tmp_path / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
     _make_file_link(tmp_path / "leak", secret)
 
+    # find_files only lists names, so the symlink's own name inside the
+    # workspace stays visible (MIT-2402 negative control: no over-restriction).
     tool = FindFilesTool(workspace=tmp_path, allowed_dir=tmp_path)
     listing = await tool.execute(path=".", query="leak")
-    content = await GrepTool(workspace=tmp_path, allowed_dir=tmp_path).execute(
-        pattern="NEEDLE", path="."
-    )
-
-    # Listing the symlink's own name inside the workspace is fine.
     assert "leak" in listing
-    # But neither tool may read or match content through it.
-    assert "NEEDLE-out" not in content
-    assert "NEEDLE-in" in content
+    assert "secret.txt" not in listing
 
 
 @pytest.mark.asyncio
-async def test_restricted_find_files_skips_symlink_chain_pointing_outside_workspace(
+async def test_restricted_find_files_still_lists_symlink_chain_pointing_outside_workspace(
     tmp_path: Path,
 ) -> None:
     outside_dir = tmp_path.parent / "outside-find-chain"
@@ -883,16 +878,15 @@ async def test_restricted_find_files_skips_symlink_chain_pointing_outside_worksp
     _make_file_link(tmp_path / "hop1", secret)
     _make_file_link(tmp_path / "hop2", tmp_path / "hop1")
 
+    # The link names are listed (they live inside the workspace), but the
+    # outside content must never be matched through them.
     tool = FindFilesTool(workspace=tmp_path, allowed_dir=tmp_path)
     listing = await tool.execute(path=".", query="hop")
+    assert "hop1" in listing
+    assert "hop2" in listing
     content = await GrepTool(workspace=tmp_path, allowed_dir=tmp_path).execute(
         pattern="NEEDLE", path="."
     )
-
-    # The link names are listed (they are inside the workspace), but the
-    # outside content must never be matched through them.
-    assert "hop1" in listing
-    assert "hop2" in listing
     assert "NEEDLE-out" not in content
     assert "NEEDLE-in" in content
 

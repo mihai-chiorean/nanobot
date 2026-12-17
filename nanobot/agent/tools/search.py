@@ -19,6 +19,8 @@ from typing import Any, Iterable, Iterator, TypeVar
 
 from nanobot.agent.tools.base import ToolResult
 from nanobot.agent.tools.filesystem import ListDirTool, _FsTool
+from nanobot.security.workspace_access import current_tool_workspace
+from nanobot.security.workspace_policy import is_path_allowed
 from nanobot.utils.document import (
     LocatedDocumentLine,
     PdfPageRangeError,
@@ -203,14 +205,48 @@ class _SearchTool(_FsTool):
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d not in self._IGNORE_DIRS and not self._is_history_path(current / d)
+                if d not in self._IGNORE_DIRS
+                and not self._is_history_path(current / d)
+                and self._walk_path_allowed(current / d)
             )
             for filename in sorted(filenames):
                 file_path = current / filename
                 # A file symlink can point into history/; check the target.
                 if self._is_history_path(file_path):
                     continue
+                # MIT-2402: a file symlink inside the workspace can resolve
+                # outside the allowed roots; never open or report it unless
+                # its target is contained like any direct path would be.
+                if not self._walk_path_allowed(file_path):
+                    continue
                 yield file_path
+
+    def _walk_path_allowed(self, path: Path) -> bool:
+        """True when *path* resolves inside the allowed roots.
+
+        Mirrors the containment check ``_resolve`` applies to direct paths:
+        a walked entry whose resolved location escapes the allowed roots
+        (a ``..`` traversal or a symlink pointing out of the workspace) must
+        not be opened or reported. Unrestricted tools have no boundary.
+        """
+        if not self._restrict_to_workspace:
+            return True
+        access = current_tool_workspace(
+            self._workspace,
+            restrict_to_workspace=self._restrict_to_workspace,
+            sandbox_restricts_workspace=self._sandbox_restricts_workspace,
+        )
+        allowed_root = self._effective_allowed_root(access.allowed_root)
+        if allowed_root is None:
+            return True
+        try:
+            resolved = Path(path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return is_path_allowed(
+            resolved,
+            [allowed_root, *self._extra_read_allowed_dirs],
+        )
 
 
 class FindFilesTool(_SearchTool):
@@ -314,6 +350,10 @@ class FindFilesTool(_SearchTool):
                         continue
                     if self._is_history_path(Path(raw_entry.path)):
                         continue
+                    # MIT-2402: find_files only lists names, never content.
+                    # Listing a file symlink's own name inside the workspace
+                    # is fine even when it points out; grep's walk performs
+                    # the containment skip before anything is opened.
 
                     entry = self._entry(Path(raw_entry.path), root, is_dir=is_dir)
                     sort_path = entry.display_path + ("/" if is_dir else "")
