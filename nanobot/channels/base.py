@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from loguru import logger
 
-from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage, OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.pairing import (
     PAIRING_CODE_META_KEY,
@@ -16,6 +16,7 @@ from nanobot.pairing import (
     generate_code,
     is_approved,
 )
+
 # Ziggy-local (fork): prompt-injection detection / input sanitisation.
 from nanobot.utils.security import sanitize_input
 
@@ -23,11 +24,11 @@ from nanobot.utils.security import sanitize_input
 class BaseChannel(ABC):
     """
     Abstract base class for chat channel implementations.
-    
+
     Each channel (Telegram, Discord, etc.) should implement this interface
     to integrate with the nanobot message bus.
     """
-    
+
     name: str = "base"
     display_name: str = "Base"
     send_progress: bool = True
@@ -37,7 +38,7 @@ class BaseChannel(ABC):
     def __init__(self, config: Any, bus: MessageBus):
         """
         Initialize the channel.
-        
+
         Args:
             config: Channel-specific configuration.
             bus: The message bus for communication.
@@ -77,24 +78,24 @@ class BaseChannel(ABC):
     async def start(self) -> None:
         """
         Start the channel and begin listening for messages.
-        
+
         This should be a long-running async task that:
         1. Connects to the chat platform
         2. Listens for incoming messages
         3. Forwards messages to the bus via _handle_message()
         """
         pass
-    
+
     @abstractmethod
     async def stop(self) -> None:
         """Stop the channel and clean up resources."""
         pass
-    
+
     @abstractmethod
     async def send(self, msg: OutboundMessage) -> None:
         """
         Send a message through this channel.
-        
+
         Args:
             msg: The message to send.
 
@@ -262,7 +263,7 @@ class BaseChannel(ABC):
         # closed and get a pairing code instead -- migrate them to the full
         # "<id>|<username>" token. See UPGRADE-NOTES.md.
         return False
-    
+
     async def _handle_message(
         self,
         sender_id: str,
@@ -345,7 +346,7 @@ class BaseChannel(ABC):
                     sender_id,
                 )
             return None
-        
+
         # Sanitize input for prompt injection defense
         sanitized_content, was_injection = sanitize_input(content)
 
@@ -369,6 +370,9 @@ class BaseChannel(ABC):
             return None
 
         meta = metadata or {}
+        if INBOUND_META_INBOX_REDELIVERY in meta:
+            # Minted only by the start-up inbox sweep, never by a client.
+            meta = {k: v for k, v in meta.items() if k != INBOUND_META_INBOX_REDELIVERY}
         if self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
 

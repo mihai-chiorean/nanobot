@@ -81,6 +81,7 @@ _RUNTIME_CHECKPOINT_SUFFIX = ".checkpoint.json"
 _FORK_VOLATILE_METADATA_KEYS = {
     "goal_state",
     "pending_user_turn",
+    "pending_user_turn_sources",
     "pending_user_followups",
     "runtime_checkpoint",
     "session_handle",

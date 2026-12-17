@@ -425,6 +425,45 @@ async def test_shutdown_does_not_report_the_turn_as_cancelled(rig: _Rig) -> None
     metadata = SessionManager(rig.loop.sessions.workspace).get_or_create(KEY).metadata
     assert isinstance(metadata.get(RUNTIME_CHECKPOINT_KEY), dict)
 
+    # MIT-2406: the next start offers the turn for recovery, and the inbox
+    # redelivery of its message is dropped instead of running it again.
+    workspace = rig.loop.sessions.workspace
+    bus = MessageBus()
+    sessions = SessionManager(workspace)
+    recovery = RecoveryCoordinator(sessions, bus)
+    await recovery.scan()
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.generation = GenerationSettings()
+    provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="again"))
+    restarted = AgentLoop(
+        bus=bus,
+        provider=provider,
+        workspace=workspace,
+        model="test-model",
+        session_manager=sessions,
+        recovery_admission=recovery,
+        memory_index_enabled=False,
+    )
+    # Republished as the start-up inbox sweep does, with its marker.
+    for record in await inbox.recoverable():
+        record.message.metadata["_inbox_redelivery"] = True
+        await bus.publish_inbound(record.message)
+    running = asyncio.create_task(restarted.run())
+    try:
+        for _ in range(250):
+            if bus.inbound.qsize() == 0 and not restarted._pending_queues:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)
+    finally:
+        restarted.stop()
+        await asyncio.wait_for(running, timeout=5)
+    provider.chat_stream_with_retry.assert_not_awaited()
+    state = sessions.get_or_create(KEY).metadata["webui_recovery"]
+    assert state["status"] == "awaiting_user"
+    assert [record.client_message_id for record in await inbox.recoverable()] == ["cm-turn"]
+
 
 async def test_stop_of_a_queued_recovery_continuation_ends_it(rig: _Rig) -> None:
     """A continuation queued by recovery has a turn id but no ingress owner."""

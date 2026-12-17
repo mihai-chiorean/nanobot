@@ -122,6 +122,13 @@ class SessionInfo:
         }
 
 
+def _public_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Session metadata without runtime-private inbox receipts (MIT-2406)."""
+    from nanobot.session.recovery import public_session_metadata
+
+    return deepcopy(public_session_metadata(metadata))
+
+
 def snapshot_from_session(
     session: Any,
     *,
@@ -134,7 +141,7 @@ def snapshot_from_session(
         key=session.key,
         created_at=session.created_at.isoformat(),
         updated_at=session.updated_at.isoformat(),
-        metadata=deepcopy(session.metadata),
+        metadata=_public_metadata(session.metadata),
         messages=messages,
     )
 
@@ -156,7 +163,7 @@ def snapshot_from_payload(
         key=str(payload.get("key") or ""),
         created_at=payload.get("created_at"),
         updated_at=payload.get("updated_at"),
-        metadata=deepcopy(dict(cast(Mapping[str, Any], payload.get("metadata") or {}))),
+        metadata=_public_metadata(cast(Mapping[str, Any], payload.get("metadata") or {})),
         messages=messages,
     )
 

@@ -16,6 +16,11 @@ OUTBOUND_META_AGENT_UI = "_agent_ui"
 # services. Never accept these keys verbatim from an untrusted client.
 INBOUND_META_RUNTIME_CONTROL = "_runtime_control"
 INBOUND_META_USER_SHELL = "_user_shell"
+# MIT-2406: stamped by the WebSocket channel's start-up inbox sweep on each
+# message it republishes from the durable chat inbox. Only stamped messages
+# are checked against what the session already holds; channel ingress strips
+# the key from anything a client sends.
+INBOUND_META_INBOX_REDELIVERY = "_inbox_redelivery"
 # Ziggy-local (MIT-1010). Present only on turns that belong to a shared room:
 # guest frames arriving on a room-credentialled connection, and owner turns in a
 # session whose metadata says ``shared_room``. Value is
