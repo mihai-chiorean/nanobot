@@ -62,6 +62,7 @@ from nanobot.agent.tools.context import (
     reset_turn_idempotency_scope,
 )
 from nanobot.agent.tools.exec_session import ExecSessionManager
+from nanobot.agent.tools.execution import record_denied_call
 from nanobot.agent.tools.file_state import FileStateStore, bind_file_states, reset_file_states
 from nanobot.agent.tools.message import capture_message_deliveries
 from nanobot.agent.tools.publish_file import (
@@ -72,8 +73,6 @@ from nanobot.agent.tools.publish_file import (
 from nanobot.agent.tools.read_only import read_only_turn
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.runtime_control import AgentRuntimeControl
-
-from nanobot.agent.tools.execution import record_denied_call
 
 # Ziggy-local (fork, MIT-1014): marker for the trusted user `!<command>` path.
 from nanobot.agent.tools.shell import USER_SHELL_COMMAND_ATTR

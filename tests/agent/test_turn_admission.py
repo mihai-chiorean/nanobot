@@ -34,7 +34,6 @@ from nanobot.agent.turn_authority import (
     AuthorityRefused,
     TurnAuthority,
     TurnGrant,
-    from_stored,
     resolve,
 )
 from nanobot.bus.events import InboundMessage
