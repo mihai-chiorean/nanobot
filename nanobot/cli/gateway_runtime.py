@@ -597,6 +597,18 @@ async def _close_gateway_runtime(
     # Some SDKs swallow task cancellation while attempting to reconnect.
     # Close channel transports before waiting for their runners to exit.
     await channels.stop_all()
+    # The title backfill writes sessions through the gateway's own manager;
+    # cancel it before the session flush below (MIT-2256). The wait is bounded
+    # like the task wait below; a run left behind commits nothing once stopped.
+    websocket_channel = getattr(channels, "channels", {}).get("websocket")
+    title_backfill = getattr(
+        getattr(websocket_channel, "gateway", None), "title_backfill", None
+    )
+    if title_backfill is not None:
+        try:
+            await title_backfill.stop(timeout=task_wait_timeout)
+        except Exception as exc:  # noqa: BLE001 - shutdown must proceed
+            logger.warning("Title backfill stop failed: {}", type(exc).__name__)
     for task in tasks:
         if not task.done():
             task.cancel()
@@ -966,6 +978,11 @@ def _run_gateway(
     def _webui_runtime_model_name() -> str | None:
         return agent.model.strip() or None
 
+    def _webui_resolve_session_runtime(session: Any) -> Any:
+        # The chat's own preset, exactly what a live turn for this session
+        # would run on (review point 2).
+        return agent.runtime_for_session(session)
+
     def _webui_refresh_runtime_config() -> None:
         agent.refresh_runtime_config()
 
@@ -989,6 +1006,7 @@ def _run_gateway(
         local_trigger_store=trigger_store,
         webui_runtime_model_name=_webui_runtime_model_name,
         webui_refresh_runtime_config=_webui_refresh_runtime_config,
+        webui_resolve_session_runtime=_webui_resolve_session_runtime,
         webui_cron_pending_job_ids=agent.pending_cron_job_ids_for_session,
         webui_session_context_window=agent.session_context_window_tokens,
         webui_local_trigger_pending_ids=agent.pending_local_trigger_ids_for_session,

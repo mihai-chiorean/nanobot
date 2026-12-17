@@ -113,6 +113,7 @@ class ChannelManager:
         ) = None,
         config_path: Path | None = None,
         webui_gateway_models: Callable[[], Any] | None = None,
+        webui_resolve_session_runtime: Callable[[Any], Any] | None = None,
     ):
         if config_path is None:
             from nanobot.config.loader import get_config_path
@@ -135,6 +136,7 @@ class ChannelManager:
         self._webui_mcp_runtime_status = webui_mcp_runtime_status
         self._webui_mcp_reload = webui_mcp_reload
         self._webui_gateway_models = webui_gateway_models
+        self._webui_resolve_session_runtime = webui_resolve_session_runtime
         self._webui_skill_state_action = webui_skill_state_action
         self._webui_recovery_action = webui_recovery_action
         self.channels: dict[str, BaseChannel] = {}
@@ -216,6 +218,7 @@ class ChannelManager:
                 skill_state_action=self._webui_skill_state_action,
                 recovery_action=self._webui_recovery_action,
                 gateway_models=self._webui_gateway_models,
+                resolve_session_runtime=self._webui_resolve_session_runtime,
                 logger=logger,
             )
             kwargs["gateway"] = gateway
