@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -754,6 +755,174 @@ async def test_search_tools_reject_paths_outside_workspace(tmp_path: Path) -> No
     grep_result = await grep_tool.execute(pattern="secret", path=str(outside))
 
     assert grep_result.startswith("Error:")
+
+
+def _make_file_link(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            pytest.skip(completed.stderr.strip() or completed.stdout.strip())
+        return
+
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+
+@pytest.mark.asyncio
+async def test_restricted_grep_skips_file_symlink_pointing_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.parent / "outside-grep-symlink"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (tmp_path / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "leak", secret)
+
+    tool = GrepTool(workspace=tmp_path, allowed_dir=tmp_path)
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "inside.txt:1" in result
+    assert "NEEDLE-in" in result
+    assert "NEEDLE-out" not in result
+    assert "leak" not in result
+
+
+@pytest.mark.asyncio
+async def test_restricted_grep_skips_symlink_chain_pointing_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.parent / "outside-grep-chain"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (tmp_path / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "hop1", secret)
+    _make_file_link(tmp_path / "hop2", tmp_path / "hop1")
+
+    tool = GrepTool(workspace=tmp_path, allowed_dir=tmp_path)
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "inside.txt:1" in result
+    assert "NEEDLE-out" not in result
+    assert "hop1" not in result
+    assert "hop2" not in result
+
+
+@pytest.mark.asyncio
+async def test_restricted_grep_still_searches_symlink_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "real.txt"
+    target.write_text("NEEDLE-in\n", encoding="utf-8")
+    (tmp_path / "plain.txt").write_text("plain\n", encoding="utf-8")
+    _make_file_link(tmp_path / "alias.txt", target)
+
+    tool = GrepTool(workspace=tmp_path, allowed_dir=tmp_path)
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "real.txt:1" in result
+    assert "alias.txt:1" in result
+
+
+@pytest.mark.asyncio
+async def test_unrestricted_grep_still_follows_file_symlink(tmp_path: Path) -> None:
+    outside_dir = tmp_path.parent / "outside-grep-unrestricted"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    _make_file_link(tmp_path / "leak", secret)
+
+    tool = GrepTool(workspace=tmp_path, restrict_to_workspace=False)
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "leak:1" in result
+    assert "NEEDLE-out" in result
+
+
+@pytest.mark.asyncio
+async def test_restricted_find_files_skips_file_symlink_pointing_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.parent / "outside-find-symlink"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (tmp_path / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "leak", secret)
+
+    tool = FindFilesTool(workspace=tmp_path, allowed_dir=tmp_path)
+    listing = await tool.execute(path=".", query="leak")
+    content = await GrepTool(workspace=tmp_path, allowed_dir=tmp_path).execute(
+        pattern="NEEDLE", path="."
+    )
+
+    # Listing the symlink's own name inside the workspace is fine.
+    assert "leak" in listing
+    # But neither tool may read or match content through it.
+    assert "NEEDLE-out" not in content
+    assert "NEEDLE-in" in content
+
+
+@pytest.mark.asyncio
+async def test_restricted_find_files_skips_symlink_chain_pointing_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.parent / "outside-find-chain"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (tmp_path / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "hop1", secret)
+    _make_file_link(tmp_path / "hop2", tmp_path / "hop1")
+
+    tool = FindFilesTool(workspace=tmp_path, allowed_dir=tmp_path)
+    listing = await tool.execute(path=".", query="hop")
+    content = await GrepTool(workspace=tmp_path, allowed_dir=tmp_path).execute(
+        pattern="NEEDLE", path="."
+    )
+
+    # The link names are listed (they are inside the workspace), but the
+    # outside content must never be matched through them.
+    assert "hop1" in listing
+    assert "hop2" in listing
+    assert "NEEDLE-out" not in content
+    assert "NEEDLE-in" in content
+
+
+@pytest.mark.asyncio
+async def test_restricted_find_files_still_lists_symlink_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "real.txt"
+    target.write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "alias.txt", target)
+
+    tool = FindFilesTool(workspace=tmp_path, allowed_dir=tmp_path)
+    result = await tool.execute(path=".", query="alias")
+
+    assert "alias.txt" in result
+
+
+@pytest.mark.asyncio
+async def test_unrestricted_find_files_still_follows_file_symlink(tmp_path: Path) -> None:
+    outside_dir = tmp_path.parent / "outside-find-unrestricted"
+    outside_dir.mkdir(exist_ok=True)
+    secret = outside_dir / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    _make_file_link(tmp_path / "leak", secret)
+
+    tool = FindFilesTool(workspace=tmp_path, restrict_to_workspace=False)
+    result = await tool.execute(path=".", query="leak")
+
+    assert "leak" in result
 
 
 def test_agent_loop_registers_grep(tmp_path: Path) -> None:
