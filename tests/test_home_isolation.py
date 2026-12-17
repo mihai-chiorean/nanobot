@@ -132,6 +132,20 @@ def test_leak_check_attributes_new_entries_by_their_marker(home_isolation, tmp_p
     assert leaks == [f"{sessions / 'mine'} (workspace {ours / 'test_x0' / 'after'})"]
 
 
+def test_leak_check_does_not_attribute_a_run_whose_name_only_shares_a_prefix(
+    home_isolation, tmp_path
+) -> None:
+    # Two runs side by side, ``run`` and ``run2``: containment is by path
+    # component, so the neighbour's folder is not ours.
+    sessions = tmp_path / "real" / ".nanobot" / "sessions"
+    ours = tmp_path / "run"
+    neighbour = tmp_path / "run2"
+    (sessions / "theirs").mkdir(parents=True)
+    (sessions / "theirs" / ".workspace").write_text(str(neighbour / "test_y0"))
+
+    assert home_isolation.attributable_new_entries(sessions, frozenset(), (ours,)) == []
+
+
 def test_leak_check_ignores_symlinked_markers(home_isolation, tmp_path) -> None:
     sessions = tmp_path / "sessions"
     ours = tmp_path / "run"
