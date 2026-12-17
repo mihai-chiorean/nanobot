@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
+import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,18 +31,31 @@ from nanobot.bus.queue import MessageBus
 from nanobot.channels.websocket.chat_inbox import ChatInboxStore
 from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
+from nanobot.runtime_context import public_history_message
+from nanobot.sdk.types import snapshot_from_payload, snapshot_from_session
+from nanobot.session.keys import UNIFIED_SESSION_KEY, remember_last_channel
 from nanobot.session.manager import SessionManager
 from nanobot.session.recovery import (
     PENDING_FOLLOWUPS_KEY,
+    PENDING_USER_TURN_KEY,
     RECOVERY_METADATA_KEY,
     RecoveryCoordinator,
+    record_pending_followup,
 )
 from nanobot.webui.gateway_services import build_gateway_services
+from nanobot.webui.session_access import _visible_messages  # pyright: ignore[reportPrivateUsage]
+from nanobot.webui.transcript import (
+    _session_user_event,  # pyright: ignore[reportPrivateUsage]
+    build_webui_thread_response,
+)
 
 CHAT_ID = "chat-r"
 SESSION_KEY = f"websocket:{CHAT_ID}"
 HOLD = "hold"
 IDEMPOTENCY_META = "ziggy.dev/idempotency_key"
+# ``nanobot.runtime_context.INBOUND_SOURCES_HISTORY_META``, spelled out so the
+# file also imports on revisions without it (failing-first runs).
+INBOUND_SOURCES_HISTORY_META = "_inbound_sources"
 
 
 class _Model:
@@ -269,6 +285,39 @@ async def _wait_for(predicate: Any, what: str) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
+def _snapshot_sessions(process: _Process) -> dict[str, bytes]:
+    """The session store's files as they are on disk now."""
+    root = process.sessions.sessions_dir
+    return {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}
+
+
+def _lose_writes_since(process: _Process, snapshot: dict[str, bytes]) -> None:
+    """A power loss: every session write since *snapshot* never reached disk."""
+    root = process.sessions.sessions_dir
+    for path in list(root.iterdir()):
+        if path.is_file() and path.name not in snapshot:
+            path.unlink()
+    for name, data in snapshot.items():
+        (root / name).write_bytes(data)
+
+
+def _reopen_receipt(workspace: Path, client_message_id: str) -> None:
+    """A receipt close that never landed: the turn finished, the receipt stayed open."""
+    with sqlite3.connect(workspace / "chat" / "inbox.sqlite3") as connection:
+        connection.execute(
+            "UPDATE chat_inbox SET state = 'enqueued' WHERE chat_id = ? AND client_message_id = ?",
+            (CHAT_ID, client_message_id),
+        )
+
+
+async def _open_receipts(process: _Process) -> list[str]:
+    return [record.client_message_id for record in await process.inbox.recoverable()]
+
+
+def _receipt_ids(state: dict[str, Any] | None) -> list[str]:
+    return [r["client_message_id"] for r in (state or {}).get("receipts", [])]
+
+
 # -- case 1: kill after a connector write applied, before its response --------
 
 
@@ -287,7 +336,7 @@ async def _kill_during_connector_write(
 
 
 @pytest.mark.asyncio
-async def test_kill_during_connector_write_makes_no_model_request_before_the_user_acts(
+async def test_kill_during_connector_write_waits_for_the_user_and_continue_writes_once(
     tmp_path: Path,
 ) -> None:
     old, connector = await _kill_during_connector_write(tmp_path)
@@ -303,14 +352,16 @@ async def test_kill_during_connector_write_makes_no_model_request_before_the_use
         await new.start_up()
         await new.settle()
 
-        # Nothing ran by itself: the recovery waits for the user.
+        # The redelivered message was dropped: nothing ran by itself.
         assert model.requests == [], model.user_texts()
         state = new.recovery_state()
         assert state is not None
         assert (state["status"], state["reason"]) == ("awaiting_user", "tool_state_unknown")
-        # The interrupted message is in the history once, not re-run.
+        assert _receipt_ids(state) == ["cm-a"]
         assert new.user_rows() == ["send ana the photos"]
         assert connector.keys == [original_key]
+        # Its receipt stays open while the recovery waits.
+        assert await _open_receipts(new) == ["cm-a"]
 
         # A client resend of the same message after the restart is a duplicate.
         assert await new.resend("send ana the photos", "cm-a") == "duplicate"
@@ -327,13 +378,15 @@ async def test_kill_during_connector_write_makes_no_model_request_before_the_use
         assert connector.effects == {original_key: 1}
         assert new.user_rows() == ["send ana the photos"]
         assert _text(new.session_rows()[-1]) == "Sent."
+        assert await _open_receipts(new) == ["cm-a"]
+
+        # The WebUI turn coordinator reports the continuation's end; that
+        # resolves the recovery and closes the receipt.
+        await new.recovery.turn_completed(SESSION_KEY)
         state = new.recovery_state()
         assert state is not None
-        # ``recovered``/``continued`` follows from the WebUI turn coordinator,
-        # which this harness does not run.
-        assert (state["status"], state["reason"]) == ("resuming", "user_confirmed")
-        # The turn's receipt is closed: a further restart redelivers nothing.
-        assert await new.inbox.recoverable() == []
+        assert (state["status"], state["reason"]) == ("recovered", "continued")
+        assert await _open_receipts(new) == []
     finally:
         await new.stop()
         await _reap(old)
@@ -342,13 +395,19 @@ async def test_kill_during_connector_write_makes_no_model_request_before_the_use
 # -- case 2: kill with A's model request open and B accepted, not started -----
 
 
-async def _kill_with_a_open_and_b_waiting(tmp_path: Path) -> _Process:
+async def _kill_with_a_open_and_b_waiting(
+    tmp_path: Path,
+    *,
+    before_b: list[dict[str, bytes]] | None = None,
+) -> _Process:
     connector = _Connector()
     first_model = _Model([HOLD])
     old = _Process(tmp_path, first_model, connector)
     old.start_loop()
     assert await old.send("question A", "cm-a") == "accepted"
     await asyncio.wait_for(first_model.holding.wait(), timeout=10)
+    if before_b is not None:
+        before_b.append(_snapshot_sessions(old))
     assert await old.send("question B", "cm-b") == "accepted"
     await _wait_for(
         lambda: (
@@ -361,15 +420,15 @@ async def _kill_with_a_open_and_b_waiting(tmp_path: Path) -> _Process:
 
 
 @pytest.mark.asyncio
-async def test_kill_with_one_message_open_and_one_waiting_answers_each_once(
+async def test_kill_with_one_message_open_and_one_waiting_runs_b_once_and_supersedes_a(
     tmp_path: Path,
 ) -> None:
     old = await _kill_with_a_open_and_b_waiting(tmp_path)
     old.sessions.invalidate(SESSION_KEY)
     journal = old.sessions.get_or_create(SESSION_KEY).metadata.get(PENDING_FOLLOWUPS_KEY)
     assert [entry["content"] for entry in journal] == ["question B"]
-    # The session holds both messages, so the inbox owes nothing.
-    assert await old.inbox.recoverable() == []
+    # Both receipts stay open until their messages are finished.
+    assert await _open_receipts(old) == ["cm-a", "cm-b"]
 
     model = _Model([
         LLMResponse(content="Answer B.", finish_reason="stop"),
@@ -380,10 +439,10 @@ async def test_kill_with_one_message_open_and_one_waiting_answers_each_once(
         await new.start_up()
         await new.settle()
 
-        # B, accepted before the kill, is owed: the follow-up journal
-        # requeues it and, as user input, it supersedes A's recovery (the
-        # existing design). It is answered once, on its own; A is never
-        # re-run and never joined to B.
+        # Both inbox copies are dropped (the session holds A and B). The
+        # journal requeues B and, as user input, it supersedes A's recovery:
+        # existing behaviour. B runs once, on its own; A is never re-run or
+        # joined to B, and answering A needs the user to ask again.
         assert model.user_texts() == [["question A", "question B"]]
         assert [_text(m) for m in new.session_rows()] == [
             "question A",
@@ -395,27 +454,112 @@ async def test_kill_with_one_message_open_and_one_waiting_answers_each_once(
         assert state is not None
         assert (state["status"], state["reason"]) == ("recovered", "superseded")
         assert PENDING_FOLLOWUPS_KEY not in new.sessions.get_or_create(SESSION_KEY).metadata
+        # A's receipt closed with the supersede, B's with its turn.
+        assert await _open_receipts(new) == []
 
-        # Resends of either message after the restart are duplicates.
         assert await new.resend("question A", "cm-a") == "duplicate"
         assert await new.resend("question B", "cm-b") == "duplicate"
         await new.settle()
         assert len(model.requests) == 1
-        assert await new.inbox.recoverable() == []
     finally:
         await new.stop()
         await _reap(old)
 
 
-# -- the inbox still owns what the session never received ---------------------
+# -- LOSS guards: a redelivery the session does not hold is real input -------
+
+
+@pytest.mark.asyncio
+async def test_lost_user_row_save_makes_the_redelivery_real_input(tmp_path: Path) -> None:
+    connector = _Connector()
+    first_model = _Model([HOLD])
+    old = _Process(tmp_path, first_model, connector)
+    before = _snapshot_sessions(old)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await asyncio.wait_for(first_model.holding.wait(), timeout=10)
+    _lose_writes_since(old, before)
+
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, connector)
+    try:
+        await new.start_up()
+        await new.settle()
+
+        assert model.user_texts() == [["question A"]]
+        assert new.user_rows() == ["question A"]
+        assert new.recovery_state() is None
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_lost_journal_write_makes_the_follow_up_redelivery_real_input(
+    tmp_path: Path,
+) -> None:
+    snapshots: list[dict[str, bytes]] = []
+    old = await _kill_with_a_open_and_b_waiting(tmp_path, before_b=snapshots)
+    _lose_writes_since(old, snapshots[0])
+
+    model = _Model([
+        LLMResponse(content="Answer B.", finish_reason="stop"),
+        LLMResponse(content="extra", finish_reason="stop"),
+    ])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+
+        # A is still held (its row survived); B is not, so its inbox copy is
+        # new input: it supersedes A's recovery and is answered once.
+        assert model.user_texts() == [["question A", "question B"]]
+        assert new.user_rows() == ["question A", "question B"]
+        state = new.recovery_state()
+        assert state is not None
+        assert (state["status"], state["reason"]) == ("recovered", "superseded")
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_message_read_but_neither_saved_nor_journaled_is_answered_once(
+    tmp_path: Path,
+) -> None:
+    connector = _Connector()
+    old = _Process(tmp_path, _Model([]), connector)
+    old.loop._concurrency_gate = asyncio.Semaphore(0)  # pyright: ignore[reportPrivateUsage]
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await _wait_for(
+        lambda: old.bus.inbound.qsize() == 0
+        and SESSION_KEY in old.loop._pending_queues,  # pyright: ignore[reportPrivateUsage]
+        "the loop to read A",
+    )
+    await asyncio.sleep(0.1)
+    assert old.user_rows() == []
+
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, connector)
+    try:
+        await new.start_up()
+        await new.settle()
+
+        assert model.user_texts() == [["question A"]]
+        assert new.user_rows() == ["question A"]
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+        await _reap(old)
 
 
 @pytest.mark.asyncio
 async def test_message_accepted_before_the_loop_took_it_is_answered_once(
     tmp_path: Path,
 ) -> None:
-    """Killed after the accept ack, before the loop read the bus: only the
-    inbox holds the message, so start-up redelivers it as a new turn."""
     connector = _Connector()
     old = _Process(tmp_path, _Model([]), connector)  # its loop never runs
     assert await old.send("question A", "cm-a") == "accepted"
@@ -429,12 +573,15 @@ async def test_message_accepted_before_the_loop_took_it_is_answered_once(
         assert model.user_texts() == [["question A"]]
         assert new.user_rows() == ["question A"]
         assert new.recovery_state() is None
-        assert await new.inbox.recoverable() == []
+        assert await _open_receipts(new) == []
         assert await new.resend("question A", "cm-a") == "duplicate"
         await new.settle()
         assert len(model.requests) == 1
     finally:
         await new.stop()
+
+
+# -- dedupe sources and terminal paths ----------------------------------------
 
 
 @pytest.mark.asyncio
@@ -446,7 +593,7 @@ async def test_restart_after_a_finished_turn_redelivers_nothing(tmp_path: Path) 
     assert await old.send("question A", "cm-a") == "accepted"
     await old.settle()
     assert len(first.requests) == 1
-    assert await old.inbox.recoverable() == []
+    assert await _open_receipts(old) == []
 
     model = _Model([])
     new = _Process(tmp_path, model, connector)
@@ -461,6 +608,110 @@ async def test_restart_after_a_finished_turn_redelivers_nothing(tmp_path: Path) 
         assert model.requests == []
         assert new.user_rows() == ["question A"]
         assert new.recovery_state() is None
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_redelivery_of_a_finished_message_is_dropped_and_its_receipt_closed(
+    tmp_path: Path,
+) -> None:
+    """The turn finished but its receipt close never landed: the stored user
+    row holds the message, so the redelivery is dropped, not re-run."""
+    connector = _Connector()
+    old = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), connector)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    _reopen_receipt(tmp_path, "cm-a")
+
+    model = _Model([LLMResponse(content="again", finish_reason="stop")])
+    new = _Process(tmp_path, model, connector)
+    try:
+        await new.start_up()
+        await new.settle()
+
+        assert model.requests == []
+        assert new.user_rows() == ["question A"]
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+async def _kill_with_a_open(tmp_path: Path) -> _Process:
+    first_model = _Model([HOLD])
+    old = _Process(tmp_path, first_model, _Connector())
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await asyncio.wait_for(first_model.holding.wait(), timeout=10)
+    return old
+
+
+@pytest.mark.asyncio
+async def test_waiting_recovery_keeps_its_receipt_across_restarts_even_after_compaction(
+    tmp_path: Path,
+) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    processes = [old]
+    try:
+        first = _Process(tmp_path, _Model([]), _Connector())
+        processes.append(first)
+        await first.start_up()
+        await first.settle()
+        state = first.recovery_state()
+        assert state is not None
+        assert state["status"] == "awaiting_user"
+        assert _receipt_ids(state) == ["cm-a"]
+        assert await _open_receipts(first) == ["cm-a"]
+
+        # Compaction drops the user row; the recovery record still holds it.
+        session = first.sessions.get_or_create(SESSION_KEY)
+        session.messages = []
+        first.sessions.save(session)
+
+        model = _Model([])
+        second = _Process(tmp_path, model, _Connector())
+        processes.append(second)
+        await second.start_up()
+        await second.settle()
+
+        assert model.requests == []
+        assert second.user_rows() == []
+        state = second.recovery_state()
+        assert state is not None
+        assert state["status"] == "awaiting_user"
+        assert _receipt_ids(state) == ["cm-a"]
+        assert await _open_receipts(second) == ["cm-a"]
+    finally:
+        for process in reversed(processes):
+            await _reap(process)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_closes_the_receipt_and_starts_no_work(tmp_path: Path) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    model = _Model([])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        state = new.recovery_state()
+        assert state is not None
+        assert await _open_receipts(new) == ["cm-a"]
+
+        await new.recovery.handle_action(
+            "dismiss", {"chat_id": CHAT_ID, "recovery_id": state["recovery_id"]}
+        )
+        await new.settle()
+
+        assert model.requests == []
+        state = new.recovery_state()
+        assert state is not None
+        assert (state["status"], state["reason"]) == ("recovered", "dismissed")
+        assert await _open_receipts(new) == []
+        assert new.user_rows() == ["question A"]
     finally:
         await new.stop()
         await _reap(old)
@@ -490,7 +741,132 @@ async def test_new_message_after_restart_still_supersedes_the_waiting_recovery(
         assert state is not None
         assert (state["status"], state["reason"]) == ("recovered", "superseded")
         assert connector.keys == [original_key]
-        assert await new.inbox.recoverable() == []
+        # The superseded message's receipt and the new message's are closed.
+        assert await _open_receipts(new) == []
     finally:
         await new.stop()
         await _reap(old)
+
+
+# -- journal replay ------------------------------------------------------------
+
+
+def _journal(sessions: SessionManager, key: str, chat_id: str, content: str, cid: str) -> None:
+    session = sessions.get_or_create(key)
+    session.metadata["webui"] = True
+    assert record_pending_followup(
+        session,
+        InboundMessage(
+            channel="websocket",
+            sender_id="owner",
+            chat_id=chat_id,
+            content=content,
+            metadata={"webui": True, "client_message_id": cid},
+        ),
+    )
+    sessions.save(session)
+
+
+@pytest.mark.asyncio
+async def test_unified_session_replays_websocket_follow_ups_behind_another_channels_root(
+    tmp_path: Path,
+) -> None:
+    sessions = SessionManager(tmp_path)
+    session = sessions.get_or_create(UNIFIED_SESSION_KEY)
+    session.messages.append({"role": "user", "content": "from another channel"})
+    session.metadata[PENDING_USER_TURN_KEY] = True
+    remember_last_channel(session.metadata, "telegram", "tg-1")
+    sessions.save(session)
+    _journal(sessions, UNIFIED_SESSION_KEY, CHAT_ID, "question B", "cm-b")
+
+    bus = MessageBus()
+    coordinator = RecoveryCoordinator(SessionManager(tmp_path), bus, unified_session=True)
+    await coordinator.scan()
+
+    queued = bus.inbound.get_nowait()
+    assert (queued.channel, queued.chat_id, queued.content) == ("websocket", CHAT_ID, "question B")
+    assert queued.metadata["client_message_id"] == "cm-b"
+    assert queued.session_key == UNIFIED_SESSION_KEY
+    assert bus.inbound.empty()
+
+
+@pytest.mark.asyncio
+async def test_repeated_scan_publishes_a_journal_entry_once(tmp_path: Path) -> None:
+    sessions = SessionManager(tmp_path)
+    _journal(sessions, SESSION_KEY, CHAT_ID, "question B", "cm-b")
+
+    bus = MessageBus()
+    coordinator = RecoveryCoordinator(SessionManager(tmp_path), bus)
+    await coordinator.scan()
+    await coordinator.scan()
+
+    assert bus.inbound.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_of_sessions_evicted_from_the_cache_are_all_answered(
+    tmp_path: Path,
+) -> None:
+    keys = [f"websocket:chat-{index}" for index in range(4)]
+    for index, key in enumerate(keys):
+        _journal(SessionManager(tmp_path), key, f"chat-{index}", f"question {index}", f"cm-{index}")
+
+    model = _Model([LLMResponse(content=f"Answer {i}.", finish_reason="stop") for i in range(4)])
+    new = _Process(tmp_path, model, _Connector())
+    new.sessions._max_cached_sessions = 1  # pyright: ignore[reportPrivateUsage]
+    try:
+        await new.recovery.scan()
+        gc.collect()
+        new.start_loop()
+        await new.settle()
+
+        assert sorted(texts[-1] for texts in model.user_texts()) == [
+            f"question {index}" for index in range(4)
+        ]
+        for key in keys:
+            new.sessions.invalidate(key)
+            assert PENDING_FOLLOWUPS_KEY not in new.sessions.get_or_create(key).metadata
+    finally:
+        await new.stop()
+
+
+# -- the receipt stays runtime-private ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inbound_receipt_never_reaches_a_client_facing_serialization(
+    tmp_path: Path,
+) -> None:
+    process = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
+    process.start_loop()
+    try:
+        assert await process.send("question A", "cm-a") == "accepted"
+        await process.settle()
+    finally:
+        await process.stop()
+    process.sessions.invalidate(SESSION_KEY)
+    session = process.sessions.get_or_create(SESSION_KEY)
+    row = next(m for m in session.messages if m.get("role") == "user")
+    # Persisted on the row, for the runtime only.
+    assert row[INBOUND_SOURCES_HISTORY_META] == [
+        {"chat_id": CHAT_ID, "client_message_id": "cm-a"}
+    ]
+
+    stored = process.sessions.read_session_file(SESSION_KEY)
+    assert stored is not None
+    serialized: list[object] = [
+        public_history_message(row),
+        _session_user_event(SESSION_KEY, row),
+        SessionManager.shareable_messages(session.messages, "Owner"),
+        snapshot_from_session(session).messages,
+        snapshot_from_session(session, include_runtime_context=True).messages,
+        snapshot_from_payload(stored).messages,
+        snapshot_from_payload(stored, include_runtime_context=True).messages,
+        session.get_history(),
+        _visible_messages(session.messages),
+        build_webui_thread_response(SESSION_KEY, session_messages=session.messages),
+    ]
+    for item in serialized:
+        text = json.dumps(item, default=str)
+        assert INBOUND_SOURCES_HISTORY_META not in text
+        assert "cm-a" not in text

@@ -39,6 +39,12 @@ PENDING_FOLLOWUPS_KEY = "pending_user_followups"
 PENDING_FOLLOWUP_ID_KEY = "_recovery_followup_id"
 PROVIDER_STATE_CHECKPOINT_VERSION_KEY = "provider_state_checkpoint_version"
 PROVIDER_STATE_CHECKPOINT_VERSION = "v1"
+# MIT-2406: the chat inbox receipts (``[{"chat_id", "client_message_id"}]``)
+# of the message whose user turn is pending, saved with the pending-turn
+# marker. Start-up recovery moves them into the recovery record (its
+# ``receipts``), which closes them once the recovery is resolved.
+PENDING_USER_TURN_SOURCES_KEY = "pending_user_turn_sources"
+RECOVERY_RECEIPTS_FIELD = "receipts"
 
 _RECOVERY_STATUSES = frozenset({"resuming", "awaiting_user", "recovered", "failed"})
 _UNCERTAIN_TOOL_PHASES = frozenset({"awaiting_tools"})
@@ -76,6 +82,77 @@ def turn_idempotency_scope(session: Session) -> str | None:
     """
     scope = session.metadata.get(turn_continuation.TURN_IDEMPOTENCY_SCOPE_KEY)
     return scope if isinstance(scope, str) and scope else None
+
+
+def inbound_receipt(message: InboundMessage) -> dict[str, str] | None:
+    """The chat inbox receipt of a WebSocket message, if it has one (MIT-2406)."""
+    if message.channel != "websocket":
+        return None
+    client_message_id = message.metadata.get("client_message_id")
+    if not isinstance(client_message_id, str) or not client_message_id:
+        return None
+    return {"chat_id": message.chat_id, "client_message_id": client_message_id}
+
+
+def receipts_from(value: object) -> list[dict[str, str]]:
+    """Well-formed inbox receipts from a stored list; anything else is skipped."""
+    if not isinstance(value, list):
+        return []
+    receipts: list[dict[str, str]] = []
+    for raw in cast(list[object], value):
+        if not isinstance(raw, dict):
+            continue
+        item = cast(dict[str, Any], raw)
+        chat_id = item.get("chat_id")
+        client_message_id = item.get("client_message_id")
+        if (
+            isinstance(chat_id, str)
+            and chat_id
+            and isinstance(client_message_id, str)
+            and client_message_id
+        ):
+            receipt = {"chat_id": chat_id, "client_message_id": client_message_id}
+            if receipt not in receipts:
+                receipts.append(receipt)
+    return receipts
+
+
+def recovery_receipts(metadata: Mapping[str, Any]) -> tuple[str | None, list[dict[str, str]]]:
+    """The recovery record's status and the inbox receipts it holds."""
+    value = metadata.get(RECOVERY_METADATA_KEY)
+    if not isinstance(value, dict):
+        return None, []
+    state = cast(dict[str, Any], value)
+    status = state.get("status")
+    return (
+        status if isinstance(status, str) else None,
+        receipts_from(state.get(RECOVERY_RECEIPTS_FIELD)),
+    )
+
+
+async def close_chat_receipts(workspace: Any, receipts: Iterable[Mapping[str, str]]) -> None:
+    """Mark inbox receipts processed: their messages are finished (MIT-2406).
+
+    Never raises. A receipt left open is redelivered at the next start and
+    dropped there again, because the session still holds its message.
+    """
+    receipts = list(receipts)
+    if not receipts:
+        return
+    try:
+        from nanobot.channels.websocket.chat_inbox import ChatInboxStore
+
+        inbox = ChatInboxStore(workspace)
+    except Exception as exc:
+        logger.warning("Could not open the chat inbox to close receipts: {}", type(exc).__name__)
+        return
+    for receipt in receipts:
+        try:
+            await inbox.mark_processed(receipt["chat_id"], receipt["client_message_id"])
+        except KeyError:
+            continue
+        except Exception as exc:
+            logger.warning("Could not close a chat inbox receipt: {}", type(exc).__name__)
 
 
 def record_pending_followup(session: Session, message: InboundMessage) -> str | None:
@@ -484,6 +561,13 @@ class RecoveryCoordinator:
         init=False,
         repr=False,
     )
+    # Journal entries this process already returned to the bus: a repeated
+    # ``scan`` must not run the same follow-up twice (MIT-2406).
+    _requeued_followup_ids: set[str] = dataclasses.field(
+        default_factory=set,
+        init=False,
+        repr=False,
+    )
 
     def register_recovery_task(self, session_key: str, task: asyncio.Task[Any]) -> None:
         """Track the task that owns an explicit recovery continuation."""
@@ -513,6 +597,15 @@ class RecoveryCoordinator:
             metadata = cast(dict[str, Any], raw_metadata) if isinstance(raw_metadata, dict) else {}
             route = self._websocket_route_for(key, metadata)
             if route is None:
+                # MIT-2406: a unified session whose interrupted root came from
+                # another channel still owes its journaled WebSocket
+                # follow-ups; they do not depend on the root's recovery.
+                followups = metadata.get(PENDING_FOLLOWUPS_KEY)
+                if isinstance(followups, list) and followups:
+                    try:
+                        await self._requeue_pending_followups(self.sessions.get_or_create(key))
+                    except Exception:
+                        logger.exception("failed to requeue WebUI follow-ups for {}", key)
                 continue
             unfinished = self._has_unfinished_webui_transcript(key)
             if not self._needs_recovery(metadata) and not unfinished:
@@ -602,8 +695,7 @@ class RecoveryCoordinator:
                 attempts=cast(int, state.get("attempts", 0)),
                 reason="superseded",
             )
-            self.sessions.save(session)
-            await self._publish(message.chat_id, recovered)
+            await self._resolve(session, message.chat_id, recovered)
         return True
 
     async def turn_completed(self, session_key: str) -> None:
@@ -622,8 +714,7 @@ class RecoveryCoordinator:
             attempts=cast(int, state.get("attempts", 0)),
             reason="continued",
         )
-        self.sessions.save(session)
-        await self._publish(route[1], recovered)
+        await self._resolve(session, route[1], recovered)
 
     async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Apply an authenticated continue/dismiss operation."""
@@ -648,8 +739,7 @@ class RecoveryCoordinator:
                 attempts=cast(int, state.get("attempts", 0)),
                 reason="dismissed",
             )
-            self.sessions.save(session)
-            await self._publish(chat_id, next_state)
+            await self._resolve(session, chat_id, next_state)
             return next_state
         if action != "continue":
             raise RecoveryActionError("unknown recovery action")
@@ -690,6 +780,8 @@ class RecoveryCoordinator:
                         attempts=cast(int, state.get("attempts", 0)),
                         reason="committed",
                     )
+                    await self._resolve(session, chat_id, next_state)
+                    return
                 else:
                     next_state = self._set_state(
                         session,
@@ -780,8 +872,7 @@ class RecoveryCoordinator:
                 attempts=0,
                 reason="answer_restored",
             )
-            self.sessions.save(session)
-            await self._publish(chat_id, recovered)
+            await self._resolve(session, chat_id, recovered)
             return
         if checkpoint is not None and self._read_only_resumable(session, checkpoint):
             # Every call this turn could make only reads, so continuing is
@@ -863,8 +954,16 @@ class RecoveryCoordinator:
         )
 
     async def _requeue_pending_followups(self, session: Session) -> None:
-        """Return durable live-turn follow-ups to the bus after a restart."""
+        """Return durable live-turn follow-ups to the bus after a restart.
+
+        Each entry is published once per process; the entry itself stays
+        journaled until its user row is committed.
+        """
         for message in pending_followups(session):
+            followup_id = cast(str, message.metadata[PENDING_FOLLOWUP_ID_KEY])
+            if followup_id in self._requeued_followup_ids:
+                continue
+            self._requeued_followup_ids.add(followup_id)
             await self.bus.publish_inbound(message)
 
     def _read_only_resumable(self, session: Session, checkpoint: Mapping[str, Any]) -> bool:
@@ -933,6 +1032,25 @@ class RecoveryCoordinator:
         count = value.get("resume_message_count")
         return count if isinstance(count, int) and count >= 0 else None
 
+    async def _resolve(
+        self,
+        session: Session,
+        chat_id: str,
+        state: Mapping[str, Any],
+    ) -> None:
+        """Commit a resolved recovery, announce it, then close its receipts.
+
+        The save is fsynced before any receipt closes (MIT-2406): a closed
+        receipt must never outlive, across a power loss, the session state
+        that holds its message.
+        """
+        self.sessions.save(session, fsync=True)
+        await self._publish(chat_id, state)
+        await close_chat_receipts(
+            self.sessions.workspace,
+            receipts_from(state.get(RECOVERY_RECEIPTS_FIELD)),
+        )
+
     async def _publish(
         self,
         chat_id: str,
@@ -971,13 +1089,29 @@ class RecoveryCoordinator:
         resume_message_count: int | None = None,
         can_continue: bool = True,
     ) -> dict[str, Any]:
-        state = {
+        # MIT-2406: the record keeps the inbox receipts of the messages the
+        # interrupted turn holds, carried across its state changes and
+        # gathered from the pending-turn marker, so they are closed when the
+        # recovery is resolved and a redelivery is recognised meanwhile.
+        previous_status, receipts = recovery_receipts(session.metadata)
+        previous = session.metadata.get(RECOVERY_METADATA_KEY)
+        if previous_status is None or not (
+            isinstance(previous, dict)
+            and cast(dict[str, Any], previous).get("recovery_id") == recovery_id
+        ):
+            receipts = []
+        for receipt in receipts_from(session.metadata.pop(PENDING_USER_TURN_SOURCES_KEY, None)):
+            if receipt not in receipts:
+                receipts.append(receipt)
+        state: dict[str, Any] = {
             "status": status,
             "recovery_id": recovery_id,
             "attempts": max(0, attempts),
             "reason": reason,
             "updated_at": datetime.now().isoformat(),
         }
+        if receipts:
+            state[RECOVERY_RECEIPTS_FIELD] = receipts
         if not can_continue:
             state["can_continue"] = False
         if resume_message_count is not None:

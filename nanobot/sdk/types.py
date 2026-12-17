@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, TypeAlias, cast
 
 from nanobot.providers.base import LLMUsage
-from nanobot.runtime_context import public_history_messages
+from nanobot.runtime_context import INBOUND_SOURCES_HISTORY_META, public_history_messages
 
 StreamEventType: TypeAlias = Literal[
     "run.started",
@@ -122,6 +122,12 @@ class SessionInfo:
         }
 
 
+def _strip_inbound_sources(messages: list[dict[str, Any]]) -> None:
+    """Drop the runtime-private inbox receipts (MIT-2406), even from a full export."""
+    for message in messages:
+        message.pop(INBOUND_SOURCES_HISTORY_META, None)
+
+
 def snapshot_from_session(
     session: Any,
     *,
@@ -130,6 +136,7 @@ def snapshot_from_session(
     messages = cast(list[dict[str, Any]], deepcopy(session.messages))
     if not include_runtime_context:
         messages = public_history_messages(messages)
+    _strip_inbound_sources(messages)
     return SessionSnapshot(
         key=session.key,
         created_at=session.created_at.isoformat(),
@@ -152,6 +159,7 @@ def snapshot_from_payload(
     ]
     if not include_runtime_context:
         messages = public_history_messages(messages)
+    _strip_inbound_sources(messages)
     return SessionSnapshot(
         key=str(payload.get("key") or ""),
         created_at=payload.get("created_at"),

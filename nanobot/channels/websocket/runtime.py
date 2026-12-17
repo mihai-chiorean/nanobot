@@ -630,14 +630,10 @@ class WebSocketChannel(BaseChannel):
 
         Production parity (``websocket.py::_recover_chat_inbox`` on
         ``feat/shared-rooms``, called from ``start()`` before accepting
-        sockets): the agent loop marks a receipt processed once the session
-        holds the message (its user row saved, or journaled as a follow-up;
-        MIT-2406) or its turn ends, so anything still recoverable at start-up
-        never reached the session. A message the session does hold is
-        ``RecoveryCoordinator``'s: redelivering it here would run an
-        interrupted turn again as new input. Claiming before publishing marks
-        the entry in-flight so a concurrent claim (e.g. a client resend)
-        cannot recover it twice.
+        sockets): the agent loop marks a receipt processed when its turn
+        completes, so anything still recoverable at start-up lost its turn to
+        the restart. Claiming before publishing marks the entry in-flight so a
+        concurrent claim (e.g. a client resend) cannot recover it twice.
         """
         inbox = self.chat_inbox
         if inbox is None:

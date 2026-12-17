@@ -119,6 +119,7 @@ from nanobot.providers.request_context import (
     set_scheduling_class,
 )
 from nanobot.runtime_context import (
+    INBOUND_SOURCES_HISTORY_META,
     RUNTIME_CONTEXT_HISTORY_META,
     RUNTIME_CONTEXT_MESSAGE_META,
     RuntimeContextBlock,
@@ -161,11 +162,15 @@ from nanobot.session.model_selection import (
 )
 from nanobot.session.recovery import (
     PENDING_FOLLOWUP_ID_KEY,
+    PENDING_USER_TURN_SOURCES_KEY,
     RECOVERY_INBOUND_METADATA_KEY,
     RecoveryAdmission,
     acknowledge_pending_followups,
+    inbound_receipt,
     pending_followups,
+    receipts_from,
     record_pending_followup,
+    recovery_receipts,
     restore_pending_interruption,
     restore_runtime_checkpoint,
 )
@@ -1668,8 +1673,18 @@ class AgentLoop:
             )
             if runtime_context_meta is not None:
                 extra[RUNTIME_CONTEXT_HISTORY_META] = runtime_context_meta
+            # MIT-2406: the row and the pending-turn record carry the inbox
+            # receipt, so a start-up redelivery of this message is recognised
+            # from what the session file actually holds.
+            receipt = inbound_receipt(msg)
+            if receipt is not None:
+                extra[INBOUND_SOURCES_HISTORY_META] = [receipt]
             session.add_message("user", text, **extra)
             self._mark_pending_user_turn(session)
+            if receipt is not None:
+                session.metadata[PENDING_USER_TURN_SOURCES_KEY] = [receipt]
+            else:
+                session.metadata.pop(PENDING_USER_TURN_SOURCES_KEY, None)
             followup_id = msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
             if isinstance(followup_id, str) and followup_id:
                 acknowledge_pending_followups(session, [followup_id])
@@ -2750,15 +2765,16 @@ class AgentLoop:
                 if self._answer_already_consumed(msg):
                     await self._mark_chat_message_processed(msg)
                     continue
+                # MIT-2406: a redelivery of a message the session already
+                # holds is dropped before recovery admission or queueing.
+                if await self._drop_held_redelivery(msg):
+                    continue
 
                 raw = msg.content.strip()
                 effective_key = self._effective_session_key(msg)
                 if await agent_context.handle_runtime_control(self, msg, self.tools):
                     continue
-                if (
-                    msg.require_existing_session
-                    and self.sessions.get_cached(effective_key) is None
-                ):
+                if msg.require_existing_session and not self._session_exists(effective_key):
                     continue
                 if msg.is_user_input:
                     await self.runtime_event_publisher.user_input_accepted(msg, effective_key)
@@ -2809,7 +2825,6 @@ class AgentLoop:
                         )
                         continue
                 self._enqueue_session_message(routed_msg)
-                await self._close_receipt_held_by_journal(routed_msg)
         finally:
             await self.aclose()
 
@@ -3097,6 +3112,8 @@ class AgentLoop:
             logger.info("Dropped a redelivered answer for session {}", session_key)
             await self._mark_chat_message_processed(msg)
             return
+        if await self._drop_held_redelivery(msg):
+            return
         recovery_task_registered = False
         recovery_admission = self._recovery_admission
         current_task: asyncio.Task[Any] | None = None
@@ -3175,11 +3192,11 @@ class AgentLoop:
                     )
                     completion_published = not continuing
                     await self._mark_chat_message_processed(msg)
-                    # Only reached once the turn has actually completed. A
-                    # follow-up that waited in the session queue was journaled
-                    # and its receipt closed then (MIT-2406); after a crash
-                    # the journal requeues it. This closes any receipt that
-                    # no journal took over.
+                    # Only reached once the turn has actually completed: a
+                    # crash or cancellation above skips this, leaving an
+                    # absorbed follow-up's receipt enqueued so the next
+                    # gateway start's recovery sweep retries it, exactly like
+                    # the root message on the same failure paths.
                     for followup_msg in injected_messages:
                         await self._mark_chat_message_processed(followup_msg)
                     for coordinator in self._automation_turn_coordinators:
@@ -3284,40 +3301,12 @@ class AgentLoop:
             ):
                 recovery_admission.unregister_recovery_task(session_key, current_task)
 
-    async def _close_receipt_held_by_journal(self, msg: InboundMessage) -> None:
-        """Close the receipt of a message the follow-up journal now holds (MIT-2406).
-
-        A message that waits behind a running turn is journaled in the session
-        (``record_pending_followup``) and requeued from there after a restart.
-        Leaving its inbox receipt open as well would deliver it a second time
-        at start-up, as new input next to the journal's copy.
-        """
-        if msg.channel != "websocket":
-            return
-        client_message_id = msg.metadata.get("client_message_id")
-        if not isinstance(client_message_id, str) or not client_message_id:
-            return
-        session = self.sessions.get_cached(self._effective_session_key(msg))
-        if session is None:
-            return
-        if any(
-            journaled.chat_id == msg.chat_id
-            and journaled.metadata.get("client_message_id") == client_message_id
-            for journaled in pending_followups(session)
-        ):
-            await self._mark_chat_message_processed(msg)
-
     async def _mark_chat_message_processed(self, msg: InboundMessage) -> None:
-        """Close the durable receipt of a WebSocket message the session took over.
+        """Close the durable receipt of a WebSocket message whose turn completed.
 
         Ziggy-local (MIT-1402), from production's ``AgentLoop``: the channel
         stores ``client_message_id`` messages in ``ChatInboxStore`` before
-        publishing them, and the start-up sweep redelivers every receipt
-        still open. A receipt is closed once the session holds the message
-        durably (MIT-2406: its user row is saved, or it is journaled as a
-        follow-up), and again, harmlessly, when its turn ends. From then on
-        an interrupted turn belongs to ``RecoveryCoordinator`` and a waiting
-        follow-up to its journal; the inbox must not deliver either again.
+        publishing them; the receipt is marked processed once the turn is done.
         Failures are logged, never raised: the turn has already been delivered.
         """
         if msg.channel != "websocket":
@@ -3987,14 +3976,6 @@ class AgentLoop:
                     session,
                     runtime_context_blocks=ctx.runtime_context_blocks,
                 )
-                if ctx.input_persisted_early and _inbound_identity(ctx.msg).get(
-                    "client_message_id"
-                ):
-                    # MIT-2406: the saved user row and the pending-turn marker
-                    # make this message the session's; after a restart it is
-                    # RecoveryCoordinator's to offer, never the inbox's to
-                    # redeliver as new input.
-                    await self._mark_chat_message_processed(ctx.msg)
                 if staged_provider_state and not ctx.input_persisted_early:
                     session.provider_state = stored_state
             # else: the answer is already stored as the parked call's tool
@@ -4114,6 +4095,91 @@ class AgentLoop:
                 type(exc).__name__,
             )
             raise AskAnswerNotSavedError(session.key) from None
+
+    def _session_exists(self, key: str) -> bool:
+        """Whether *key* names a live cached session or one stored on disk.
+
+        A message that requires an existing session (a follow-up requeued
+        after a restart) must not be dropped because the bounded session
+        cache evicted its session meanwhile (MIT-2406). A deleted session has
+        no file, and a transient one lives only in the cache, so both keep
+        their old answer.
+        """
+        if self.sessions.get_cached(key) is not None:
+            return True
+        try:
+            return self.sessions.read_session_snapshot(key) is not None
+        except Exception:
+            return False
+
+    def _held_redelivery(self, msg: InboundMessage) -> str | None:
+        """Whether the session already holds ``msg``; ``open`` or ``finished``.
+
+        MIT-2406: the chat inbox keeps a receipt open until its message is
+        finished and redelivers every open receipt at start-up. Read from the
+        stored session (so a session write lost to a crash makes the
+        redelivery real input again), the message is held when:
+
+        * a journaled follow-up has its receipt (``open``; the journal
+          requeues it), unless ``msg`` is that journal copy;
+        * the pending turn or an unresolved recovery record has it (``open``;
+          recovery decides what happens to it);
+        * a stored user row or a resolved recovery record has it
+          (``finished``).
+        """
+        receipt = inbound_receipt(msg)
+        if receipt is None:
+            return None
+        key = self._effective_session_key(msg)
+        try:
+            session = self.sessions.get_cached(key)
+            if session is None:
+                session = self.sessions.read_session_snapshot(key)
+        except Exception:
+            return None
+        if session is None:
+            return None
+        metadata = session.metadata
+        own_followup_id = msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
+        for followup in pending_followups(session):
+            if (
+                inbound_receipt(followup) == receipt
+                and followup.metadata.get(PENDING_FOLLOWUP_ID_KEY) != own_followup_id
+            ):
+                return "open"
+        if metadata.get(self._PENDING_USER_TURN_KEY) is True and receipt in receipts_from(
+            metadata.get(PENDING_USER_TURN_SOURCES_KEY)
+        ):
+            return "open"
+        status, receipts = recovery_receipts(metadata)
+        if receipt in receipts:
+            return "finished" if status == "recovered" else "open"
+        for message in reversed(session.messages):
+            if message.get("role") == "user" and receipt in receipts_from(
+                message.get(INBOUND_SOURCES_HISTORY_META)
+            ):
+                return "finished"
+        return None
+
+    async def _drop_held_redelivery(self, msg: InboundMessage) -> bool:
+        """Drop ``msg`` when the session already holds it (MIT-2406).
+
+        No supersede, no new turn, no second row. The receipt is closed only
+        when the held message is finished; one the session still owes
+        (pending turn, unresolved recovery, journal) keeps its receipt open
+        until that owner finishes it.
+        """
+        held = self._held_redelivery(msg)
+        if held is None:
+            return False
+        logger.info(
+            "Dropped a redelivery the session already holds ({}) for {}",
+            held,
+            self._effective_session_key(msg),
+        )
+        if held == "finished":
+            await self._mark_chat_message_processed(msg)
+        return True
 
     def _answer_already_consumed(self, msg: InboundMessage) -> bool:
         """Whether ``msg`` is a redelivery of a message already stored as an answer.
@@ -4472,6 +4538,13 @@ class AgentLoop:
         last_assistant_idx: int | None = None
         saved_followup_ids: set[str] = set()
         persisted: list[dict[str, Any]] = []
+        # MIT-2406: the inbox receipt of each journaled follow-up, so the row
+        # that commits it says which inbound messages it holds.
+        journal_receipts = {
+            cast(str, followup.metadata[PENDING_FOLLOWUP_ID_KEY]): receipt
+            for followup in pending_followups(session)
+            if (receipt := inbound_receipt(followup)) is not None
+        }
         checkpoint_boundary = self._validated_checkpoint_boundary(
             summary_checkpoint,
             skip=skip,
@@ -4580,6 +4653,13 @@ class AgentLoop:
                     entry["content"] = filtered
                 if isinstance(runtime_context_meta, dict):
                     entry[RUNTIME_CONTEXT_HISTORY_META] = runtime_context_meta
+                sources = receipts_from([
+                    journal_receipts[followup_id]
+                    for followup_id in followup_ids
+                    if followup_id in journal_receipts
+                ])
+                if sources:
+                    entry[INBOUND_SOURCES_HISTORY_META] = sources
             entry.setdefault("timestamp", datetime.now().isoformat())
             session.messages.append(entry)
             persisted.append(entry)
@@ -4658,6 +4738,7 @@ class AgentLoop:
 
     def _clear_pending_user_turn(self, session: Session) -> None:
         session.metadata.pop(self._PENDING_USER_TURN_KEY, None)
+        session.metadata.pop(PENDING_USER_TURN_SOURCES_KEY, None)
 
     def _clear_runtime_checkpoint(self, session: Session) -> None:
         if self._RUNTIME_CHECKPOINT_KEY in session.metadata:
