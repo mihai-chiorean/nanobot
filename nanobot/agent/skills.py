@@ -33,7 +33,13 @@ def skill_file_sha(path: Path | str) -> str:
 
 
 def parse_skill_metadata(content: str) -> dict[str, object] | None:
-    """Parse a skill document's YAML frontmatter."""
+    """Parse a skill document's YAML frontmatter.
+
+    Returns ``None`` both for "no frontmatter at all" and for a malformed
+    one; :func:`skill_frontmatter_is_unparseable` tells the two apart when
+    the difference matters (an unreadable ``allowed-tools`` must not pass as
+    "no policy").
+    """
     if not (match := _STRIP_SKILL_FRONTMATTER.match(content)):
         return None
     try:
@@ -46,20 +52,30 @@ def parse_skill_metadata(content: str) -> dict[str, object] | None:
 
 
 def skill_frontmatter_is_unparseable(content: str) -> bool:
-    """Whether *content* has a ``---`` frontmatter block that fails to parse.
+    """Whether *content* has a ``---`` frontmatter block that fails to read.
 
     Distinguishes "no frontmatter at all" (``False``) from "frontmatter
     present but unreadable" (``True``): a skill whose metadata cannot be read
     must not silently look like one that simply declares nothing, or its
     ``allowed-tools`` restriction would be dropped.
+
+    "Unreadable" covers more than a YAML syntax error (PR review, MIT-1827):
+    frontmatter that never terminates, and YAML whose root is not a mapping
+    (a bare list or scalar), also leave the policy unreadable -- reading it
+    as "declares nothing" would run the skill with the full registry.
     """
     if not (match := _STRIP_SKILL_FRONTMATTER.match(content or "")):
+        # Unterminated frontmatter: a block that opens with ``---`` but never
+        # closes. The regex above needs the closing delimiter, so treat an
+        # unterminated block as unreadable rather than "no frontmatter".
+        if re.match(r"^---\s*\r?\n", content or ""):
+            return True
         return False
     try:
-        yaml.safe_load(match.group(1))
+        parsed = yaml.safe_load(match.group(1))
     except yaml.YAMLError:
         return True
-    return False
+    return not isinstance(parsed, dict)
 
 
 def valid_skill_metadata(metadata: dict[str, object], name: str) -> bool:
@@ -354,11 +370,16 @@ class SkillsLoader:
         The Agent Skills spec declares the field as space-separated tool
         names; comma-separated strings and YAML lists are accepted too.
 
-        * A missing or blank field (or an unknown skill) means no filter.
-        * A field that is present but empty (``""``, blank, an empty list)
-          parses to an **empty allowlist**: the run is scoped to nothing.
+        * A skill with no readable frontmatter at all (plain markdown, an
+          unknown skill) means no filter.
+        * A key that is absent from readable frontmatter means no filter.
+        * A field that is present but empty (``allowed-tools:`` bare, an
+          explicit YAML ``null``, ``""``, blank, an empty list) parses to an
+          **empty allowlist**: the run is scoped to nothing (PR review,
+          MIT-1827 -- a bare key is a declaration, not an omission).
         * A field of the wrong shape raises :class:`AllowedToolsError`.
-        * A skill whose frontmatter cannot be parsed at all raises
+        * A skill whose frontmatter cannot be read at all (unparseable,
+          unterminated, or a non-mapping root) raises
           :class:`AllowedToolsError` too: its declared restriction is
           unreadable, and running it unscoped would expose every tool.
         """
@@ -367,15 +388,23 @@ class SkillsLoader:
         content = self.load_skill(name)
         if content is None:
             return None
+        if skill_frontmatter_is_unparseable(content):
+            raise AllowedToolsError(
+                f"skill '{name}' has unreadable frontmatter; "
+                "its allowed-tools list cannot be read"
+            )
         metadata = parse_skill_metadata(content)
         if metadata is None:
-            if skill_frontmatter_is_unparseable(content):
-                raise AllowedToolsError(
-                    f"skill '{name}' has unparseable frontmatter; "
-                    "its allowed-tools list cannot be read"
-                )
+            # No frontmatter block at all: the skill declares nothing.
             return None
-        return normalize_allowed_tools(metadata.get("allowed-tools"))
+        if "allowed-tools" not in metadata:
+            return None
+        if metadata["allowed-tools"] is None:
+            # A bare ``allowed-tools:`` key and an explicit YAML null are a
+            # declaration with an empty list, not an omission (PR review,
+            # MIT-1827): scope the run to nothing instead of everything.
+            return frozenset()
+        return normalize_allowed_tools(metadata["allowed-tools"])
 
     def build_skill_turn_metadata(self, name: str) -> dict[str, object]:
         """Turn metadata that scopes a turn to *name*.
@@ -400,6 +429,13 @@ class SkillsLoader:
             # An empty allowlist is carried as an empty list, so "deny all"
             # survives the round trip.
             metadata[ALLOWED_TOOLS_META_KEY] = sorted(allowed)
+        elif "allowed-tools" in (self.get_skill_metadata(name) or {}):
+            # Defense in depth (PR review, MIT-1827): the skill declared the
+            # key but the value resolved to "no allowlist". Unreadable
+            # frontmatter already raised above, so this branch is only
+            # reachable through a metadata shape ``skill_allowed_tools``
+            # treats as absent. Deny all rather than run unscoped.
+            metadata[ALLOWED_TOOLS_META_KEY] = []
         block = self.build_explicit_skill_runtime_context(f"${name}")
         if block is not None:
             metadata[RUNTIME_CONTEXT_INPUT_META] = [block]

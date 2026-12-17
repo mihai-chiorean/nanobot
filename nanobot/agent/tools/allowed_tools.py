@@ -84,10 +84,93 @@ def allowed_tools_denial_message(tool_name: str) -> str:
     )
 
 
+def hosted_tool_name(tool_type: str) -> str:
+    """The registry-shaped name a hosted tool of *tool_type* maps to.
+
+    Hosted tools (``web_search``, ``x_search``, ...) never appear in the
+    registry, so a skill's ``allowed-tools`` names them by their bare type:
+    ``allowed-tools: web_search`` admits the hosted search and nothing else.
+    """
+    return tool_type
+
+
+def hosted_tool_allowed(tool_type: object, allowed: frozenset[str]) -> bool:
+    """Whether a hosted tool of *tool_type* is inside the turn's allowlist.
+
+    Used by providers that append hosted tools after the registry filter
+    (openai_compat ``web_search``, xAI ``x_search``): on a scoped turn a
+    hosted tool must be named by the allowlist explicitly, because it runs
+    remotely and never passes ``prepare_call``.
+    """
+    if not isinstance(tool_type, str):
+        return False
+    return hosted_tool_name(tool_type) in allowed
+
+
+class SkillResolutionError(RuntimeError):
+    """A stored skill could not be resolved into turn metadata at admission.
+
+    The one outcome a skill-scoped pipeline must never hit is running with
+    the full registry. When the skill named on a task or job no longer
+    resolves (deleted, disabled, or its frontmatter became unreadable), the
+    admission fails the turn instead of silently starting an unscoped one.
+    """
+
+
+def resolve_skill_turn_metadata(loader: Any, skill: str) -> dict[str, Any]:
+    """Build the turn metadata for a skill-scoped turn, failing closed.
+
+    The single admission helper every skill-naming turn goes through (PR
+    review round two, MIT-1827): the loader is read fresh at each admission,
+    so a skill deleted, disabled or broken since the task was created makes
+    this raise :class:`SkillResolutionError` rather than return ``{}`` --
+    the empty dict an unresolvable name used to produce, which admitted the
+    turn with no restriction at all.
+
+    Raises :class:`AllowedToolsError` unchanged when the skill's declared
+    policy itself is malformed, and :class:`SkillResolutionError` when the
+    name no longer resolves at all.
+    """
+    try:
+        metadata = loader.build_skill_turn_metadata(skill)
+    except AllowedToolsError:
+        raise
+    except AttributeError as exc:  # a loader stub without the resolver
+        raise SkillResolutionError(str(exc)) from exc
+    except Exception as exc:
+        raise SkillResolutionError(
+            f"skill '{skill}' could not be resolved: {type(exc).__name__}: {exc}"
+        ) from exc
+    resolves = getattr(loader, "skill_exists", None)
+    if resolves is not None:
+        try:
+            known = bool(resolves(skill))
+        except Exception as exc:
+            raise SkillResolutionError(
+                f"skill '{skill}' could not be resolved: {type(exc).__name__}: {exc}"
+            ) from exc
+        if not known:
+            raise SkillResolutionError(
+                f"skill '{skill}' is not installed or is disabled"
+            )
+    if not metadata and resolves is None:
+        # No way to ask the loader whether the name resolves: an empty
+        # metadata build is indistinguishable from a deleted skill, so fail
+        # closed rather than admit an unscoped turn.
+        raise SkillResolutionError(
+            f"skill '{skill}' could not be resolved; refusing to run unscoped"
+        )
+    return metadata
+
+
 __all__ = [
     "ALLOWED_TOOLS_META_KEY",
     "AllowedToolsError",
+    "SkillResolutionError",
     "allowed_tools_denial_message",
     "allowed_tools_for_turn",
+    "hosted_tool_allowed",
+    "hosted_tool_name",
     "normalize_allowed_tools",
+    "resolve_skill_turn_metadata",
 ]
