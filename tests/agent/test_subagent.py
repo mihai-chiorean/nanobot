@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -225,3 +226,149 @@ async def test_spawned_subagent_inherits_llm_usage_source(tmp_path):
 
     spec = sm.runner.run.call_args.args[0]
     assert spec.llm_usage_source == "cron"
+
+
+# --------------------------------------------------------------------------
+# Skill allowlists ceiling the child (MIT-1827)
+# --------------------------------------------------------------------------
+
+
+async def _spawn_and_capture_child_metadata(
+    sm: SubagentManager,
+    provider: LLMProvider,
+    *,
+    spawn_fn: Any,
+) -> dict[str, Any] | None:
+    """Run a spawn/inline and capture the RequestContext the child ran under.
+
+    ``_run_admitted_subagent`` binds the child's context only for the duration
+    of ``runner.run``; replacing the runner with a stub that snapshots
+    ``current_request_context()`` at call time is the same seam the real
+    runner's registry gate reads.
+    """
+    from nanobot.agent.tools.context import current_request_context
+
+    captured: list[dict[str, Any] | None] = []
+
+    async def _capture_run(spec: Any) -> AgentRunResult:
+        ctx = current_request_context()
+        captured.append(dict(ctx.metadata) if ctx is not None else None)
+        return AgentRunResult(final_content="ok", messages=[], stop_reason="completed")
+
+    sm.runner.run = AsyncMock(side_effect=_capture_run)  # type: ignore[method-assign]
+    sm._announce_result = AsyncMock()  # type: ignore[method-assign]
+
+    await spawn_fn()
+
+    tasks = list(sm._running_tasks.values())
+    await asyncio.gather(*tasks)
+    assert captured, "the child never ran"
+    return captured[0]
+
+
+def _child_allowlist(metadata: dict[str, Any] | None) -> Any:
+    from nanobot.agent.tools.allowed_tools import allowed_tools_for_turn
+
+    return allowed_tools_for_turn(metadata)
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_turns_background_spawn_cannot_escape_the_allowlist(
+    tmp_path: Path,
+) -> None:
+    """A turn scoped to a skill whose allowed-tools names only ``spawn`` hands
+    that same ceiling to the background child: the child's request context is
+    bound with the parent's allowlist, so its registry refuses everything else."""
+    from nanobot.agent.tools.context import RequestContext, request_context
+
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    sm = SubagentManager(
+        workspace=tmp_path,
+        bus=MessageBus(),
+        max_tool_result_chars=16_000,
+    )
+
+    with request_context(
+        RequestContext(
+            channel="websocket",
+            chat_id="chat-1",
+            session_key="websocket:chat-1",
+            metadata={"allowed_tools": ["spawn"]},
+        )
+    ):
+        child_metadata = await _spawn_and_capture_child_metadata(
+            sm,
+            provider,
+            spawn_fn=lambda: sm.spawn(
+                "fan out",
+                session_key="websocket:chat-1",
+                runtime=_runtime(provider),
+            ),
+        )
+
+    assert _child_allowlist(child_metadata) == frozenset({"spawn"})
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_turns_inline_subagent_cannot_escape_the_allowlist(
+    tmp_path: Path,
+) -> None:
+    """Same ceiling for ``run_inline``: the child bound with the parent's
+    allowlist cannot call a tool the parent turn was not offered."""
+    from nanobot.agent.tools.context import RequestContext, request_context
+
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    sm = SubagentManager(
+        workspace=tmp_path,
+        bus=MessageBus(),
+        max_tool_result_chars=16_000,
+    )
+
+    with request_context(
+        RequestContext(
+            channel="websocket",
+            chat_id="chat-1",
+            session_key="websocket:chat-1",
+            metadata={"allowed_tools": ["spawn"]},
+        )
+    ):
+        child_metadata = await _spawn_and_capture_child_metadata(
+            sm,
+            provider,
+            spawn_fn=lambda: sm.run_inline(
+                "do it inline",
+                session_key="websocket:chat-1",
+                runtime=_runtime(provider),
+            ),
+        )
+
+    assert _child_allowlist(child_metadata) == frozenset({"spawn"})
+
+
+@pytest.mark.asyncio
+async def test_an_unscoped_turns_subagent_keeps_no_allowlist(tmp_path: Path) -> None:
+    """A parent without a skill scoping leaves the child exactly as before."""
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    sm = SubagentManager(
+        workspace=tmp_path,
+        bus=MessageBus(),
+        max_tool_result_chars=16_000,
+    )
+
+    child_metadata = await _spawn_and_capture_child_metadata(
+        sm,
+        provider,
+        spawn_fn=lambda: sm.spawn(
+            "plain task",
+            session_key="websocket:chat-1",
+            runtime=_runtime(provider),
+        ),
+    )
+
+    from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+    assert child_metadata is not None
+    assert ALLOWED_TOOLS_META_KEY not in child_metadata

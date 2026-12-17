@@ -314,8 +314,18 @@ class ToolRegistry:
         argument values.
         """
         repairs: list[str] = []
+        ctx = current_request_context()
+        # MIT-1827 (PR review): resolve the turn's allowlist before the
+        # not-found branch. On a scoped turn the registry advertises only the
+        # allowed tools, so an unknown name must not leak the full tool list
+        # (or a suggestion outside the allowlist) in the error.
+        allowed = allowed_tools_for_turn(ctx.metadata) if ctx is not None else None
         tool = self.get(name)
         if not tool:
+            if allowed is not None:
+                return None, params, (
+                    ToolResult.error(allowed_tools_denial_message(str(name)))
+                ), repairs
             suggestion = self._suggest_name(str(name))
             hint = f" Did you mean '{suggestion}'? Tool names must match exactly." if suggestion else ""
             return None, params, (
@@ -323,7 +333,6 @@ class ToolRegistry:
                     f"Error: Tool '{name}' not found.{hint} Available: {', '.join(self.tool_names)}"
                 )
             ), repairs
-        ctx = current_request_context()
         # Shared-room gate. Denied before parameter coercion so a malformed call
         # to a denied tool still reports the denial, not a schema complaint.
         if (
@@ -345,7 +354,6 @@ class ToolRegistry:
             return tool, params, ToolResult.error(read_only_denial_message(tool.name)), repairs
         # Skill-scoped turns (MIT-1827) accept only the tools their skill
         # declares. Denied before coercion, same posture as read-only above.
-        allowed = allowed_tools_for_turn(ctx.metadata) if ctx is not None else None
         if allowed is not None and tool.name not in allowed:
             return tool, params, ToolResult.error(allowed_tools_denial_message(tool.name)), repairs
         # Compatibility for external tools that still implement the legacy

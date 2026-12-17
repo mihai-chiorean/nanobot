@@ -45,6 +45,23 @@ def parse_skill_metadata(content: str) -> dict[str, object] | None:
     return {str(key): value for key, value in cast(dict[object, object], parsed).items()}
 
 
+def skill_frontmatter_is_unparseable(content: str) -> bool:
+    """Whether *content* has a ``---`` frontmatter block that fails to parse.
+
+    Distinguishes "no frontmatter at all" (``False``) from "frontmatter
+    present but unreadable" (``True``): a skill whose metadata cannot be read
+    must not silently look like one that simply declares nothing, or its
+    ``allowed-tools`` restriction would be dropped.
+    """
+    if not (match := _STRIP_SKILL_FRONTMATTER.match(content or "")):
+        return False
+    try:
+        yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return True
+    return False
+
+
 def valid_skill_metadata(metadata: dict[str, object], name: str) -> bool:
     """Return whether metadata satisfies the Agent Skills identity contract."""
     description = metadata.get("description")
@@ -336,12 +353,27 @@ class SkillsLoader:
 
         The Agent Skills spec declares the field as space-separated tool
         names; comma-separated strings and YAML lists are accepted too.
-        A missing or blank field (or an unknown skill) means no filter.
-        """
-        from nanobot.agent.tools.allowed_tools import normalize_allowed_tools
 
-        metadata = self.get_skill_metadata(name)
-        if not metadata:
+        * A missing or blank field (or an unknown skill) means no filter.
+        * A field that is present but empty (``""``, blank, an empty list)
+          parses to an **empty allowlist**: the run is scoped to nothing.
+        * A field of the wrong shape raises :class:`AllowedToolsError`.
+        * A skill whose frontmatter cannot be parsed at all raises
+          :class:`AllowedToolsError` too: its declared restriction is
+          unreadable, and running it unscoped would expose every tool.
+        """
+        from nanobot.agent.tools.allowed_tools import AllowedToolsError, normalize_allowed_tools
+
+        content = self.load_skill(name)
+        if content is None:
+            return None
+        metadata = parse_skill_metadata(content)
+        if metadata is None:
+            if skill_frontmatter_is_unparseable(content):
+                raise AllowedToolsError(
+                    f"skill '{name}' has unparseable frontmatter; "
+                    "its allowed-tools list cannot be read"
+                )
             return None
         return normalize_allowed_tools(metadata.get("allowed-tools"))
 
@@ -352,6 +384,10 @@ class SkillsLoader:
         available and not already always-on, the same explicit-``$skill``
         runtime context block an interactive ``$name`` invocation injects.
         Returns ``{}`` when the skill declares nothing and injects nothing.
+
+        Raises :class:`AllowedToolsError` when the skill's ``allowed-tools``
+        field (or its frontmatter) is malformed -- callers fail the request
+        instead of starting an unscoped turn.
         """
         from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
         from nanobot.runtime_context import RUNTIME_CONTEXT_INPUT_META
@@ -361,6 +397,8 @@ class SkillsLoader:
         if allowed is not None:
             # Sorted list, not frozenset: turn metadata stays JSON-safe for
             # recovery journaling; the registry normalizes it back to a set.
+            # An empty allowlist is carried as an empty list, so "deny all"
+            # survives the round trip.
             metadata[ALLOWED_TOOLS_META_KEY] = sorted(allowed)
         block = self.build_explicit_skill_runtime_context(f"${name}")
         if block is not None:

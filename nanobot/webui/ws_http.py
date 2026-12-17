@@ -439,6 +439,21 @@ class GatewayHTTPHandler:
             mcp_oauth_redirect_uri=self._mcp_oauth_redirect_uri,
         )
 
+    @property
+    def skills_loader(self) -> Any:
+        """A skill resolver honoring the live ``disabled_skills`` set.
+
+        Built on each access because the set mutates through the WebUI's
+        skill-state routes (and ``skill_state_action``): a skill disabled
+        mid-run must be unknown to the next Work task that names it.
+        """
+        from nanobot.agent.skills import SkillsLoader
+
+        return SkillsLoader(
+            self.skills_workspace_path,
+            disabled_skills=set(self.disabled_skills),
+        )
+
     def workspace_project_selection_available(self, connection: Any) -> bool:
         """Return whether an authenticated WebUI may submit a server path.
 

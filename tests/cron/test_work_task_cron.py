@@ -14,6 +14,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -452,7 +453,7 @@ def test_cron_payload_skill_round_trips() -> None:
 
 @pytest.mark.asyncio
 async def test_work_task_job_with_skill_scopes_the_run(tmp_path: Path) -> None:
-    """``payload.skill`` reaches the run as the skill's tool filter + content."""
+    """``payload.skill`` reaches the run as the tool filter + content."""
     job = CronJob.from_store_dict(_skill_job_entry())
     store = _FakeWorkStore()
     agent = _FakeAgent(store, tmp_path)
@@ -467,6 +468,82 @@ async def test_work_task_job_with_skill_scopes_the_run(tmp_path: Path) -> None:
     assert block.source == "explicit_skills"
     assert "Check the fare table and report." in block.content
     assert "fare-watch" in block.content
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_missing_skill_fails_before_any_model_call(
+    tmp_path: Path,
+) -> None:
+    """A job whose skill is gone fails the run: a failed Work row naming the
+    skill, a ``scheduled_run.failed`` event with ``SkillUnavailable``, and no
+    ``process_direct`` -- the one outcome that silently handed a scoped
+    pipeline the full registry must not exist."""
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)  # no skill written at all
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []  # no model call
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_disabled_skill_fails_naming_it(
+    tmp_path: Path,
+) -> None:
+    """The runner resolves skills through the agent's loader (which honors
+    ``disabled_skills``), so a tenant-disabled skill cannot scope a run."""
+    from nanobot.agent.skills import SkillsLoader
+
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+    agent.context = SimpleNamespace(
+        skills=SkillsLoader(tmp_path, disabled_skills={"fare-watch"}),
+    )
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_naming_a_broken_skill_fails_before_the_task_turn(
+    tmp_path: Path,
+) -> None:
+    """Unparseable frontmatter fails the run before any model call: the
+    skill's restriction is unreadable, so running unscoped is not an option."""
+    job = CronJob.from_store_dict(_skill_job_entry())
+    store = _FakeWorkStore()
+    agent = _FakeAgent(store, tmp_path)
+    skill_dir = tmp_path / "skills" / "fare-watch"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: fare-watch\ndescription: Watch fares.\n"
+        "allowed-tools: [unclosed\n---\nbody",
+        encoding="utf-8",
+    )
+
+    result = await run_work_task_cron_job(job, agent=agent)
+
+    assert result is None
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert task["skill"] == "fare-watch"
+    assert ("work_0", "failed") in store.statuses
 
 
 @pytest.mark.asyncio
