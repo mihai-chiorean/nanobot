@@ -962,3 +962,60 @@ async def test_a_refused_first_message_stores_no_model_choice(
     else:
         # The control: the same first message, admitted, stores the choice.
         assert CHAT_MODEL_METADATA_KEY in stored
+
+
+@pytest.mark.asyncio
+async def test_a_command_beside_a_turn_in_a_session_refused_meanwhile_gets_the_refusal(
+    tmp_path: Path,
+) -> None:
+    """The skill goes away while a turn runs: an inline ``/new`` is refused too."""
+    _write_skill(tmp_path, allowed="spy_read")
+    loop, _calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": SKILL}})
+    archived: list[Any] = []
+
+    async def archive(*args: Any, **kwargs: Any) -> None:
+        archived.append(args)
+
+    loop.consolidator.archive_session = archive  # type: ignore[method-assign]
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(**_kwargs: Any) -> LLMResponse:
+        holding.set()
+        await release.wait()
+        return _llm()
+
+    loop.runner.provider.chat_stream_with_retry = hold  # type: ignore[attr-defined]
+    runner = asyncio.create_task(loop.run())
+    try:
+        await loop.bus.publish_inbound(
+            InboundMessage(
+                channel="websocket", sender_id="owner", chat_id=CHAT,
+                content="watch fares", session_key_override=KEY,
+            )
+        )
+        await asyncio.wait_for(holding.wait(), timeout=10)
+        shutil.rmtree(tmp_path / "skills" / SKILL)
+        await loop.bus.publish_inbound(
+            InboundMessage(
+                channel="websocket", sender_id="owner", chat_id=CHAT,
+                content="/new", session_key_override=KEY,
+            )
+        )
+        seen: list[str] = []
+        for _ in range(20):
+            out = await asyncio.wait_for(loop.bus.consume_outbound(), timeout=10)
+            seen.append(out.content)
+            if "could not be confirmed" in out.content or out.content == "New session started.":
+                break
+        assert any("could not be confirmed" in text for text in seen), seen
+        assert "New session started." not in seen
+        assert archived == []
+        assert _stored(tmp_path)["skill"] == SKILL
+    finally:
+        release.set()
+        loop._running = False  # pyright: ignore[reportPrivateUsage]
+        runner.cancel()
+        with contextlib.suppress(BaseException):
+            await runner
