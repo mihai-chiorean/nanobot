@@ -208,6 +208,14 @@ if TYPE_CHECKING:
     from nanobot.cron.service import CronService
     from nanobot.triggers.local_store import LocalTriggerStore
 
+# MIT-2406: stop reasons of a turn that answered its user. Only these record
+# the turn's inbox receipts as finished; every other reason (``error``,
+# ``tool_error``, ``empty_final_response``, ``incomplete_response``,
+# ``cancelled`` and any added later) keeps today's redelivery behaviour.
+_ANSWERED_STOP_REASONS = frozenset({"completed", "max_iterations", "ask_user"})
+# Set on a turn's inbound messages when its completing save failed.
+_TURN_NOT_PERSISTED_META = "_turn_not_persisted"
+
 _T = TypeVar("_T")
 _SUBAGENT_PROVIDER_TASK_META = "subagent_provider_task_id"
 _SUBAGENT_TERMINAL_WAIT_SECONDS = 300.0
@@ -3193,14 +3201,18 @@ class AgentLoop:
                         publish_completion=not continuing,
                     )
                     completion_published = not continuing
-                    await self._mark_chat_message_processed(msg)
+                    # MIT-2406: a turn whose completing save failed keeps its
+                    # receipts open (see ``_persist_turn``).
+                    if not msg.metadata.get(_TURN_NOT_PERSISTED_META):
+                        await self._mark_chat_message_processed(msg)
                     # Only reached once the turn has actually completed: a
                     # crash or cancellation above skips this, leaving an
                     # absorbed follow-up's receipt enqueued so the next
                     # gateway start's recovery sweep retries it, exactly like
                     # the root message on the same failure paths.
                     for followup_msg in injected_messages:
-                        await self._mark_chat_message_processed(followup_msg)
+                        if not followup_msg.metadata.get(_TURN_NOT_PERSISTED_META):
+                            await self._mark_chat_message_processed(followup_msg)
                     for coordinator in self._automation_turn_coordinators:
                         coordinator.complete(msg, response=response)
                 except asyncio.CancelledError:
@@ -4401,27 +4413,46 @@ class AgentLoop:
         ctx.delivery.record_latency(ctx.turn_latency_ms)
         self._clear_pending_user_turn(session)
         self._clear_runtime_checkpoint(session)
-        # MIT-2406: the turn completed normally. Its inbox receipts join the
-        # bounded finished list in this same save, which is fsynced: the
-        # caller closes the receipts only after it returns.
+        # MIT-2406: a turn that answered its user records its inbox receipts
+        # in the bounded finished list, in this same save, which is fsynced:
+        # the caller closes the receipts only after it returns. Only answered
+        # outcomes count (an allowlist, so a new failure reason is never
+        # terminal); a slice that queued its continuation has not finished
+        # the request, the last slice records it.
+        inbounds = (ctx.msg, *ctx.injected_messages)
         finished = [
-            receipt
-            for inbound in (ctx.msg, *ctx.injected_messages)
-            if (receipt := inbound_receipt(inbound)) is not None
+            receipt for inbound in inbounds if (receipt := inbound_receipt(inbound)) is not None
         ]
-        # A slice that queued its continuation has not finished the request:
-        # the last slice records it.
-        if (
+        remember = bool(
             finished
             and not ctx.ephemeral
+            and ctx.stop_reason in _ANSWERED_STOP_REASONS
             and not turn_continuation.internal_continuation_pending(ctx.msg.metadata)
-        ):
+        )
+        if remember:
             remember_finished_receipts(session.metadata, finished)
         # The save feeds the recall indexer, which embeds this turn's new
         # windows (bounded ONNX inference) under the index lock. Model
         # inference must never run on the event-loop thread (MIT-1442), so
         # the whole save — file write plus indexing — runs on a worker thread.
-        await asyncio.to_thread(self.sessions.save, session, fsync=bool(finished))
+        try:
+            await asyncio.to_thread(self.sessions.save, session, fsync=remember)
+        except Exception as exc:
+            if not remember:
+                raise
+            # The answer is still delivered; the receipts stay open, so a
+            # restart redelivers the message unless a later save of this
+            # session committed it. The finished entry stays in the cached
+            # session beside the turn's rows: a session save rewrites the
+            # whole file, so any later save carries both or neither.
+            logger.error(
+                "Could not durably save the turn for {}: {}",
+                ctx.session_key,
+                type(exc).__name__,
+            )
+            for inbound in inbounds:
+                inbound.metadata[_TURN_NOT_PERSISTED_META] = True
+            return
         if not ctx.ephemeral:
             await self.runtime_event_publisher.session_turn_persisted(
                 ctx.msg,

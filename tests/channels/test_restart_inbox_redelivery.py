@@ -44,6 +44,7 @@ from nanobot.session.recovery import (
     RecoveryCoordinator,
     record_pending_followup,
 )
+from nanobot.session.webui_turns import WebuiTurnCoordinator
 from nanobot.webui.gateway_services import build_gateway_services
 from nanobot.webui.session_access import _visible_messages  # pyright: ignore[reportPrivateUsage]
 from nanobot.webui.transcript import (
@@ -76,6 +77,8 @@ class _Model:
         if step == HOLD:
             self.holding.set()
             await asyncio.Event().wait()
+        if isinstance(step, Exception):
+            raise step
         return step
 
     def user_texts(self) -> list[list[str]]:
@@ -143,7 +146,14 @@ def _text(message: dict[str, Any]) -> str:
 class _Process:
     """One gateway process: bus, sessions, recovery, agent loop, WebSocket inbox."""
 
-    def __init__(self, workspace: Path, model: _Model, connector: _Connector) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        model: _Model,
+        connector: _Connector,
+        *,
+        turn_coordinator: bool = False,
+    ) -> None:
         self.bus = MessageBus()
         self.sessions = SessionManager(workspace)
         self.recovery = RecoveryCoordinator(self.sessions, self.bus)
@@ -183,6 +193,23 @@ class _Process:
         self.channel = WebSocketChannel(cfg, self.bus, gateway=gateway)
         self.inbox = ChatInboxStore(workspace)
         self.run_task: asyncio.Task[None] | None = None
+        if turn_coordinator:
+            # The gateway's WebUI turn coordinator: it reports each turn's
+            # end, with its outcome, to recovery.
+            WebuiTurnCoordinator(
+                bus=self.bus,
+                sessions=self.sessions,
+                schedule_background=lambda coro: coro.close(),
+                recovery=self.recovery,
+            ).subscribe()
+
+    def outbound_texts(self) -> list[str]:
+        texts: list[str] = []
+        while not self.bus.outbound.empty():
+            message = self.bus.outbound.get_nowait()
+            if isinstance(message.content, str) and message.content:
+                texts.append(message.content)
+        return texts
 
     async def start_up(self) -> None:
         """Gateway start-up order: recovery scan, inbox sweep, then the loop."""
@@ -1295,5 +1322,186 @@ async def test_deleting_a_chat_with_a_parked_recovery_does_not_resurrect_it(
         await new.settle()
         assert model.requests == []
         assert new.sessions.read_session_metadata(SESSION_KEY) is None
+    finally:
+        await new.stop()
+
+
+# -- failed outcomes are never terminal ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_failed_continue_keeps_the_recovery_offered_and_its_receipt_open(
+    tmp_path: Path,
+) -> None:
+    old, connector = await _kill_during_connector_write(tmp_path)
+    original_key = connector.keys[0]
+    connector.hang = False
+    processes = [old]
+    try:
+        model = _Model([RuntimeError("provider down")])
+        first = _Process(tmp_path, model, connector, turn_coordinator=True)
+        processes.append(first)
+        await first.start_up()
+        await first.settle()
+        state = first.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        recovery_id = state["recovery_id"]
+
+        await first.recovery.handle_action(
+            "continue", {"chat_id": CHAT_ID, "recovery_id": recovery_id}
+        )
+        await first.settle()
+        await first.bus.drain()
+        assert len(model.requests) == 1
+        # The failed continuation leaves the recovery waiting, durably, with
+        # its receipt.
+        state = first.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+        assert _receipt_ids(state) == ["cm-a"]
+        assert await _open_receipts(first) == ["cm-a"]
+        assert connector.keys == [original_key]
+        await first.stop()
+
+        model = _Model([
+            _tool_step("call-send-2", first.tool),
+            LLMResponse(content="Sent.", finish_reason="stop"),
+        ])
+        second = _Process(tmp_path, model, connector, turn_coordinator=True)
+        processes.append(second)
+        await second.start_up()
+        await second.settle()
+        # Still offered after a restart; nothing ran by itself.
+        assert model.requests == []
+        state = second.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+        assert await _open_receipts(second) == ["cm-a"]
+
+        await second.recovery.handle_action(
+            "continue", {"chat_id": CHAT_ID, "recovery_id": recovery_id}
+        )
+        await second.settle()
+        await second.bus.drain()
+        assert len(model.requests) == 2
+        state = second.recovery_state()
+        assert state is not None
+        assert (state["status"], state["reason"]) == ("recovered", "continued")
+        assert await _open_receipts(second) == []
+        assert connector.keys == [original_key, original_key]
+        assert connector.effects == {original_key: 1}
+    finally:
+        for process in reversed(processes):
+            await _reap(process)
+
+
+@pytest.mark.asyncio
+async def test_turn_that_failed_without_raising_is_not_finished(tmp_path: Path) -> None:
+    """A provider error ends the turn with ``stop_reason="error"``. Its
+    receipt is closed as on ziggy-main; if that close is lost, the restart
+    processes the redelivery as input (today's behaviour)."""
+    old = _Process(
+        tmp_path, _Model([LLMResponse(content="", finish_reason="error")]), _Connector()
+    )
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    assert await _open_receipts(old) == []
+    await old.stop()
+    old.sessions.invalidate(SESSION_KEY)
+    metadata = old.sessions.get_or_create(SESSION_KEY).metadata
+    assert {"chat_id": CHAT_ID, "client_message_id": "cm-a"} not in (
+        metadata.get(FINISHED_RECEIPTS_KEY) or []
+    )
+    _reopen_receipt(tmp_path, "cm-a")
+
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert [texts[-1] for texts in model.user_texts()] == ["question A"]
+        assert await _open_receipts(new) == []
+    finally:
+        await new.stop()
+
+
+def _failing_fsync_save(process: _Process) -> None:
+    real_save = process.sessions.save
+
+    def save(session: Any, *, fsync: bool = False) -> None:
+        if fsync:
+            raise OSError("fsync failed")
+        real_save(session, fsync=fsync)
+
+    process.sessions.save = save  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_failed_completing_save_still_delivers_the_answer_and_restart_restores_it(
+    tmp_path: Path,
+) -> None:
+    """Expected after a restart: the completing save never landed, but the
+    turn's final-response checkpoint did, so recovery restores the answer
+    (``answer_restored``) and only then closes the receipt. No re-run, and
+    nothing lost."""
+    old = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
+    _failing_fsync_save(old)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    texts = old.outbound_texts()
+    assert "Answer A." in texts
+    assert "Sorry, I encountered an error." not in texts
+    assert await _open_receipts(old) == ["cm-a"]
+    await old.stop()
+    stored = old.sessions.read_session_file(SESSION_KEY) or {}
+    assert FINISHED_RECEIPTS_KEY not in json.dumps(stored.get("metadata") or {})
+
+    model = _Model([])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert model.requests == []
+        state = new.recovery_state()
+        assert state is not None
+        assert (state["status"], state["reason"]) == ("recovered", "answer_restored")
+        assert [_text(m) for m in new.session_rows()] == ["question A", "Answer A."]
+        await _wait_for_receipts(new, [])
+    finally:
+        await new.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_completing_save_committed_by_a_later_save_is_not_rerun(
+    tmp_path: Path,
+) -> None:
+    """A later save of the cached session carries the turn's rows and its
+    finished entry together, so the restart drops the redelivery."""
+    old = _Process(tmp_path, _Model([LLMResponse(content="Answer A.", finish_reason="stop")]), _Connector())
+    _failing_fsync_save(old)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await old.settle()
+    assert "Answer A." in old.outbound_texts()
+    assert await _open_receipts(old) == ["cm-a"]
+    await old.stop()
+    cached = old.sessions.get_cached(SESSION_KEY)
+    assert cached is not None
+    SessionManager.save(old.sessions, cached)
+    stored = old.sessions.read_session_file(SESSION_KEY) or {}
+    assert [_text(m) for m in stored["messages"]] == ["question A", "Answer A."]
+    assert stored["metadata"][FINISHED_RECEIPTS_KEY] == [
+        {"chat_id": CHAT_ID, "client_message_id": "cm-a"}
+    ]
+
+    model = _Model([])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.start_up()
+        await new.settle()
+        assert model.requests == []
+        await _wait_for_receipts(new, [])
     finally:
         await new.stop()

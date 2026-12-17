@@ -768,14 +768,32 @@ class RecoveryCoordinator:
             await self._resolve(session, message.chat_id, recovered)
         return True
 
-    async def turn_completed(self, session_key: str) -> None:
-        """Resolve a resuming state after the recovered turn commits."""
+    async def turn_completed(self, session_key: str, outcome: str = "completed") -> None:
+        """Settle a resuming state when the recovered turn ends.
+
+        MIT-2406: only an answered (``completed``) or user-stopped
+        (``cancelled``) continuation resolves the recovery and closes its
+        receipts. A failed one goes back to ``awaiting_user`` with the same
+        recovery id and receipts, durably, so the user can Continue again or
+        Dismiss, now or after a restart.
+        """
         session = self.sessions.get_or_create(session_key)
         state = recovery_state_from_metadata(session.metadata)
         if not state or state["status"] != "resuming":
             return
         route = self._websocket_route(session)
         if route is None:
+            return
+        if outcome not in {"completed", "cancelled"}:
+            waiting = self._set_state(
+                session,
+                status="awaiting_user",
+                recovery_id=cast(str, state["recovery_id"]),
+                attempts=cast(int, state.get("attempts", 0)),
+                reason="continuation_failed",
+            )
+            await asyncio.to_thread(self.sessions.save, session, fsync=True)
+            await self._publish(route[1], waiting)
             return
         recovered = self._set_state(
             session,
@@ -840,6 +858,11 @@ class RecoveryCoordinator:
         pending = session.metadata.get(PENDING_USER_TURN_KEY) is True
         state = recovery_state_from_metadata(session.metadata)
         if not pending and checkpoint is None:
+            if state and state["status"] in {"awaiting_user", "failed"}:
+                # MIT-2406: still waiting for the user (for example after a
+                # failed Continue): offer the same recovery again.
+                await self._publish(chat_id, state)
+                return
             if state and state["status"] == "resuming":
                 resume_count = self._resume_message_count(session)
                 if resume_count is not None and len(session.messages) > resume_count:
