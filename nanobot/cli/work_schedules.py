@@ -34,7 +34,8 @@ def export_work_task_entries(jobs: list[CronJob]) -> list[dict[str, Any]]:
 
     Reads ``title``/``skill`` from the ``work_*`` routing hints (post-migration
     they live in ``origin_metadata``, pre-migration in ``channel_meta``) and
-    falls back to the job name for the title.
+    falls back to the job name for the title. A job's ``payload.skill`` (the
+    field the runner actually resolves, MIT-1827) wins over the routing hints.
     """
     entries: list[dict[str, Any]] = []
     for job in jobs:
@@ -55,6 +56,7 @@ def export_work_task_entries(jobs: list[CronJob]) -> list[dict[str, Any]]:
                 if every_ms % 1000 == 0
                 else f"@every {every_ms}ms"
             )
+        stored_skill = job.payload.skill
         entries.append(
             {
                 "title": str(routing.get("work_title") or job.name),
@@ -66,7 +68,11 @@ def export_work_task_entries(jobs: list[CronJob]) -> list[dict[str, Any]]:
                     "at": at,
                     "every_ms": every_ms,
                 },
-                "skill": routing.get("work_skill") or routing.get("skill") or None,
+                "skill": (
+                    stored_skill.strip()
+                    if isinstance(stored_skill, str) and stored_skill.strip()
+                    else routing.get("work_skill") or routing.get("skill") or None
+                ),
                 "enabled": bool(job.enabled),
             }
         )

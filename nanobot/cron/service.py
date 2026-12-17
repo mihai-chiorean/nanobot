@@ -549,6 +549,10 @@ class CronService:
                     "payload": {
                         "kind": j.payload.kind,
                         "message": j.payload.message,
+                        # MIT-1827 (PR review): the skill a work_task run is
+                        # scoped to must survive the restart save, or the
+                        # next run comes back unscoped.
+                        "skill": j.payload.skill,
                         "deliver": j.payload.deliver,
                         "channel": j.payload.channel,
                         "to": j.payload.to,

@@ -751,6 +751,49 @@ async def test_work_task_job_without_skill_is_unscoped(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_skill_deleted_between_the_precheck_and_admission_fails_the_run(
+    tmp_path: Path,
+) -> None:
+    """Regression (PR review round two, MIT-1827 finding 1, cron side): the
+    runner re-resolves the skill at the turn admission itself.
+
+    The pre-check passes while the skill exists; awaited store operations
+    (task creation) happen between the check and the admission, and the
+    skill is gone by then. The run must fail closed -- the old path built
+    the metadata again without re-checking and admitted an unscoped turn."""
+    import shutil
+
+    job = CronJob.from_store_dict(_skill_job_entry())
+
+    class _DeletingStore(_FakeWorkStore):
+        """Deletes the skill inside create_task: after the pre-check, before
+        the admission re-resolve."""
+
+        def __init__(self, workspace: Path) -> None:
+            super().__init__()
+            self._workspace = workspace
+
+        def create_task(self, **kwargs: Any) -> dict[str, Any]:
+            shutil.rmtree(self._workspace / "skills" / "fare-watch")
+            return super().create_task(**kwargs)
+
+    store = _DeletingStore(tmp_path)
+    agent = _FakeAgent(store, tmp_path)
+    _write_fare_watch_skill(tmp_path)
+
+    with pytest.raises(CronRunFailedError) as caught:
+        await run_work_task_cron_job(job, agent=agent)
+
+    assert "skill" in str(caught.value)
+    # No model call ever saw the turn: the admission refused it.
+    assert agent.calls == []
+    (task,) = store.tasks
+    assert ("work_0", "failed") in store.statuses
+    failures = [p for _t, name, p in store.events if name == "scheduled_run.failed"]
+    assert failures and failures[0]["error_type"] == "SkillUnavailable"
+
+
+@pytest.mark.asyncio
 async def test_work_task_skill_also_honours_read_only(tmp_path: Path) -> None:
     """Both filters reach the same turn; the registry intersects them."""
     entry = _skill_job_entry()

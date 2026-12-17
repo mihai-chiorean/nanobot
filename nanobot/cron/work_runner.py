@@ -266,7 +266,6 @@ async def run_work_task_cron_job(
                 f"skill '{skill}' is not installed or is disabled",
             )
             return None
-
     task = await store.run_io(
         store.create_task,
         session_key=session_key,
@@ -317,7 +316,51 @@ async def run_work_task_cron_job(
         if read_only_value(task.get("read_only", False)):
             turn_metadata[WORK_TASK_META_READ_ONLY] = True
         if skill:
-            turn_metadata.update(_work_skill_loader(agent).build_skill_turn_metadata(skill))
+            # MIT-1827 (PR review round two): the turn admission re-resolves
+            # the skill through the one fail-closed helper. Store reads and
+            # task creation were awaited since the pre-check above, so the
+            # skill may have been deleted, disabled or broken in between;
+            # an unresolvable name fails the run here (the task row is
+            # marked failed) rather than starting an unscoped turn with the
+            # full registry.
+            from nanobot.agent.tools.allowed_tools import (
+                SkillResolutionError,
+                resolve_skill_turn_metadata,
+            )
+
+            try:
+                turn_metadata.update(
+                    resolve_skill_turn_metadata(_work_skill_loader(agent), skill)
+                )
+            except (AllowedToolsError, SkillResolutionError) as exc:
+                logger.warning(
+                    "Cron: scheduled run for job '{}' lost its skill '{}' "
+                    "before admission ({}); the run fails",
+                    job.name,
+                    skill,
+                    exc,
+                )
+                await store.run_io(
+                    store.update_status,
+                    task_id,
+                    "failed",
+                    error=f"Scheduled work failed: skill '{skill}' cannot run ({exc})",
+                )
+                if plan_task_id:
+                    await store.run_io(
+                        store.append_event,
+                        plan_task_id,
+                        "scheduled_run.failed",
+                        {
+                            "cron_job_id": job.id,
+                            "run_task_id": task_id,
+                            "error_type": "SkillUnavailable",
+                        },
+                        actor="scheduler",
+                    )
+                raise CronRunFailedError(
+                    f"Work task {task_id}: skill '{skill}' cannot run"
+                ) from exc
         response = await agent.process_direct(
             job.payload.message,
             session_key=session_key,
