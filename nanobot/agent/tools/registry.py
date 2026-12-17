@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
+from nanobot.agent.tools.allowed_tools import allowed_tools_denial_message
 from nanobot.agent.tools.ask import (
     ASK_USER_TOOL_NAME,
     ask_user_unanswerable,
@@ -23,10 +24,6 @@ from nanobot.agent.tools.context import ContextAware, current_request_context
 # Ziggy-local (MIT-1010): shared-room tool authorization.  Upstream 6e9ae5bd
 # removed Tool.available() and the request-scoped session grant; prepare_call is
 # the remaining single funnel for every tool call, so the gate lives here.
-from nanobot.agent.tools.read_only import (
-    read_only_denial_message,
-    read_only_turn,
-)
 from nanobot.agent.tools.room_policy import (
     RoomPolicy,
     room_denial_message,
@@ -220,6 +217,11 @@ class ToolRegistry:
         tool = self.get(name)
         return tool is not None and bool(tool.read_only)
 
+    def _original_name(self, name: str) -> str | None:
+        """The MCP original name of a registered tool, if it has one."""
+        original = getattr(self.get(name), "_original_name", None)
+        return original if isinstance(original, str) else None
+
     def get_definitions(self) -> list[dict[str, Any]]:
         """Get tool definitions with stable ordering for cache-friendly prompts.
 
@@ -260,12 +262,15 @@ class ToolRegistry:
                 for schema in definitions
                 if room_policy_for(self._schema_name(schema)) is RoomPolicy.ALLOWED
             ]
-        if read_only_turn(ctx.metadata):
-            definitions = [
-                schema
-                for schema in definitions
-                if self.is_read_only(self._schema_name(schema))
-            ]
+        # MIT-1827: the turn's authority (allowlist, read_only, minting tools).
+        # Guarded here so a turn without registry restrictions does no new
+        # work: no callbacks, no read_only reads, the same list object.
+        if ctx.authority.restricts_registry:
+            definitions = ctx.authority.filter_definitions(
+                definitions,
+                tool_is_read_only=self.is_read_only,
+                original_name=self._original_name,
+            )
         # Ziggy-local: a scheduled / cron turn has nobody to answer ask_user,
         # so it is not offered there (prepare_call refuses it as well).
         if not in_room and ask_user_unanswerable(ctx.metadata, ctx.session_key):
@@ -300,6 +305,11 @@ class ToolRegistry:
         """
         repairs: list[str] = []
         tool = self.get(name)
+        ctx = current_request_context()
+        if not tool and ctx is not None and ctx.authority.tools is not None:
+            # A turn with an allowlist hears only the allowlist denial for an
+            # unknown name: no suggestion, no list of the tools it hides.
+            return None, params, ToolResult.error(allowed_tools_denial_message(str(name))), repairs
         if not tool:
             suggestion = self._suggest_name(str(name))
             hint = f" Did you mean '{suggestion}'? Tool names must match exactly." if suggestion else ""
@@ -308,7 +318,6 @@ class ToolRegistry:
                     f"Error: Tool '{name}' not found.{hint} Available: {', '.join(self.tool_names)}"
                 )
             ), repairs
-        ctx = current_request_context()
         # Shared-room gate. Denied before parameter coercion so a malformed call
         # to a denied tool still reports the denial, not a schema complaint.
         if (
@@ -323,11 +332,20 @@ class ToolRegistry:
             and ask_user_unanswerable(ctx.metadata, ctx.session_key)
         ):
             return tool, params, ToolResult.error(ask_user_unavailable_message()), repairs
-        # Read-only turns expose and accept only tools whose implementation
-        # declares itself side-effect free. The check is deliberately before
+        # MIT-1827: the turn's authority (allowlist, read_only, minting tools).
+        # Read-only turns accept only tools whose implementation declares
+        # itself side-effect free. The check is deliberately before
         # coercion/validation so an injected call cannot probe parameter shapes.
-        if ctx is not None and read_only_turn(ctx.metadata) and not tool.read_only:
-            return tool, params, ToolResult.error(read_only_denial_message(tool.name)), repairs
+        # Guarded so a turn without registry restrictions reads neither
+        # tool.read_only nor the MCP original name.
+        if ctx is not None and ctx.authority.restricts_registry:
+            denial = ctx.authority.denial(
+                tool.name,
+                bool(tool.read_only),
+                self._original_name(tool.name),
+            )
+            if denial is not None:
+                return tool, params, ToolResult.error(denial), repairs
         # Compatibility for external tools that still implement the legacy
         # setter protocol. Built-ins read the authoritative ContextVar
         # directly and never copy routing state.

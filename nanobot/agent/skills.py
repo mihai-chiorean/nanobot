@@ -45,6 +45,29 @@ def parse_skill_metadata(content: str) -> dict[str, object] | None:
     return {str(key): value for key, value in cast(dict[object, object], parsed).items()}
 
 
+def skill_frontmatter_is_unparseable(content: str) -> bool:
+    """Whether *content* has a ``---`` frontmatter block that fails to read.
+
+    Distinguishes "no frontmatter at all" (``False``) from "frontmatter
+    present but unreadable" (``True``): a skill whose metadata cannot be read
+    must not silently look like one that simply declares nothing, or its
+    ``allowed-tools`` restriction would be dropped (MIT-1827).
+
+    "Unreadable" covers more than a YAML syntax error: frontmatter that never
+    terminates, and YAML whose root is not a mapping (a bare list or scalar),
+    also leave the policy unreadable.
+    """
+    if not (match := _STRIP_SKILL_FRONTMATTER.match(content or "")):
+        # A block that opens with ``---`` but never closes is unreadable, not
+        # "no frontmatter".
+        return bool(re.match(r"^---\s*\r?\n", content or ""))
+    try:
+        parsed = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return True
+    return not isinstance(parsed, dict)
+
+
 def valid_skill_metadata(metadata: dict[str, object], name: str) -> bool:
     """Return whether metadata satisfies the Agent Skills identity contract."""
     description = metadata.get("description")
@@ -153,6 +176,48 @@ class SkillsLoader:
         resolved = name if name in available else self._skill_aliases().get(name, name)
         entry = next((skill for skill in skills if skill["name"] == resolved), None)
         return Path(entry["path"]).read_text(encoding="utf-8") if entry else None
+
+    def skill_exists(self, name: str) -> bool:
+        """Whether *name* resolves to an installed, non-disabled skill."""
+        return self.load_skill(name) is not None
+
+    def skill_allowed_tools(self, name: str) -> frozenset[str] | None:
+        """Parse the skill's ``allowed-tools`` frontmatter field (MIT-1827).
+
+        The Agent Skills spec declares the field as space-separated tool
+        names; comma-separated strings and YAML lists are accepted too.
+
+        * A skill with no frontmatter at all, or an unknown skill, gives
+          ``None`` (no list).
+        * A key absent from readable frontmatter gives ``None``.
+        * A field that is present but empty (a bare ``allowed-tools:``, YAML
+          ``null``, ``""``, blank, an empty list) is an **empty allowlist**.
+        * A field of the wrong shape raises :class:`AllowedToolsError`.
+        * Frontmatter that cannot be read at all (unparseable, unterminated,
+          or a non-mapping root) raises :class:`AllowedToolsError` too: its
+          declared restriction is unreadable.
+
+        Callers that must tell an unknown skill from one with no list ask
+        :meth:`skill_exists` first.
+        """
+        from nanobot.agent.tools.allowed_tools import AllowedToolsError, normalize_allowed_tools
+
+        content = self.load_skill(name)
+        if content is None:
+            return None
+        if skill_frontmatter_is_unparseable(content):
+            raise AllowedToolsError(
+                f"skill '{name}' has unreadable frontmatter; "
+                "its allowed-tools list cannot be read"
+            )
+        metadata = parse_skill_metadata(content)
+        if metadata is None or "allowed-tools" not in metadata:
+            return None
+        if metadata["allowed-tools"] is None:
+            # A bare key or explicit null is a declaration with an empty
+            # list, not an omission.
+            return frozenset()
+        return normalize_allowed_tools(metadata["allowed-tools"])
 
     def load_skills_for_context(self, skill_names: list[str]) -> str:
         """
