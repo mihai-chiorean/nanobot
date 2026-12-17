@@ -1,0 +1,204 @@
+# Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
+
+Status: design, not built. Base branch `ziggy-main`. Replaces the approach on the MIT-1827 PR branch.
+
+## Problem
+
+Today the tool ceiling travels as inbound message metadata (`allowed_tools`, `read_only`). Every path that starts
+or continues a turn has to remember to copy it. Three review rounds found eight paths that did not. The fix is
+structural. Authority is resolved in one place, stored with the session, and checked at each enforcement point.
+No path copies it by hand.
+
+## 1. One value
+
+New module `nanobot/agent/turn_authority.py`. It owns all of the following:
+
+| Name | What it is |
+|---|---|
+| `TurnAuthority` (frozen dataclass) | `tools: frozenset[str] \| None` (None = unrestricted), `read_only: bool`, `skill: str \| None`, `origin_task_id: str \| None` (provenance for logs only, never read for ownership) |
+| `UNRESTRICTED`, `NO_TOOLS` | Singletons. `UNRESTRICTED.is_unrestricted` is true. |
+| `TurnAuthority.intersect(other)` | The only combining operation. Sets intersect, `read_only` ORs, and different non-null skills refuse. The result is never wider than either input. |
+| `allows(name, tool_is_read_only)`, `filter_definitions(defs)`, `filter_provider_tools(tools)` | Checks used by the enforcement points. Hosted tools match by their `type` (keeps the branch's `hosted_tool_name`). |
+| `for_auxiliary()` | Returns `UNRESTRICTED` for an unrestricted turn and `NO_TOOLS` otherwise. |
+| `TurnGrant` | A request to narrow a turn: `{skill, allowed_tools, read_only}` under inbound metadata key `turn_grant`. Only minting sites create one: the Work hub, Work REST create, and the cron work runner. Channel adapters drop a client-supplied `turn_grant`. A grant can only narrow. |
+| `AuthorityRefused` | Raised when the authority cannot be resolved. |
+| `MINTING_TOOLS` | Tools that start turns outside the session: `send_session_message`, `schedule_work`, `cron`, plus Work connector create/schedule tools matched by MCP original name. They are denied on every restricted turn, even when the allowlist names them. |
+
+`read_only` moves into this value. The `read_only` metadata key and `read_only_turn()` are no longer read by the
+registry. Workspace scope stays separate (see section 9).
+
+## 2. One admission point
+
+`AgentLoop._admit_turn_authority(ctx)` is called in `_restore_turn` once the session is loaded. It calls the pure
+function `turn_authority.resolve(stored, grant, inherited, skills)`, where:
+
+- **stored** is `session.metadata["turn_authority"]`: `{v, skill, tools, read_only, origin_task_id}`. It is
+  written with `SessionManager.update_session_metadata(..., fsync=True)` before the first model call of any
+  restricted turn. Because it lives in the session file, recovery Continue, ask-user answers, subagent
+  announcements, plain messages and restarts all go through admission and read it. The incoming message is
+  never trusted for it. A session with a stored skill keeps that skill no matter who writes into it.
+- **grant** is the message's `turn_grant`, if a minting site attached one.
+- **inherited** is the parent's authority. Only subagents pass it, explicitly.
+- **skills** is the live `SkillsLoader`, so the disabled set is current. When a skill is named, admission
+  re-reads it on every turn. A missing, disabled or unreadable skill, or malformed `allowed-tools`, raises
+  `AuthorityRefused`. The skill's current list is intersected with the stored snapshot: editing a skill can narrow
+  running tasks but never widen them.
+
+The result is `stored ∧ grant ∧ inherited ∧ current skill list`, and it goes on `ctx.authority`. A refusal is
+held, not raised, so command dispatch still runs (`/stop` never depends on skill resolution). `_build_turn`
+raises it before any model call. The error path then marks the Work row failed. The cron runner maps it to
+`CronRunFailedError`, which fixes finding 8. Validation at create time in the hub, REST and cron stays, but
+only to report a bad skill early. Admission is the one point that decides.
+
+## 3. Joins and inheritance
+
+**Joins use a barrier, not an intersection.** `_drain_pending` already treats a workspace-scope mismatch as a
+FIFO barrier (`loop.py` near 2332). The same check is extended:
+`resolve(...)` for each pending message must equal the running turn's authority, or the message waits for its
+own turn. It applies to every pending message, not just `is_user_input`, so subagent results are covered too.
+Why a barrier: intersecting would change the tool list partway through a turn. That breaks the prompt cache and
+the model's plan, and the provider context would need updating as well. A barrier reuses code that works today.
+Within one session every message resolves to the stored authority anyway, so the barrier rarely triggers.
+
+**Inheritance always intersects and never widens. It never transfers ownership.**
+
+| Child | Rule |
+|---|---|
+| Inline or background subagent | `_SubagentOrigin.authority` is set from `RequestContext.authority`. The child's `RequestContext(authority=...)` uses it. The child registry already has no `spawn`. |
+| Subagent announcement, timeout notice | No copying. It lands in the parent session, where admission applies the stored authority. |
+| Session message to another session | Refused when the turn is restricted (in `MINTING_TOOLS`). Messages *into* a scoped session get its stored authority. |
+| Scheduled work, cron, Work connector create | Refused when the turn is restricted. |
+| Ask-user answer, recovery Continue | The session's stored authority. |
+
+`work_task_id` stays exactly as on base: only minting sites set it, and only for the task's own session.
+`_record_work_outcome` keeps reading only that. The branch's copying of `work_task_id` into session messages
+and announcements is removed. That copying caused the regression for unscoped tasks.
+
+## 4. Enforcement points
+
+| Surface | Owner | How authority arrives |
+|---|---|---|
+| (a) Tool definitions offered | `ToolRegistry.get_definitions` | `RequestContext.authority`, a typed field rather than metadata parsing |
+| (b) Execution | `ToolRegistry.prepare_call_ex` | `RequestContext.authority`, checked before coercion, with the denial text kept from the branch |
+| (c) Final provider tool list | `LLMProvider._apply_tool_authority(body)`, called as the **last** step of every request builder, after the `extra_body` merge, default hosted tools and hosted-search rewrites (openai_compat chat and Responses paths, xai_grok, codex, bedrock) | Explicit `tool_authority=` keyword on `chat_with_retry` / `chat_stream_with_retry` (FallbackProvider forwards it) |
+| (d) Auxiliary calls: title, consolidation, evaluator, runner finalize, structured output | Each call site | Explicit `tool_authority=ctx.authority.for_auxiliary()`. The title path takes it from `TurnCompleted.context`, captured before the turn's scope resets |
+
+Where a contextvar stays:
+- `RequestContext` is already the per-turn contextvar, and tools call back into the registry (`schedule_work`,
+  `work_app_publish`), so an explicit parameter cannot reach execution. It is bound and reset in
+  `_run_agent_loop`'s `finally`. Subagents bind their own.
+- Inside a provider, `_run_chat_with_retry` sets a call-scoped contextvar and resets it in the same frame. This
+  avoids changing about 15 `chat()` signatures.
+- The provider keyword defaults to `None`, which means "read `RequestContext.authority`, else
+  `UNRESTRICTED`". That is a backstop only. Every known call site passes the value.
+- The branch's `_current_turn_allowed_tools` contextvar is deleted.
+
+Fail-closed provider guard: a provider class sets `enforces_tool_authority = True` once it calls the helper. On a
+restricted call, the base class refuses when `may_add_hosted_tools()` is true and the provider has not set that
+flag.
+
+## 5. The unscoped path stays as production does it today
+
+- A session with no `turn_authority` key, a message with no `turn_grant` and no inherited authority give the
+  `UNRESTRICTED` singleton. That path calls no loader, writes nothing to the session and takes no new branch.
+- Every enforcement helper starts with `if authority.is_unrestricted: return input` and returns the same object.
+- Auxiliary calls under `UNRESTRICTED` keep today's behaviour, including any provider default hosted tools.
+- Proof:
+  - **New golden tests, committed to `ziggy-main` before any feature code.** They record the final provider
+    request body (openai_compat Chat and Responses with `extra_body.tools` and default tools, and xai) for: a plain
+    turn, a turn with a tool call, a queued join, an ask-user resume, a recovery Continue, and title generation.
+  - Existing tests that must stay green unchanged: `tests/agent/test_prompt_tools_cache_bytes.py`,
+    `test_context_prompt_cache.py`, `tests/tools/test_tool_registry.py`, `tests/providers/test_extra_body_config.py`,
+    `test_openai_responses.py`, `tests/agent/test_runner_injections.py`, `test_loop_recovery.py`,
+    `test_ask_user_resume_table.py`, `tests/session/test_webui_titles.py`, `test_recovery.py`,
+    `tests/tools/test_session_messages_tool.py`, `tests/agent/test_read_only_turns.py`.
+
+## 6. What is cut ("refused when scoped")
+
+- Scoped turns cannot message other sessions, schedule work, create cron jobs or create Work tasks through the
+  connector. This removes all propagation through recipients, timeouts and schedules.
+- An interactive `$skill` mention does not narrow anything. It injects instructions, as in production. Only
+  minting sites create a restricted authority, so only Work and cron sessions ever hold one.
+- A session holds at most one skill. A grant that names a different skill is refused, not intersected.
+
+## 7. Existing options
+
+| Option | What it does | Used? |
+|---|---|---|
+| Agent Skills spec `allowed-tools` | "Pre-approved tools the skill may use", marked experimental. In Claude Code it grants pre-approval; it does not restrict. | Field name and syntax used. We give it ceiling semantics; noted as a difference from the spec. |
+| Claude Code subagent `tools` / `disallowedTools` | An allowlist per agent definition, fixed when the agent is created; it inherits all tools if omitted; the spawn tool can be withheld. | Used as the model: authority is fixed at creation and children get a subset. |
+| OpenAI Agents SDK MCP `tool_filter` (static allow/block, or a callable on context); Responses hosted MCP `allowed_tools` | Filters at the tool-source boundary, configured per agent or server. | Rejected as the main mechanism: it filters one source, not the final merged list or hosted defaults. The idea of filtering the final list is used. |
+| LangGraph | Tools bound per node and graph; no permission model. | Rejected: nothing to adopt. |
+| Upstream HKUDS/nanobot | Skills are injected context only; `allowed-tools` is not enforced. | Nothing to reuse; base behaviour kept for unscoped turns. |
+| Object capabilities: attenuate on delegation | A held authority can only be narrowed when passed on, and can't be forged from ambient state. | Used: `intersect` is the only combinator, and authority comes from the session, not from ambient metadata. |
+
+## 8. Build plan
+
+**Keep from the branch:**
+- `normalize_allowed_tools`, `AllowedToolsError`, the denial message and `hosted_tool_name` (`allowed_tools.py`).
+- `skill_allowed_tools`, `skill_frontmatter_is_unparseable` and `skill_exists` (`skills.py`).
+- The Work `skill` column, cron `payload.skill` serialisation, and create-time validation in the hub and REST.
+- Tests: parser tests (`test_skill_allowed_tools.py` about lines 384–551), registry tests (about 146–292, ported to
+  set `authority`), Work create rejection tests, cron serialiser round trip.
+
+**Delete:**
+- `resolve_skill_turn_metadata` and the `allowed_tools` key from `build_skill_turn_metadata`.
+- The `request_context.py` allowlist contextvar.
+- The ad hoc provider filters.
+- In the subagent code: `_inherited_allowed_tools`, `_inherited_work_task_id`, `allowed_tools_list`, and the
+  announcement metadata.
+- All of the `session_messages.py` changes.
+- The cron `_fail_missing_skill` precheck path.
+- The scoping on the hub's cancel path.
+- Tests that assert metadata copying.
+
+Steps, in order. Each test uses real objects (AgentLoop, SessionManager, SkillsLoader on `tmp_path`, WorkStore,
+provider classes with an `httpx.MockTransport`). Each must fail when its one mechanism line is reverted; record
+that check in the PR.
+
+| # | Step | Proving test |
+|---|---|---|
+| 0 | Golden unscoped request bodies on `ziggy-main` | goldens pass before and after every later step |
+| 1 | `turn_authority.py` value, intersect, serialise | intersect never widens; round trip; skill mismatch refuses |
+| 2 | `RequestContext.authority`; registry reads it; `read_only` migrated | registry and read-only tests through `authority` |
+| 3 | Admission and session persistence | plain message into a scoped Work session is scoped; new loop on the same directory is still scoped; skill deleted → refused and row failed; `/stop` still delivered |
+| 4 | Join barrier | scoped message queued during an unscoped turn runs as its own turn; equal authority still joins |
+| 5 | Recovery and ask-user | `_queue_continuation` turn and a parked-answer turn get the stored authority |
+| 6 | Provider final list | for each provider class: deny-all with `extra_body.tools` and defaults sends no tools; an unwired provider refuses |
+| 7 | Auxiliary calls | title after a scoped turn sends no tools; unscoped title matches the golden |
+| 8 | Children and minting tools | inline and background child limited; `send_session_message`/`schedule_work` denied when scoped; an unscoped recipient finishing first leaves the sender's task untouched |
+| 9 | Minting sites and MIT-2246 | `work.create` with `allowed_tools`/`read_only` (no skill) is scoped; cron refusal raises `CronRunFailedError` |
+
+Round-three findings mapped to the design:
+
+| Finding | Fixed by |
+|---|---|
+| 1 `work_task_id` copied to recipient | §3 ownership rule; step 8 |
+| 2 join drops ceiling | §3 barrier; step 4 |
+| 3 configured hosted tools | §4c; step 6 |
+| 4 no common admission; `$skill` | §2; §6 cut; step 3 |
+| 5 recovery and ask-user | §2 stored authority; step 5 |
+| 6 `schedule_work` | §6 cut; step 8 |
+| 7 title generation | §4d; step 7 |
+| 8 cron refusal counted as success | §2 refusal mapping; step 9 |
+
+## 9. `read_only` and workspace scope today
+
+- **`read_only` has the same holes,** and this design closes them:
+  - A plain message or session message into a read-only Work session runs with no restriction, because
+    `read_only` is message metadata only.
+  - Configured `extra_body` hosted tools are not filtered on read-only turns.
+  - A subagent's `RequestContext` drops `read_only`. Today that is masked only because `spawn` is not marked
+    read-only.
+  - The join check ignores `read_only`.
+- **Workspace scope does not have them.** Its ceiling is operator configuration, checked by
+  `enforce_workspace_scope_ceiling` on every path. It is already stored in the session (`persist_message_scope`),
+  and a join barrier already exists. It is a *selection* the user may change, not an attenuation, so it stays a
+  separate mechanism. This design copies its pattern: stored in the session, resolved at the turn boundary,
+  barrier on join.
+
+## Open questions for the owner
+
+1. Should editing a skill to widen its `allowed-tools` reach tasks that are already running? Proposed: no, only new tasks.
+2. Is it acceptable that skill-scoped runs can never message sessions or schedule work, until someone needs that?
+3. Should an interactive `$skill` ever narrow a chat? Proposed: no.

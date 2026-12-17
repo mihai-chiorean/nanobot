@@ -1,0 +1,114 @@
+{
+  "calls": [
+    {
+      "entry": "chat_stream_with_retry",
+      "tools": [
+        "apply_patch",
+        "ask_user",
+        "create_goal",
+        "edit_file",
+        "exec",
+        "exec_session",
+        "find_files",
+        "grep",
+        "list_dir",
+        "list_exec_sessions",
+        "list_sessions",
+        "memory_explain",
+        "message",
+        "my",
+        "notebook_edit",
+        "publish_artifact",
+        "publish_file",
+        "read_file",
+        "read_session",
+        "recall",
+        "report_progress",
+        "run_cli_app",
+        "search_sessions",
+        "send_session_message",
+        "spawn",
+        "unlock_attachment",
+        "update_goal",
+        "web_fetch",
+        "web_search",
+        "work_app_publish",
+        "work_run",
+        "write_file"
+      ],
+      "tool_count": 32,
+      "tool_choice": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "<agent system prompt>"
+        },
+        {
+          "role": "user",
+          "content": "what is on the reading list for the fake project"
+        }
+      ]
+    },
+    {
+      "entry": "chat_stream_with_retry",
+      "tools": [
+        "apply_patch",
+        "ask_user",
+        "create_goal",
+        "edit_file",
+        "exec",
+        "exec_session",
+        "find_files",
+        "grep",
+        "list_dir",
+        "list_exec_sessions",
+        "list_sessions",
+        "memory_explain",
+        "message",
+        "my",
+        "notebook_edit",
+        "publish_artifact",
+        "publish_file",
+        "read_file",
+        "read_session",
+        "recall",
+        "report_progress",
+        "run_cli_app",
+        "search_sessions",
+        "send_session_message",
+        "spawn",
+        "unlock_attachment",
+        "update_goal",
+        "web_fetch",
+        "web_search",
+        "work_app_publish",
+        "work_run",
+        "write_file"
+      ],
+      "tool_count": 32,
+      "tool_choice": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "<agent system prompt>"
+        },
+        {
+          "role": "user",
+          "content": "what is on the reading list for the fake project"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            "read_file"
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "1| fake book one\n\n(End of file — 1 lines total)",
+          "tool_call_id": "call_read"
+        }
+      ]
+    }
+  ]
+}
