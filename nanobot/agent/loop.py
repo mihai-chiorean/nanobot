@@ -69,12 +69,26 @@ from nanobot.agent.tools.publish_file import (
     bind_publish_file_turn,
     reset_publish_file_turn,
 )
+from nanobot.agent.tools.read_only import read_only_turn
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.runtime_control import AgentRuntimeControl
 
 # Ziggy-local (fork, MIT-1014): marker for the trusted user `!<command>` path.
 from nanobot.agent.tools.shell import USER_SHELL_COMMAND_ATTR
+from nanobot.agent.turn_authority import (
+    ABSENT,
+    AUTHORITY_REFUSED_MESSAGE,
+    DENY_ALL,
+    TURN_AUTHORITY_METADATA_KEY,
+    UNRESTRICTED,
+    AuthorityRefused,
+    TurnAuthority,
+    TurnGrant,
+    parse_turn_grant,
+    resolve,
+)
 from nanobot.agent.turn_delivery import (
+    AUTHORITY_REFUSED_STOP_REASON,
     TurnDelivery,
     TurnDeliveryFactory,
 )
@@ -355,6 +369,13 @@ class TurnContext:
     initial_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     request_context: RequestContext | None = None
+    # MIT-1827: the authority admission resolved for this turn
+    # (``_admit_turn_authority``). Every RequestContext the turn builds
+    # carries it. A refusal is held in ``authority_refusal`` (with
+    # ``DENY_ALL`` here) so commands still run; ``_build_turn`` raises it
+    # before any tool definition is built or model request sent.
+    authority: TurnAuthority = UNRESTRICTED
+    authority_refusal: AuthorityRefused | None = None
     # SR-11: the turn's idempotency scope, resolved and persisted on the
     # session by ``_build_turn`` before any tool runs; bound as a context var
     # around the runner so MCP write calls key on it without polluting the
@@ -623,6 +644,7 @@ _WORK_FAILURE_STOP_REASONS = frozenset(
         "max_iterations",
         "empty_final_response",
         "incomplete_response",
+        AUTHORITY_REFUSED_STOP_REASON,
     }
 )
 
@@ -1848,6 +1870,7 @@ class AgentLoop:
             sender_id=ctx.msg.sender_id,
             turn_id=ctx.turn_id,
             workspace=scope.project_path,
+            authority=ctx.authority,
         )
 
     async def _resolve_runtime_context_for_turn(
@@ -1937,6 +1960,8 @@ class AgentLoop:
                 # Ziggy-local (fork, MIT-1014): this is the user's own typed
                 # command, so the exec install guard stands aside for it.
                 attributes={USER_SHELL_COMMAND_ATTR: True},
+                # MIT-1827: the admitted authority (``DENY_ALL`` when refused).
+                authority=ctx.authority,
             ))
             workspace_token = bind_workspace_scope(scope)
             turn_scope_stack = ExitStack()
@@ -2368,6 +2393,9 @@ class AgentLoop:
                         sender_id=pending_msg.sender_id,
                         turn_id=request_ctx.turn_id,
                         workspace=scope.project_path,
+                        # MIT-1827: a joined message runs under the running
+                        # turn's authority (step 4 adds the join barrier).
+                        authority=request_ctx.authority,
                     )
                     blocks = await self._resolve_runtime_context_for_request(
                         pending_request,
@@ -2463,6 +2491,9 @@ class AgentLoop:
             chat_id="direct",
             session_key=session.key if session is not None else None,
             runtime=runtime,
+            # MIT-1827: only callers without a turn reach this default; a turn
+            # always passes its own context with the admitted authority.
+            authority=UNRESTRICTED,
         )
         active_session_key = session.key if session else request_ctx.session_key
         request_metadata = request_ctx.metadata
@@ -3638,7 +3669,19 @@ class AgentLoop:
                 # a no-op there and a real close-out for anything else.
                 await self._run_turn_stage(ctx, "work", self._record_work_outcome)
                 return ctx.outbound
-            await self._run_turn_stage(ctx, "build", self._build_turn)
+            try:
+                await self._run_turn_stage(ctx, "build", self._build_turn)
+            except AuthorityRefused:
+                # MIT-1827: a decided outcome, not a crash. The refusal is
+                # delivered like any reply, the Work row is failed by the work
+                # stage, nothing is added to history, and the caller closes the
+                # message's receipt as for a completed turn.
+                ctx.stop_reason = AUTHORITY_REFUSED_STOP_REASON
+                ctx.final_content = AUTHORITY_REFUSED_MESSAGE
+                ctx.streamed_content = False
+                await self._run_turn_stage(ctx, "respond", self._prepare_outbound)
+                await self._run_turn_stage(ctx, "work", self._record_work_outcome)
+                return ctx.outbound
             await self._run_turn_stage(ctx, "run", self._run_turn)
             await self._run_turn_stage(ctx, "save", self._persist_turn)
             await self._run_turn_stage(ctx, "respond", self._prepare_outbound)
@@ -3761,6 +3804,11 @@ class AgentLoop:
             restricted.set_audit_logger(self._audit_logger)
             tools = restricted
         ctx.tools = tools
+        # MIT-1827: the one place a turn's authority is resolved. After the
+        # session is loaded; a start-up redelivery the session already holds
+        # was dropped before this turn existed (MIT-2406), so it never
+        # mints, changes or refuses an authority.
+        self._admit_turn_authority(ctx)
 
         if ctx.kind is TurnKind.SYSTEM:
             logger.info("Processing system message from {}", msg.sender_id)
@@ -3793,6 +3841,65 @@ class AgentLoop:
             and restore_pending_interruption(session)
         ):
             self.sessions.save(session)
+
+    def _admit_turn_authority(self, ctx: TurnContext) -> None:
+        """Resolve this turn's authority once and store it with the session (MIT-1827).
+
+        ``stored ∧ grant ∧ live skill list``: the session's stored value, the
+        message's ``turn_grant`` from a minting site, and the legacy
+        ``read_only`` key the Work hub and the scheduled Work runner still
+        send. Both message keys are stripped from client input at every
+        channel entry point, so only internal senders reach here with them.
+        A grant narrows the session for good: it is stored, and every later
+        message into the session gets it. Nothing to resolve (no stored key,
+        no grant) is ``UNRESTRICTED`` with no loader call and no write.
+
+        A refusal is held on the turn, not raised: commands still run, and
+        ``_build_turn`` raises it before any model request.
+        """
+        session = ctx.require_session()
+        metadata = ctx.msg.metadata or {}
+        stored = session.metadata.get(TURN_AUTHORITY_METADATA_KEY, ABSENT)
+        try:
+            grant = parse_turn_grant(metadata)
+            if read_only_turn(metadata):
+                grant = (
+                    TurnGrant(read_only=True)
+                    if grant is None
+                    else dataclasses.replace(grant, read_only=True)
+                )
+            authority = resolve(
+                stored,
+                grant,
+                None,
+                self.context.skills,
+                origin_task_id=work_task_id(metadata),
+            )
+        except AuthorityRefused as exc:
+            logger.warning("Turn authority refused for {}: {}", ctx.session_key, exc)
+            ctx.authority = DENY_ALL
+            ctx.authority_refusal = exc
+            return
+        ctx.authority = authority
+        if stored is ABSENT and not authority.restricts_registry:
+            return
+        value = authority.to_stored()
+        if value != stored:
+            self._store_turn_authority(ctx, value)
+
+    def _store_turn_authority(self, ctx: TurnContext, value: dict[str, Any]) -> None:
+        """Write the admitted authority durably before any model request."""
+        session = ctx.require_session()
+        session.metadata[TURN_AUTHORITY_METADATA_KEY] = value
+        if ctx.ephemeral:
+            return
+        if not self.sessions.update_session_metadata(
+            session.key,
+            {TURN_AUTHORITY_METADATA_KEY: value},
+            fsync=True,
+        ):
+            # A new session has no file yet: write the whole session.
+            self.sessions.save(session, fsync=True)
 
     async def _compact_session(self, ctx: TurnContext) -> None:
         session = ctx.require_session()
@@ -3830,6 +3937,7 @@ class AgentLoop:
             runtime=ctx.runtime,
             is_user_turn=is_user_turn,
             turn_scopes=ctx.turn_scopes,
+            authority=ctx.authority,
         )
         result = await self.commands.dispatch(cmd_ctx)
         if cmd_ctx.raw.lower() == "/compact":
@@ -3862,6 +3970,9 @@ class AgentLoop:
         return False
 
     async def _build_turn(self, ctx: TurnContext) -> None:
+        if ctx.authority_refusal is not None:
+            # Before any tool definition, runtime admission or model request.
+            raise ctx.authority_refusal
         session = ctx.require_session()
         runtime = ctx.runtime
         if runtime is None:

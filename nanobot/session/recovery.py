@@ -188,9 +188,19 @@ def receipt_holder(session: Session, receipt: Mapping[str, str]) -> str | None:
     return None
 
 
+#: ``nanobot.agent.turn_authority.TURN_AUTHORITY_METADATA_KEY``, spelled out
+#: here so this module keeps importing nothing from the agent package.
+_TURN_AUTHORITY_METADATA_KEY = "turn_authority"
+
+
 def public_session_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
-    """Session metadata without the runtime-private inbox receipts (MIT-2406)."""
+    """Session metadata without runtime-private state.
+
+    The inbox receipts (MIT-2406) and the stored turn authority (MIT-1827),
+    which is enforcement state for the runtime, not something a client reads.
+    """
     public = dict(metadata)
+    public.pop(_TURN_AUTHORITY_METADATA_KEY, None)
     public.pop(PENDING_USER_TURN_SOURCES_KEY, None)
     public.pop(FINISHED_RECEIPTS_KEY, None)
     state = public.get(RECOVERY_METADATA_KEY)

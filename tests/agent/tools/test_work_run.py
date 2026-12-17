@@ -12,6 +12,7 @@ tenant, user or workspace argument. The outcome table mirrors ziggy-work's
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 from pathlib import Path
@@ -25,6 +26,7 @@ from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY
 from nanobot.agent.tools.work import WorkRunTool
+from nanobot.agent.turn_authority import TurnAuthority
 from nanobot.bus.events import INBOUND_META_ROOM_SCOPE
 from nanobot.bus.queue import MessageBus
 from nanobot.cron.service import CronService
@@ -120,7 +122,10 @@ async def test_a_read_only_turn_may_call_it(tmp_path: Path) -> None:
     loop = _loop(tmp_path)
     task_id = str(loop.work_store.create_task(chat_id=CHAT_ID, content="read me")["task_id"])
 
-    with request_context(_turn({READ_ONLY_META_KEY: True})):
+    # MIT-1827 step 3: read_only reaches the registry only on the admitted authority.
+    with request_context(
+        dataclasses.replace(_turn({READ_ONLY_META_KEY: True}), authority=TurnAuthority(read_only=True))
+    ):
         assert "work_run" in _offered(loop)
         assert "write_file" not in _offered(loop)
         reply = _decode(await loop.tools.execute("work_run", {"run_id": task_id}))

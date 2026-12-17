@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from nanobot.agent.tools.allowed_tools import (
     MAX_ALLOWED_TOOL_NAME_LENGTH,
@@ -432,6 +432,70 @@ def provider_tool_identity(entry: object) -> tuple[str, str | None]:
     return "unknown", None
 
 
+#: ``resolve``'s *stored* argument when the session holds no authority key.
+#: A key that is present but null is not absent: it refuses.
+ABSENT: Any = object()
+
+#: The authority a held refusal leaves on the turn: nothing may run. Commands
+#: still dispatch (``/stop`` never depends on skill resolution), and anything
+#: they build from the turn's authority fails closed.
+DENY_ALL = TurnAuthority(tools=frozenset(), read_only=True)
+
+#: What the user sees when admission refuses a turn. Says nothing about the
+#: skill or the stored value.
+AUTHORITY_REFUSED_MESSAGE = (
+    "This conversation's tool permissions could not be confirmed, so I did not "
+    "run this request. The skill it is bound to may have been removed, disabled "
+    "or changed."
+)
+
+
+class SkillSource(Protocol):
+    """What admission needs from the live skills loader."""
+
+    def skill_exists(self, name: str) -> bool: ...
+
+    def skill_allowed_tools(self, name: str) -> frozenset[str] | None: ...
+
+
+def resolve(
+    stored: object,
+    grant: TurnGrant | None,
+    inherited: TurnAuthority | None,
+    skills: SkillSource | None,
+    *,
+    origin_task_id: str | None = None,
+) -> TurnAuthority:
+    """The one authority of a turn: ``stored ∧ grant ∧ inherited ∧ live skill list``.
+
+    *stored* is the session's ``turn_authority`` value, or :data:`ABSENT`.
+    With nothing stored, no grant and nothing inherited the result is the
+    ``UNRESTRICTED`` singleton and the skills loader is never asked.
+
+    A named skill is resolved again on every call: a missing, disabled or
+    unreadable skill, or a malformed ``allowed-tools``, refuses. The skill's
+    current list is intersected in, so editing a skill can narrow a session
+    but never widen it. Raises :class:`AuthorityRefused`.
+    """
+    authority = UNRESTRICTED if stored is ABSENT else from_stored(stored)
+    if grant is not None:
+        authority = authority.intersect(grant.as_authority(origin_task_id=origin_task_id))
+    if inherited is not None:
+        authority = authority.intersect(inherited)
+    skill = authority.skill
+    if skill is None:
+        return authority
+    if skills is None or not skills.skill_exists(skill):
+        raise AuthorityRefused(f"skill '{skill}' is not available")
+    try:
+        listed = skills.skill_allowed_tools(skill)
+    except AllowedToolsError as exc:
+        raise AuthorityRefused(f"skill '{skill}' has an unreadable allowed-tools list") from exc
+    if listed is None:
+        return authority
+    return authority.intersect(TurnAuthority(tools=listed, skill=skill))
+
+
 def intersect_all(authorities: Iterable[TurnAuthority]) -> TurnAuthority:
     result = UNRESTRICTED
     for authority in authorities:
@@ -440,7 +504,10 @@ def intersect_all(authorities: Iterable[TurnAuthority]) -> TurnAuthority:
 
 
 __all__ = [
+    "ABSENT",
+    "AUTHORITY_REFUSED_MESSAGE",
     "AuthorityRefused",
+    "DENY_ALL",
     "HOSTED_DENIED",
     "MAX_TOOLS",
     "MAX_TOOL_NAME_LENGTH",
@@ -458,4 +525,6 @@ __all__ = [
     "is_minting_tool",
     "parse_turn_grant",
     "provider_tool_identity",
+    "resolve",
+    "SkillSource",
 ]

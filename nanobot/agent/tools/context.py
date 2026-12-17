@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
-from nanobot.agent.tools.read_only import read_only_turn
 from nanobot.agent.turn_authority import UNRESTRICTED, TurnAuthority
 
 if TYPE_CHECKING:
@@ -92,26 +91,11 @@ class RequestContext:
     # MIT-2378: the session's own runtime when the turn runs a chat's chosen
     # gateway model; background work started from the turn uses it.
     auxiliary_runtime: LLMRuntime | None = None
-    # MIT-1827: the turn's tool authority. The registry reads only this field
-    # (definitions and execution); ``read_only`` lives on it.
+    # MIT-1827: the turn's tool authority, admitted once per turn by
+    # ``AgentLoop._admit_turn_authority``. The registry reads only this field
+    # (definitions and execution); ``read_only`` lives on it and is never read
+    # from message metadata.
     authority: TurnAuthority = UNRESTRICTED
-
-    def __post_init__(self) -> None:
-        # TEMPORARY BRIDGE (MIT-1827 steps 1-2; removed by step 3, admission):
-        # until the loop resolves and stores the authority itself, a context
-        # built with today's ``read_only`` message-metadata key gets a
-        # read-only authority, so every place that builds a RequestContext
-        # keeps exactly today's behaviour. It only ever narrows: an explicit
-        # authority is kept and intersected with the flag.
-        if read_only_turn(self.metadata):
-            object.__setattr__(
-                self,
-                "authority",
-                self.authority.intersect(_READ_ONLY_BRIDGE),
-            )
-
-
-_READ_ONLY_BRIDGE = TurnAuthority(read_only=True)
 
 
 @runtime_checkable

@@ -1,6 +1,6 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: steps 0–2 built (golden requests; the value; registry enforcement). Base branch `ziggy-main`. Replaces
+Status: steps 0–3 built (golden requests; the value; registry enforcement; admission). Base branch `ziggy-main`. Replaces
 the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
@@ -246,3 +246,30 @@ Also settled while building steps 1 and 2:
   five places build a `RequestContext` (the turn, the queued-join drain, user shell commands, the runner's
   default and subagents), and existing tests build it directly with the key. It only narrows (it intersects with
   any explicit authority). Step 3 removes it when admission sets `authority` explicitly.
+
+Settled while building step 3 (admission):
+
+- **Order.** `_admit_turn_authority` runs in `_restore_turn` right after the session is loaded. The MIT-2406
+  held-redelivery drop runs earlier, in `run()` and at the top of `_dispatch_one`, so a redelivery the session
+  already holds never reaches admission: it mints, changes and refuses nothing.
+- **The legacy `read_only` key.** The Work hub and the scheduled Work runner still send `read_only` in message
+  metadata (step 9 turns them into grants). Clients can no longer set it (below), so admission treats it as a
+  trusted grant with `read_only=True` and stores it. A read-only Work session therefore stays read-only for every
+  later message in it, which closes the §9 hole.
+- **Client input.** `turn_grant`, `turn_authority` and `read_only` are dropped at every client-facing channel entry
+  point, where `_inbox_redelivery` already was: `BaseChannel._prepare_message` (every channel, WebSocket included)
+  and Signal's own `_handle_message`, which skips it.
+- **Storage.** The stored form is written only when the admitted value differs from it, with
+  `update_session_metadata(..., fsync=True)`, or a full fsynced save when the session has no file yet. An ephemeral
+  turn keeps it in memory. An unrestricted session never reaches the write: no key, no extra save, no fsync.
+- **Privacy.** The stored authority is runtime enforcement state: `public_session_metadata` drops it, so SDK
+  snapshots and the session list never show it.
+- **Refusal.** A refusal is held on the turn (`DENY_ALL` on `ctx.authority`, the error in
+  `ctx.authority_refusal`), so commands still dispatch. `_build_turn` raises it before anything else. The turn then
+  ends with stop reason `authority_refused`: the refusal sentence is its reply (published on WebSocket too, unlike
+  `error`; turn outcome `failed`, failure kind `authority`), the work stage marks the Work row failed (the
+  scheduled runner reads that back and raises `CronRunFailedError`), and nothing is added to history. The caller
+  closes the message's inbox receipt as for any completed turn. A crash between delivering the refusal and closing
+  the receipt redelivers the message once, which is refused again with no side effect and then closed.
+- **The bridge is gone.** `RequestContext.__post_init__` no longer reads the `read_only` key; `read_only` reaches a
+  context only through the admitted authority.

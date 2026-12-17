@@ -109,11 +109,16 @@ def _ctx(
     session_key: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> RequestContext:
+    # MIT-1827 step 3: the registry reads the admitted authority only, so a
+    # read-only turn's context carries it the way admission sets it.
+    from nanobot.agent.turn_authority import UNRESTRICTED, TurnAuthority
+
     return RequestContext(
         channel="websocket",
         chat_id=chat_id,
         session_key=session_key or f"websocket:{chat_id}",
         metadata=dict(metadata or {}),
+        authority=TurnAuthority(read_only=True) if read_only_turn(metadata) else UNRESTRICTED,
     )
 
 

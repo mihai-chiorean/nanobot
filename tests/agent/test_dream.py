@@ -558,6 +558,9 @@ class TestEphemeralDirect:
                 context_window_tokens=32_000,
                 memory_index_enabled=False,
             )
+        # MIT-1827: admission reads the session's stored authority, and a
+        # mock's metadata is not a mapping (it refuses, failing closed).
+        loop.sessions.get_or_create.return_value.metadata = {}
 
         return loop, store
 
@@ -848,6 +851,8 @@ class TestEphemeralHooks:
                 hooks=[spy],
                 memory_index_enabled=False,
             )
+        # MIT-1827: see ``_make_loop`` above.
+        loop.sessions.get_or_create.return_value.metadata = {}
 
         return loop, spy
 

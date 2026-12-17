@@ -20,7 +20,7 @@ from pydantic import Field, computed_field, field_validator
 from nanobot.bus.events import InboundMessage, OutboundMessage
 from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
-from nanobot.channels.base import BaseChannel
+from nanobot.channels.base import BaseChannel, strip_runtime_only_metadata
 from nanobot.config.paths import get_media_dir
 from nanobot.config.schema import Base
 from nanobot.pairing import is_approved
@@ -441,7 +441,8 @@ class SignalChannel(BaseChannel):
         ``is_allowed`` and issues a pairing code.
         """
         del authorization_id
-        meta = metadata or {}
+        # Same strip as ``BaseChannel._prepare_message``, which this path skips.
+        meta = strip_runtime_only_metadata(metadata or {})
         if self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
         await self.bus.publish_inbound(

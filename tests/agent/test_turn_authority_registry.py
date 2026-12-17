@@ -287,24 +287,12 @@ async def test_a_real_mcp_wrapper_for_a_minting_tool_matches_by_original_name() 
         assert _names(registry.get_definitions()) == [name]
 
 
-def test_replacing_the_context_reruns_the_bridge_and_keeps_the_authority() -> None:
+def test_replacing_the_context_keeps_the_authority_and_ignores_the_metadata_key() -> None:
+    """Step 3 removed the bridge: the metadata key no longer narrows anything."""
     allowlisted = _ctx(TurnAuthority(tools=frozenset({"exec"})))
-    narrowed = dataclasses.replace(allowlisted, metadata={READ_ONLY_META_KEY: True})
-    assert narrowed.authority == TurnAuthority(tools=frozenset({"exec"}), read_only=True)
-    # Dropping the key on a later copy does not widen: the authority travels.
-    again = dataclasses.replace(narrowed, metadata={})
-    assert again.authority == narrowed.authority
-    plain = dataclasses.replace(_ctx(), metadata={READ_ONLY_META_KEY: True})
-    assert plain.authority == TurnAuthority(read_only=True)
-
-
-def test_bridge_reads_the_read_only_metadata_key() -> None:
-    """TEMPORARY (removed by step 3): the metadata key still narrows."""
-    assert _ctx(**{READ_ONLY_META_KEY: True}).authority == TurnAuthority(read_only=True)
-    assert _ctx(**{READ_ONLY_META_KEY: "false"}).authority is UNRESTRICTED
-    assert _ctx().authority is UNRESTRICTED
-    narrowed = _ctx(TurnAuthority(tools=frozenset({"exec"})), **{READ_ONLY_META_KEY: True})
-    assert narrowed.authority == TurnAuthority(tools=frozenset({"exec"}), read_only=True)
+    copied = dataclasses.replace(allowlisted, metadata={READ_ONLY_META_KEY: True})
+    assert copied.authority == TurnAuthority(tools=frozenset({"exec"}))
+    assert _ctx(**{READ_ONLY_META_KEY: True}).authority is UNRESTRICTED
 
 
 # -- subagents ------------------------------------------------------------------

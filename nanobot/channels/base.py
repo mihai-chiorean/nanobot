@@ -8,6 +8,8 @@ from typing import Any, cast
 
 from loguru import logger
 
+from nanobot.agent.tools.read_only import READ_ONLY_META_KEY
+from nanobot.agent.turn_authority import TURN_AUTHORITY_METADATA_KEY, TURN_GRANT_METADATA_KEY
 from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage, OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.pairing import (
@@ -19,6 +21,30 @@ from nanobot.pairing import (
 
 # Ziggy-local (fork): prompt-injection detection / input sanitisation.
 from nanobot.utils.security import sanitize_input
+
+#: Inbound metadata keys only the runtime mints, never a client: the start-up
+#: inbox sweep's stamp (MIT-2406), and a turn's authority (MIT-1827): a
+#: minting site's ``turn_grant``, the stored ``turn_authority`` and the legacy
+#: ``read_only`` key the Work hub and the scheduled Work runner still send.
+CLIENT_FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        INBOUND_META_INBOX_REDELIVERY,
+        TURN_GRANT_METADATA_KEY,
+        TURN_AUTHORITY_METADATA_KEY,
+        READ_ONLY_META_KEY,
+    }
+)
+
+
+def strip_runtime_only_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Client metadata without the keys only the runtime may set.
+
+    Every client-facing entry point calls this before publishing; the same
+    object comes back when there is nothing to drop.
+    """
+    if not any(key in metadata for key in CLIENT_FORBIDDEN_METADATA_KEYS):
+        return metadata
+    return {k: v for k, v in metadata.items() if k not in CLIENT_FORBIDDEN_METADATA_KEYS}
 
 
 class BaseChannel(ABC):
@@ -369,10 +395,7 @@ class BaseChannel(ABC):
                 pass  # Best effort
             return None
 
-        meta = metadata or {}
-        if INBOUND_META_INBOX_REDELIVERY in meta:
-            # Minted only by the start-up inbox sweep, never by a client.
-            meta = {k: v for k, v in meta.items() if k != INBOUND_META_INBOX_REDELIVERY}
+        meta = strip_runtime_only_metadata(metadata or {})
         if self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
 
