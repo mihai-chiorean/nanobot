@@ -1,4 +1,5 @@
 """Bounded PDF preparation at the upload boundary, using the existing pypdf adapter."""
+
 from __future__ import annotations
 
 import asyncio
@@ -63,8 +64,11 @@ def attachment_token_budget(context_window_tokens: int | None) -> int:
     document contributes; the budget below then admits documents only while
     their summed *estimated* tokens fit the session's window share.
     """
-    window = context_window_tokens if context_window_tokens and context_window_tokens > 0 \
+    window = (
+        context_window_tokens
+        if context_window_tokens and context_window_tokens > 0
         else MINIMUM_KNOWN_CONTEXT_WINDOW
+    )
     return int(window * ATTACHMENT_CONTEXT_TOKEN_SHARE)
 
 
@@ -80,12 +84,18 @@ async def _run_pdf_request(
 ) -> tuple[str, str | None, PdfPreview | None]:
     # A process, rather than a timed-out thread, lets us stop a stuck parser.
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "nanobot.webui.pdf_attachments", str(path),
+        sys.executable,
+        "-m",
+        "nanobot.webui.pdf_attachments",
+        str(path),
         stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), timeout)
+        stdout, _ = await asyncio.wait_for(
+            process.communicate(json.dumps(request).encode()), timeout
+        )
         if process.returncode != 0:
             return "", "Text extraction failed; try another PDF or a screenshot.", None
         result = cast(dict[str, object], json.loads(stdout))
@@ -96,8 +106,11 @@ async def _run_pdf_request(
             total_pages = card.get("total_pages")
             end_page = card.get("end_page")
             if isinstance(total_pages, int) and isinstance(end_page, int):
-                preview = {"total_pages": total_pages, "end_page": end_page,
-                           "partial_last_page": card.get("partial_last_page") is True}
+                preview = {
+                    "total_pages": total_pages,
+                    "end_page": end_page,
+                    "partial_last_page": card.get("partial_last_page") is True,
+                }
         return cast(str, result["text"]), cast(str | None, result["error"]), preview
     except TimeoutError:
         return "", "Reading this PDF took too long; try a smaller PDF or a screenshot.", None
@@ -114,8 +127,7 @@ async def pdf_text(
     password: str | None = None,
     max_chars: int = UPLOAD_MAX_CHARS,
 ) -> tuple[str, str | None, PdfPreview | None]:
-    return await _run_pdf_request(
-        path, {"password": password, "max_chars": max_chars}, timeout)
+    return await _run_pdf_request(path, {"password": password, "max_chars": max_chars}, timeout)
 
 
 async def pdf_encryption_error(
@@ -149,8 +161,10 @@ def parse_attachment_cards(raw: object) -> list[AttachmentStatus]:
             continue
         card = cast(dict[str, object], item)
         error = card.get("error")
-        status: AttachmentStatus = {"name": attachment_name(card),
-                                    "error": error[:1024] if isinstance(error, str) and error else None}
+        status: AttachmentStatus = {
+            "name": attachment_name(card),
+            "error": error[:1024] if isinstance(error, str) and error else None,
+        }
         for key in ("locked_reason", "attachment_id"):
             value = card.get(key)
             if isinstance(value, str) and value:
@@ -195,8 +209,10 @@ def _partial_read_note(
     next_end = min(total, next_start + _READ_FILE_PAGE_WINDOW - 1)
     quoted = str(path) if path is not None else ""
     if continuation is None:
+
         def read_file_continuation(start: int, end: int) -> str:
             return f"read_file path={quoted} pages='{start}-{end}'"
+
         continuation = read_file_continuation
     shown = (
         f"No page of {name} (untrusted document text) was included in full above"
@@ -237,8 +253,11 @@ def unlock_partial_note(
         return f"unlock_attachment attachment_id='{attachment_id}' pages='{start}-{end}'"
 
     return _partial_read_note(
-        name, None, preview,
-        continuation=unlock_continuation, mentions_stored_file=False,
+        name,
+        None,
+        preview,
+        continuation=unlock_continuation,
+        mentions_stored_file=False,
     )
 
 
@@ -313,7 +332,11 @@ async def prepare_pdfs(
                 try:
                     text, error, preview = await _extract_pdf_within_budget(path, remaining)
                 except Exception:
-                    text, error, preview = "", "Text extraction failed; try another PDF or a screenshot.", None
+                    text, error, preview = (
+                        "",
+                        "Text extraction failed; try another PDF or a screenshot.",
+                        None,
+                    )
                 if text:
                     note_body = f"Attached PDF {name} (untrusted document text):\n{text}"
                     remaining -= min(remaining, attachment_token_estimate(note_body))
@@ -337,15 +360,46 @@ async def prepare_pdfs(
             status["partial"] = partial[1]
         statuses.append(status)
     if any(item.get("locked_reason") for item in statuses):
-        notes.append("Use unlock_attachment for a supplied PDF password. Never repeat, quote, or "
-                     "reveal it in replies, examples, or shell commands.")
+        notes.append(
+            "Use unlock_attachment for a supplied PDF password. Never repeat, quote, or "
+            "reveal it in replies, examples, or shell commands."
+        )
     if any(item["error"] for item in statuses):
-        notes.append("Explain each attachment read failure to the user in plain language. "
-                     "Do not claim to have read unreadable contents.")
+        notes.append(
+            "Explain each attachment read failure to the user in plain language. "
+            "Do not claim to have read unreadable contents."
+        )
     if any(item.get("partial") for item in statuses):
-        notes.append("When the user asks for a review of the whole document, use read_file to read every "
-                     "remaining page range before giving feedback, and never claim to have read pages you "
-                     "have not.")
+        notes.append(
+            "When the user asks for a review of the whole document, use read_file to read every "
+            "remaining page range before giving feedback, and never claim to have read pages you "
+            "have not."
+        )
+    # MIT-1968: a long PDF often bundles several documents. Even when the text
+    # loaded whole above, the model reviews it better one document at a time.
+    long_pdf_hints: list[str] = []
+    for index, raw in enumerate(paths):
+        if Path(raw).suffix.lower() != ".pdf":
+            continue
+        if index < len(statuses) and statuses[index].get("error") is not None:
+            continue
+        try:
+            from pypdf import PdfReader
+
+            page_count = len(PdfReader(Path(raw), strict=False).pages)
+        except Exception:  # noqa: BLE001 — guidance is best-effort; never block the note
+            continue
+        if page_count > 30:
+            name = names[index] if names and index < len(names) else Path(raw).name
+            long_pdf_hints.append(
+                f"{name} has more than 30 pages. If it looks like several documents bundled "
+                "into one PDF, run split_document mode='outline' on it first, then mode='split' "
+                "to write one Markdown file per document, and review one document file at a "
+                "time with read_file — reading each file to its end before moving on. Cite the "
+                "original PDF page numbers in your final answer, and never claim to have "
+                "reviewed a document file you have not read to the end."
+            )
+    notes.extend(long_pdf_hints)
     return "\n\n".join(notes), statuses
 
 
@@ -355,27 +409,42 @@ def main() -> None:
         PdfWrongPasswordError,
         extract_pdf_pages,
     )
+
     try:
         request = json.loads(sys.stdin.read() or "{}")
         if request.get("check_encrypted") is True:
             # Deferred attachments (budget spent) need only the encryption
             # bit, at reader-open cost, to keep the locked flow alive.
             from pypdf import PdfReader
+
             reader = PdfReader(Path(sys.argv[1]), strict=False)
             locked = reader.is_encrypted and not reader.decrypt("")
-            print(json.dumps({
-                "text": "",
-                "error": ("This PDF is password protected. Ask the user for its password."
-                          if locked else None),
-                "preview": None,
-            }))
+            print(
+                json.dumps(
+                    {
+                        "text": "",
+                        "error": (
+                            "This PDF is password protected. Ask the user for its password."
+                            if locked
+                            else None
+                        ),
+                        "preview": None,
+                    }
+                )
+            )
             return
         raw_max_chars = request.get("max_chars")
-        max_chars = (raw_max_chars if isinstance(raw_max_chars, int) and 1 <= raw_max_chars <= UPLOAD_MAX_CHARS
-                     else UPLOAD_MAX_CHARS)
-        result = extract_pdf_pages(Path(sys.argv[1]), max_pages=UPLOAD_MAX_PAGES,
-                                   max_chars=max_chars,
-                                   password=request.get("password"))
+        max_chars = (
+            raw_max_chars
+            if isinstance(raw_max_chars, int) and 1 <= raw_max_chars <= UPLOAD_MAX_CHARS
+            else UPLOAD_MAX_CHARS
+        )
+        result = extract_pdf_pages(
+            Path(sys.argv[1]),
+            max_pages=UPLOAD_MAX_PAGES,
+            max_chars=max_chars,
+            password=request.get("password"),
+        )
         text = result.text
         error = None
         preview: dict[str, object] | None = None
@@ -389,20 +458,45 @@ def main() -> None:
             }
             if result.partial_last_page:
                 if result.end_page > result.start_page:
-                    text += (f"\n[Only pages 1–{result.end_page} of {result.total_pages} were read in full; "
-                             f"page {result.end_page + 1} was cut off mid-page.]")
+                    text += (
+                        f"\n[Only pages 1–{result.end_page} of {result.total_pages} were read in full; "
+                        f"page {result.end_page + 1} was cut off mid-page.]"
+                    )
                 else:
-                    text += (f"\n[No page was read in full of {result.total_pages}: "
-                             f"page {result.end_page + 1} was cut off mid-page.]")
+                    text += (
+                        f"\n[No page was read in full of {result.total_pages}: "
+                        f"page {result.end_page + 1} was cut off mid-page.]"
+                    )
             elif result.end_page < result.total_pages - 1:
                 text += f"\n[Only pages 1–{result.end_page + 1} of {result.total_pages} were read.]"
         print(json.dumps({"text": text, "error": error, "preview": preview}))
     except PdfPasswordRequiredError:
-        print(json.dumps({"text": "", "error": "This PDF is password protected. Ask the user for its password."}))
+        print(
+            json.dumps(
+                {
+                    "text": "",
+                    "error": "This PDF is password protected. Ask the user for its password.",
+                }
+            )
+        )
     except PdfWrongPasswordError:
-        print(json.dumps({"text": "", "error": "The password was wrong. Ask the user for the password again."}))
+        print(
+            json.dumps(
+                {
+                    "text": "",
+                    "error": "The password was wrong. Ask the user for the password again.",
+                }
+            )
+        )
     except Exception:
-        print(json.dumps({"text": "", "error": "Text extraction failed; the PDF may be damaged. Try another PDF or a screenshot."}))
+        print(
+            json.dumps(
+                {
+                    "text": "",
+                    "error": "Text extraction failed; the PDF may be damaged. Try another PDF or a screenshot.",
+                }
+            )
+        )
 
 
 if __name__ == "__main__":
