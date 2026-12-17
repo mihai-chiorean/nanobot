@@ -26,6 +26,7 @@ the session store can use it.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import threading
@@ -47,6 +48,11 @@ ASK_USER_TOOL_NAME = "ask_user"
 # question parked longer than this is treated as abandoned and the next plain
 # message starts a new turn instead of becoming the tool result.
 ASK_USER_ANSWER_MAX_AGE_S = 24 * 60 * 60
+
+# A pending question stamped up to this far in the future still holds idle
+# compaction (clock skew between writers); further ahead it does not
+# (``holds_idle_compaction``, MIT-2403).
+IDLE_HOLD_CLOCK_SKEW_S = 5 * 60
 
 # Field of the session record's first (``_type: metadata``) line, beside
 # ``metadata``; mirrored in memory as ``Session.ask_ledger``.
@@ -357,10 +363,12 @@ def build_ask_ledger(
     # Position of each ask, and of each summary checkpoint marker: the first
     # marker after an ask is the compaction that took it out of the window.
     positions: dict[int, int] = {}
-    checkpoints: list[tuple[int, Any]] = []
+    checkpoint_positions: list[int] = []
+    checkpoint_stamps: list[Any] = []
     for index, message in enumerate(messages):
         if is_summary_checkpoint(message):
-            checkpoints.append((index, message.get("timestamp")))
+            checkpoint_positions.append(index)
+            checkpoint_stamps.append(message.get("timestamp"))
             continue
         role = message.get("role")
         if role == "tool":
@@ -394,13 +402,12 @@ def build_ask_ledger(
             if not entry["in_window"]:
                 # MIT-2403: record when the question left the window, so the
                 # state can say whether its answer window had ended by then.
-                archived_at = next(
-                    (
-                        _safe_timestamp(stamp)
-                        for marker_index, stamp in checkpoints
-                        if marker_index > positions[id(entry)]
-                    ),
-                    None,
+                # Positions are ascending: one binary search per ask.
+                marker = bisect.bisect_right(checkpoint_positions, positions[id(entry)])
+                archived_at = (
+                    _safe_timestamp(checkpoint_stamps[marker])
+                    if marker < len(checkpoint_stamps)
+                    else None
                 )
                 if archived_at is not None:
                     entry["archived_at"] = _iso(archived_at)
@@ -594,9 +601,13 @@ def holds_idle_compaction(
     window. Compaction would move it out of the replay window, after which a
     reply no longer answers it. ``answer_held`` does not matter: the question
     is still open and becomes ``waiting`` again once the hold ends. Older
-    parked questions are not the pending call and never hold compaction. A
-    pending question without a usable ``asked_at`` has no end to its window,
-    so it does not hold compaction either (nothing may hold it forever).
+    parked questions are not the pending call and never hold compaction.
+
+    Nothing may hold a chat without bound, so the hold needs a finite age
+    between ``-IDLE_HOLD_CLOCK_SKEW_S`` and 24 hours. A question with no
+    usable ``asked_at``, with an expiry past the calendar, or stamped further
+    in the future than the clock-skew tolerance (a wrong stamp, or the clock
+    was corrected backwards since) does not hold compaction.
     """
     if ledger is None:
         return False
@@ -606,9 +617,11 @@ def holds_idle_compaction(
             return False
         entries = cast(list[dict[str, Any]], ledger.get("asks") or [])
         entry = next((e for e in entries if e.get("call_id") == pending), None)
-        if entry is None or _safe_timestamp(entry.get("asked_at")) is None:
+        asked_at = _safe_timestamp(entry.get("asked_at")) if entry is not None else None
+        if asked_at is None or _expires_at(asked_at) is None:
             return False
-        return not _entry_expired(entry, now if now is not None else _utcnow())
+        age_s = ((now if now is not None else _utcnow()) - asked_at).total_seconds()
+        return -IDLE_HOLD_CLOCK_SKEW_S <= age_s <= ASK_USER_ANSWER_MAX_AGE_S
     except Exception as exc:
         # Derived data: a malformed ledger leaves compaction as it was.
         logger.warning("Could not read the ask ledger for idle compaction: {}", type(exc).__name__)

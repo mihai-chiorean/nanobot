@@ -271,6 +271,7 @@ class TestCheckExpired:
             runtime=admitted,
             events=NO_EVENTS,
             defer_on_transient=True,
+            hold=ac._holds_reloaded_session,
         )
 
     @pytest.mark.parametrize("resolution_error", [KeyError, ValueError])
@@ -447,6 +448,7 @@ class TestArchiveDelegates:
             runtime=runtime,
             events=NO_EVENTS,
             defer_on_transient=True,
+            hold=ac._holds_reloaded_session,
         )
 
     @pytest.mark.asyncio

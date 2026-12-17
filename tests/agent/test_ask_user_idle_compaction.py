@@ -307,3 +307,114 @@ async def test_idle_scan_does_not_load_the_transcript_of_a_waiting_chat(tmp_path
     assert scheduled == []
     await loop.aclose()
 
+
+
+def _legacy_compacted_chat(loop: AgentLoop, key: str) -> None:
+    """An idle chat already compacted, stored by a runtime without the ledger."""
+    import json
+
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "old request")
+    session.add_message("assistant", "old answer")
+    session.commit_summary_checkpoint("Old summary.")
+    session.updated_at = datetime.now() - timedelta(hours=2)
+    loop.sessions.save(session)
+    path = loop.sessions._get_session_path(key)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    header.pop("ask_ledger", None)
+    lines[0] = json.dumps(header)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    loop.sessions.invalidate(key)
+
+
+def _sweep_work(tmp_path, monkeypatch, *, hold_checks: bool) -> tuple[int, int]:
+    """Transcript loads and ledger derivations over three sweeps of legacy chats.
+
+    ``hold_checks=False`` replaces the hold check with "never holds": the scan
+    as it was before MIT-2403.
+    """
+    import nanobot.agent.autocompact as autocompact_module
+
+    loop = _make_loop(tmp_path, ScriptedProvider())
+    for index in range(5):
+        _legacy_compacted_chat(loop, f"cli:legacy{index}")
+        assert loop.sessions.read_session_metadata(f"cli:legacy{index}").get("ask_ledger") is None
+
+    loads: list[str] = []
+    real_load = loop.sessions._load
+
+    def counting_load(key: str):
+        loads.append(key)
+        return real_load(key)
+
+    derivations: list[int] = []
+    real_derive = autocompact_module.ask_ledger_for_read
+
+    def counting_derive(*args: Any, **kwargs: Any):
+        derivations.append(1)
+        return real_derive(*args, **kwargs)
+
+    monkeypatch.setattr(loop.sessions, "_load", counting_load)
+    monkeypatch.setattr(autocompact_module, "ask_ledger_for_read", counting_derive)
+    if not hold_checks:
+        monkeypatch.setattr(loop.auto_compact, "_question_waiting", lambda *args, **kwargs: False)
+    scheduled: list[Coroutine[Any, Any, None]] = []
+    for _ in range(3):
+        loop.auto_compact.check_expired(scheduled.append, loop.runtime_for_session)
+    assert scheduled == []
+    return len(loads), len(derivations)
+
+
+@pytest.mark.asyncio
+async def test_sweeps_over_compacted_legacy_chats_cost_no_more_than_before(tmp_path, monkeypatch) -> None:
+    before_loads, _ = _sweep_work(tmp_path / "before", monkeypatch, hold_checks=False)
+    monkeypatch.undo()
+    loads, derivations = _sweep_work(tmp_path / "after", monkeypatch, hold_checks=True)
+    assert loads <= before_loads, (loads, before_loads)
+    # Nothing to archive in these chats, so no ledger is derived for them.
+    assert derivations == 0
+
+
+@pytest.mark.asyncio
+async def test_question_parked_while_archival_waits_for_the_consolidation_lock(tmp_path) -> None:
+    provider = ScriptedProvider(_done("Hello."))
+    loop = _make_loop(tmp_path, provider)
+    await loop._process_message(_inbound("hi"))
+    _age_session(loop, timedelta(minutes=20))
+
+    lock = loop.consolidator.get_lock(KEY)
+    await lock.acquire()
+    try:
+        loop.auto_compact.check_expired(
+            loop.schedule_background,
+            loop.runtime_for_session,
+            active_session_keys=(),
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # The archival passed its early checks and waits for the lock.
+        assert KEY in loop.auto_compact._archiving
+        assert provider.archive_calls == 0
+
+        session = loop.sessions.get_or_create(KEY)
+        session.messages.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_late",
+                "type": "function",
+                "function": {"name": "ask_user", "arguments": '{"question": "Which one?", "options": []}'},
+            }],
+            "timestamp": datetime.now().isoformat(),
+        })
+        loop.sessions.save(session)
+    finally:
+        lock.release()
+    await _drain(loop)
+
+    assert not _compacted(loop)
+    assert provider.archive_calls == 0
+    assert _state(loop)["waiting"]["call_id"] == "call_late"
+    assert KEY not in loop.auto_compact._archiving
+    await loop.aclose()
