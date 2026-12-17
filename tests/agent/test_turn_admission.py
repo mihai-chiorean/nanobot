@@ -269,6 +269,25 @@ async def test_a_skill_that_later_gains_a_narrower_list_narrows_the_stored_value
     assert _stored(tmp_path)["tools"] == ["spy_read"]
 
 
+def _model_rows(workspace: Path) -> list[dict[str, Any]]:
+    """The session's rows other than command replies (which the model never reads)."""
+    messages = SessionManager(workspace).get_or_create(KEY).messages
+    return [m for m in messages if not m.get("_command")]
+
+
+def _refusal_rows(workspace: Path) -> list[str]:
+    """The inputs whose refusal is kept as a command reply, in order."""
+    messages = SessionManager(workspace).get_or_create(KEY).messages
+    rows = [m for m in messages if m.get("_command")]
+    return [
+        str(user.get("content"))
+        for user, reply in zip(rows[::2], rows[1::2], strict=True)
+        if user.get("role") == "user"
+        and reply.get("role") == "assistant"
+        and "could not be confirmed" in str(reply.get("content"))
+    ]
+
+
 @pytest.mark.asyncio
 async def test_skill_deleted_refuses_without_a_model_request_and_fails_the_row(
     tmp_path: Path,
@@ -290,8 +309,10 @@ async def test_skill_deleted_refuses_without_a_model_request_and_fails_the_row(
     assert "could not be confirmed" in result.content
     final = loop.work_store.get_task(task_id)
     assert final is not None and final["status"] == "failed"
-    # Nothing added to history; the stored authority is unchanged.
-    assert list(SessionManager(tmp_path).get_or_create(KEY).messages) == rows_before
+    # Nothing the model reads is added: the refusal is kept as a command
+    # reply is. The stored authority is unchanged.
+    assert _model_rows(tmp_path) == rows_before
+    assert _refusal_rows(tmp_path) == ["go on"]
     assert _stored(tmp_path) == stored_before
 
 
@@ -659,6 +680,42 @@ async def _refused(tmp_path: Path) -> tuple[AgentLoop, list[dict[str, Any]]]:
 
 
 @pytest.mark.asyncio
+async def test_a_refused_ephemeral_turn_on_a_new_key_leaves_nothing_on_disk(tmp_path: Path) -> None:
+    loop, calls = _loop(tmp_path)
+    key = "cli:ephemeral"
+
+    reply = await loop.process_direct(
+        "check fares",
+        session_key=key,
+        ephemeral=True,
+        metadata={TURN_GRANT_METADATA_KEY: {"skill": "missing-skill"}},
+    )
+
+    assert calls == []
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert SessionManager(tmp_path).read_session_file(key) is None
+    cached = loop.sessions.get_cached(key)
+    assert cached is None or cached.messages == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_ephemeral_turn_adds_no_rows_to_a_stored_session(tmp_path: Path) -> None:
+    """``process_direct(ephemeral=True)`` on a stored key gets the persistent session object."""
+    loop, calls = await _refused(tmp_path)
+    on_disk = list(SessionManager(tmp_path).get_or_create(KEY).messages)
+    cached = list(loop.sessions.get_or_create(KEY).messages)
+
+    reply = await loop.process_direct(
+        "check fares", session_key=KEY, channel="websocket", chat_id=CHAT, ephemeral=True
+    )
+
+    assert len(calls) == 1
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert list(SessionManager(tmp_path).get_or_create(KEY).messages) == on_disk
+    assert list(loop.sessions.get_or_create(KEY).messages) == cached
+
+
+@pytest.mark.asyncio
 async def test_the_refusal_names_the_way_out() -> None:
     from nanobot.agent.turn_authority import AUTHORITY_REFUSED_MESSAGE
 
@@ -701,7 +758,8 @@ async def test_new_in_a_refused_session_does_no_archival_and_keeps_the_binding(
     assert len(calls) == 1
     assert reply is not None and "could not be confirmed" in reply.content
     assert _stored(tmp_path) == stored
-    assert list(SessionManager(tmp_path).get_or_create(KEY).messages) == rows
+    assert _model_rows(tmp_path) == rows  # not cleared
+    assert _refusal_rows(tmp_path) == ["/new"]
 
 
 @pytest.mark.asyncio

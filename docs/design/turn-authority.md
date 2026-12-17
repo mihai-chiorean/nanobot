@@ -1,6 +1,6 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: steps 0–4 built (golden requests; the value; registry enforcement; admission; join barrier). Base branch `ziggy-main`. Replaces
+Status: steps 0–5 built (golden requests; the value; registry enforcement; admission; join barrier; recovery and ask_user). Base branch `ziggy-main`. Replaces
 the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
@@ -289,11 +289,11 @@ Settled while building step 3 (admission):
   missing skill. `_build_turn` raises it before anything else. The turn then
   ends with stop reason `authority_refused`: the refusal sentence is its reply (published on WebSocket too, unlike
   `error`; turn outcome `failed`, failure kind `authority`), the work stage marks the Work row failed (the
-  scheduled runner reads that back and raises `CronRunFailedError`), and nothing is added to history. The caller
-  closes the message's inbox receipt as for any completed turn. A crash between delivering the refusal and closing
-  the receipt redelivers the message once, which is refused again with no side effect and then closed. A refused
-  journaled follow-up is also taken out of the journal (durably, before the receipt closes), since no history row
-  will ever acknowledge it.
+  scheduled runner reads that back and raises `CronRunFailedError`), and nothing the model reads is added to
+  history. The caller closes the message's inbox receipt as for any completed turn. (Changed in the step 5
+  review: the refusal is now stored as a command reply before the receipt closes; see "Refusal durability" under
+  step 5. The step 3 text said a crash before the close redelivers the message once; it is now recognised as
+  finished, like an answered turn's.)
 - **Operator recovery for a fixed-key session: open follow-up.** No host command deletes or resets one session by
   key today. `nanobot sessions` has only `restore-workspace` and `backfill-transcripts`; the WebUI delete route
   takes WebUI chats only; `SessionManager.delete_session` is reachable from the SDK (`sessions.delete`), but an SDK
@@ -361,3 +361,103 @@ Settled while building step 4 (join barrier):
   is what the barrier avoids). The turn's own save merges the narrower value (step 3).
 - **Equal joins.** A message with no grant in a scoped session, or with a grant that leaves the authority as it
   is, joins: the barrier rarely triggers within one session.
+
+Settled while building step 5 (recovery and ask_user):
+
+- **One rule.** Every turn that resumes is a turn of its own, so `_admit_turn_authority` resolves it from the
+  stored value at resume time (refreshed from the file) and nothing the original turn carried. What that
+  guarantees is admission and registry enforcement: the tools offered by name and every call the registry
+  executes. The provider's final tool list (hosted and provider-added tools) is step 6; until then "never wider"
+  does not cover it (see "Left for later steps" below). No stored record changed format: the inbox, the ask
+  ledger, the recovery record, the checkpoint sidecar and the Work store are as before.
+- **Two product changes, from the step 5 review.** A refusal is stored before its input is released ("Refusal
+  durability" below), and a refused answer to a parked Work question leaves the task waiting on it. Both touch
+  only the refusal path; an unrestricted turn never reaches it.
+- **What the tests are.** RR is `tests/channels/test_restart_inbox_redelivery.py`. Its restarts are simulations in
+  one interpreter, not killed OS processes: a "process" is a set of real objects (agent loop, session manager,
+  recovery coordinator, WebSocket channel and inbox store, optionally the WebUI turn coordinator) over one
+  workspace, and a "kill" drops them without any shutdown path while their tasks stay suspended in the event
+  loop; the next "process" is built over the same directories and starts up in gateway order. The harness never
+  runs the WebSocket outbound consumer: "delivered" means the reply reached the in-memory outbound queue, read by
+  draining it. A crash that loses that queue is simulated by not draining it. The WebUI turn coordinator's
+  background work is closed, not scheduled. So these tests show what the runtime decides and what reaches disk,
+  not what a client finally renders.
+- **Paths, and what covers them.** "Traced" means read in the source, not tested for authority.
+
+  | Path | Authority, where | Stored value changed before the resume | Covered by |
+  |---|---|---|---|
+  | Recovery Continue (`handle_action` → `_queue_continuation`) | The stored value; admission in `_restore_turn` | Narrowed: runs narrower; a call the model still makes to a tool the value leaves out is denied by the registry and never executes. Refusing: the refusal is queued, no model request; the turn ends `failed`, so `turn_completed` puts the recovery back to `awaiting_user` with the same id and receipts. A restart offers it again and runs nothing; Continue refuses again; Dismiss resolves it and closes the receipts | RR: Continue after a narrowing; the narrowed Continue whose model calls the write tool (denied, never executed); refused Continue over a restart, then Dismiss |
+  | Read-only auto-continue at start (`_read_only_resumable`) | Same | The skill narrowed: runs narrower. The skill deleted: the refusal is queued at start, then `awaiting_user`; the next start queues nothing | RR: auto-continue narrowed; refused auto-continue over two starts |
+  | The session record written by another writer while the process was down | The in-flight checkpoint is distrusted (the record is newer than the sidecar), so recovery waits for the user (`restart_requires_confirmation`) and never runs by itself; a Continue runs under the new value | | RR |
+  | A crash after a refused Continue was delivered, before the recovery went back to `awaiting_user` | The loop guard: a `resuming` record whose transcript did not grow goes to `awaiting_user` (`loop_guard`) at the next start, receipts kept, nothing re-run | | RR |
+  | Parked `ask_user` answer | Its own turn's admission; `_build_turn` raises a refusal before `_accept_ask_user_answer` | Narrowed: the resumed turn runs narrower. Refusing: the answer is not stored as the answer (the reply and the refusal are kept as command rows the model never reads), the question stays parked (also after a restart); the reply's receipt closes. A later reply answers it once the stored value admits again, and the model never sees the refused one | RR: refused answer, restart, the skill back with a narrower list, answered |
+  | Parked question of a Work task, answered through the Work hub (WebSocket) or Work REST | Same | Refusing: the task stays `waiting` with its question (`result_summary`); the refusal is its `error` and is on the `status.changed` event. Both transports still accept messages, and a later accepted answer resumes and finishes the task. A refused Work turn that is not an answer still fails the task. The refusal stays in `error` after a later success: no success path clears `error`, and clearing it there would change every Work turn's status event | RR: refused answer then accepted answer, through each transport; TA: refused Work turn fails its row |
+  | Inbox redelivery after a crash (MIT-2406) | A held copy is dropped before admission; a real one is its own turn | A refusal's save records the receipt finished, as an answered turn's does: a crash after it drops the redelivery; a crash before it redelivers the message, which is refused again | RR: crash between refusal and receipt close; step 3 RR tests |
+  | Journaled follow-up replay | Step 4 (barrier, then its own admission) | | step 4 RR tests |
+  | Sustained-goal continuation slice (`maybe_continue_turn`) | Its own turn's admission; the slice copies the message metadata, so a grant is applied again (it only narrows) | Narrowed: the slice runs narrower. Refusing: the refusal, and no further slice is queued; the goal stays in the session for the user | traced, not tested |
+  | Within-turn goal continuation (`continuation_callback`) | The running turn's authority (step 4: a turn keeps its admitted authority to its end) | | traced, not tested |
+  | Checkpoint materialized at resume (`restore_runtime_checkpoint`) | Pending calls are never executed; they become interrupted results and the model decides again under the resumed turn's authority, which the registry enforces at execution | | traced (registry: step 2 tests) |
+  | Provider conversation state resumed | The request's tool list is the resumed turn's (filtered by the registry, step 6 for the provider list) | | traced, not tested |
+  | Subagents running at the crash | Not resumed after a restart | | traced |
+  | A child that finished before the crash, its result not yet consumed by the parent (or held by the barrier after a narrowing) | The result is only on the in-memory bus; it has no durable record, so a restart loses it. Not an authority question; step 8 (below) | | traced |
+
+- **A refused auto-continue tells the user at start.** At start the refusal sentence for the interrupted request is
+  queued without the user having asked again: it says why the request will not finish. The recovery then waits
+  for the user; a later start queues nothing more for it.
+- **A refused answer is not stored as the answer.** Its rows are command rows, outside the history the model and
+  the ask ledger read; the question stays parked and the next accepted reply answers it.
+- **Refusal durability.** The refusal is kept the way `_dispatch_command` keeps a command reply: the input and the
+  refusal sentence as `_command` rows, which history replay shows and the model never reads. One fsynced save
+  (`_record_authority_refusal`) carries those rows, the journal acknowledgement of a journaled follow-up, and the
+  inbox receipt's entry in the finished list, before the reply is put on the outbound queue and before the
+  dispatcher closes the receipt. This is the same durable point an ordinary final reply has (its history row in
+  an fsynced save before the receipt closes); the live copy on the outbound queue is volatile for both. What is
+  guaranteed, for a user message refused on the turn path:
+  - a crash before the save leaves the input's durable record (inbox receipt or journal entry): it is redelivered
+    or replayed at the next start and refused again. A message with neither (no `client_message_id`, or a
+    channel without an inbox) is lost with its input, as an ordinary message would be;
+  - a crash after the save leaves the refusal in session history, and the redelivered receipt is dropped as
+    finished;
+  - so the refusal is recorded at least once for every input that had a durable record, and recorded more than
+    once only if a crash lands before the save, once per such crash: bounded by acknowledgement, not by a fixed
+    count. The wire copy is sent at most once per attempt; a client that lost it sees the refusal where it sees
+    any reply whose live copy was lost.
+  Not covered by this: a refused command beside a running turn (`_dispatch_command_inline`) is published without
+  a history row, as any inline command reply is; a refused recovery Continue or auto-continue keeps the recovery
+  record (`awaiting_user`, receipts open) as its durable record and adds no row; a refused system-channel turn
+  (a subagent result, a session message) adds no row (step 8 for subagent results); a refused ephemeral turn
+  writes nothing (`process_direct(ephemeral=True)` gets the persistent session object for a stored key, so the
+  check is on the turn, not left to `SessionManager.save`, which already skips non-persistent sessions such as
+  a Temporary Chat; a refusal cannot reach a Temporary Chat anyway, see step 4); a message with no text and no
+  media (a WebUI follow-up carrying only attachment cards) has no user row to store, so its refusal is only
+  queued, and its journal entry is acknowledged in the same save. Only the turn's own message has a receipt to
+  record: the refusal is raised before the runner can inject a follow-up. Covered by RR: crash after
+  the receipt closed, before the outbound queue was consumed; crash while the refusal of a journaled follow-up
+  was being queued (the journal entry used to be gone by then); a refused message without a receipt; crash
+  between the save and the receipt close; a refused cards-only follow-up leaves the journal. TA
+  (`tests/agent/test_turn_admission.py`): a refused ephemeral turn on a new key and on a stored key writes
+  nothing.
+
+Left for later steps, found while reviewing step 5:
+
+- **Provider-added and hosted tools (step 6).** A resumed request filtered to a narrow list by admission and the
+  registry still gets the provider's own tools: the Responses builder appends default hosted tools and merges
+  `extra_body` after the function list (`nanobot/providers/openai_compat_provider.py`,
+  `_build_responses_body`, about line 1546), and Codex replaces the list with `extra_body`
+  (`nanobot/providers/openai_codex_provider.py`, about line 140). Hosted execution never passes the local
+  registry. Step 5's guarantee is admission and registry enforcement; the final provider list is step 6.
+- **Idle compaction at start, and SDK compaction (step 7).** The startup idle sweep schedules archival
+  (`nanobot/agent/autocompact.py`, about line 150) and `Consolidator.compact_idle_session` reloads the session and
+  calls `archive_session`, which sends a model request (`nanobot/agent/memory.py`, about lines 1746 and 1379),
+  without resolving the session's authority, so a refusing session is still summarized. The SDK reaches the same
+  call directly (`nanobot/sdk/clients.py`, about lines 215 and 225).
+- **A refused heartbeat's refusal goes to the evaluator (step 7).** `process_direct` refuses a blocked heartbeat
+  session, but the refusal text is non-empty, so the caller passes it to `evaluate_response`
+  (`nanobot/cli/gateway_runtime.py`, about line 927), which sends a model request without authority
+  (`nanobot/utils/evaluator.py`, about line 99) and can decide not to deliver the refusal.
+- **A finished child's result lives only on the bus (step 8).** A child that finished publishes its result to
+  the in-memory bus (`nanobot/agent/subagent.py`, about line 648); the follow-up journal takes only the
+  `websocket` channel (`record_pending_followup`, `nanobot/session/recovery.py`, about line 247), and the
+  result is persisted only once the parent admits it (`_persist_subagent_followup` in `nanobot/agent/loop.py`).
+  A crash before that loses it; the join barrier, which holds the result after a narrowing, makes that window
+  longer.

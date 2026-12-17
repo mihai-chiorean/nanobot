@@ -382,6 +382,9 @@ class TurnContext:
     # before any tool definition is built or model request sent.
     authority: TurnAuthority = UNRESTRICTED
     authority_refusal: AuthorityRefused | None = None
+    # Set on a refused Work turn that would have answered the parked question
+    # (``_record_authority_refusal``): the task keeps waiting on it.
+    authority_refused_answer: bool = False
     # SR-11: the turn's idempotency scope, resolved and persisted on the
     # session by ``_build_turn`` before any tool runs; bound as a context var
     # around the runner so MCP write calls key on it without polluting the
@@ -1612,6 +1615,19 @@ class AgentLoop:
         if stop_reason == "ask_user":
             # _WorkHook already recorded ``waiting`` with the question text.
             return
+        if stop_reason == AUTHORITY_REFUSED_STOP_REASON and ctx.authority_refused_answer:
+            # MIT-1827: the refused answer was not stored, so its question is
+            # still parked: the task keeps waiting on it (a later reply can
+            # answer it) and carries the refusal as its error.
+            store = self.work_store
+            task = await store.run_io(store.get_task, work_task_id(ctx.msg.metadata))
+            await self.record_work_status(
+                ctx.msg,
+                "waiting",
+                error=final_content,
+                result_summary=(task or {}).get("result_summary"),
+            )
+            return
         if stop_reason in _WORK_FAILURE_STOP_REASONS:
             await self.record_work_status(
                 ctx.msg,
@@ -1684,11 +1700,14 @@ class AgentLoop:
         msg: InboundMessage,
         session: Session,
         runtime_context_blocks: list[RuntimeContextBlock] | None = None,
+        *,
+        save: bool = True,
         **kwargs: Any,
     ) -> bool:
         """Persist the triggering user message before the turn starts.
 
-        Returns True if the message was persisted.
+        Returns True if the message was persisted. ``save=False`` leaves the
+        save to the caller, which commits more in the same write.
         """
         if not turn_continuation.should_persist_user_message(msg.metadata):
             return False
@@ -1726,7 +1745,8 @@ class AgentLoop:
             followup_id = msg.metadata.get(PENDING_FOLLOWUP_ID_KEY)
             if isinstance(followup_id, str) and followup_id:
                 acknowledge_pending_followups(session, [followup_id])
-            self.sessions.save(session)
+            if save:
+                self.sessions.save(session)
             return True
         return False
 
@@ -3712,13 +3732,14 @@ class AgentLoop:
                 await self._run_turn_stage(ctx, "build", self._build_turn)
             except AuthorityRefused:
                 # MIT-1827: a decided outcome, not a crash. The refusal is
-                # delivered like any reply, the Work row is failed by the work
-                # stage, nothing is added to history, and the caller closes the
+                # stored the way a command reply is, then delivered like any
+                # reply; the work stage fails the Work row (or keeps it
+                # waiting on its question), and the caller closes the
                 # message's receipt as for a completed turn.
                 ctx.stop_reason = AUTHORITY_REFUSED_STOP_REASON
                 ctx.final_content = self._authority_refused_message(ctx.msg, ctx.session_key)
                 ctx.streamed_content = False
-                self._acknowledge_refused_followup(ctx)
+                self._record_authority_refusal(ctx)
                 await self._run_turn_stage(ctx, "respond", self._prepare_outbound)
                 await self._run_turn_stage(ctx, "work", self._record_work_outcome)
                 return ctx.outbound
@@ -4021,18 +4042,47 @@ class AgentLoop:
                 session.metadata[TURN_AUTHORITY_METADATA_KEY] = previous
             raise
 
-    def _acknowledge_refused_followup(self, ctx: TurnContext) -> None:
-        """Take a refused journaled follow-up out of the journal (MIT-1827).
+    def _record_authority_refusal(self, ctx: TurnContext) -> None:
+        """Store a refused turn's reply before anything releases its input (MIT-1827).
 
-        It was answered (with the refusal) and adds no history row, so the
-        row-commit that normally acknowledges it never comes. Durable before
-        the receipt closes, or recovery would publish it at every start.
+        Kept the way ``_dispatch_command`` keeps a command reply: the input and
+        the refusal sentence as ``_command`` rows, which history replay shows
+        and the model never reads. One fsynced save carries the rows, the
+        journal acknowledgement and the inbox receipt's finished entry, before
+        the reply is queued and the caller closes the receipt. A crash before
+        the save redelivers or replays the input, which is refused again; a
+        crash after it leaves the refusal in history and the redelivery is
+        dropped as finished. ``_command`` rows are outside the history the ask
+        ledger reads, so a refused answer leaves its question parked.
+
+        Only ``ctx.msg`` has a receipt to record: the refusal is raised in the
+        build stage, before the runner can inject a follow-up into the turn.
+        An ephemeral turn writes nothing: its session may be a persistent one
+        (``process_direct(ephemeral=True)`` on a stored key).
         """
-        followup_id = (ctx.msg.metadata or {}).get(PENDING_FOLLOWUP_ID_KEY)
-        if not isinstance(followup_id, str) or not followup_id or ctx.ephemeral:
+        if ctx.ephemeral:
             return
         session = ctx.require_session()
-        acknowledge_pending_followups(session, [followup_id])
+        if ctx.kind is TurnKind.USER and work_task_id(ctx.msg.metadata) is not None:
+            ctx.history = session.get_history()
+            ctx.authority_refused_answer = self._detect_ask_user_resume(ctx) is not None
+        recorded = ctx.kind is TurnKind.USER and self._persist_user_message_early(
+            ctx.msg, session, save=False, _command=True
+        )
+        if recorded:
+            session.add_message("assistant", ctx.final_content, _command=True)
+            self._clear_pending_user_turn(session)
+            receipt = inbound_receipt(ctx.msg)
+            if receipt is not None:
+                remember_finished_receipts(session.metadata, [receipt])
+        else:
+            # No row to acknowledge a journaled follow-up (a WebSocket
+            # follow-up with only attachment cards has no text and no media):
+            # take it out here, or recovery would publish it at every start.
+            followup_id = (ctx.msg.metadata or {}).get(PENDING_FOLLOWUP_ID_KEY)
+            if not isinstance(followup_id, str) or not followup_id:
+                return
+            acknowledge_pending_followups(session, [followup_id])
         self.sessions.save(session, fsync=True)
 
     @staticmethod
