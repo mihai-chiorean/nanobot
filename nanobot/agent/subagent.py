@@ -24,23 +24,25 @@ from nanobot.agent.tools.context import (
 from nanobot.agent.tools.exec_session import ExecSessionManager
 from nanobot.agent.tools.file_state import FileStates
 from nanobot.agent.tools.loader import ToolLoader
-# Ziggy-local (fork, MIT-202/MIT-186): Langfuse subagent span helpers.
-from nanobot.observability import capture_trace_context, observe_subagent
 from nanobot.agent.tools.registry import ToolRegistry
-from nanobot.bus.events import INBOUND_META_ROOM_SCOPE, InboundMessage
-from nanobot.bus.queue import MessageBus
-from nanobot.config.schema import AgentDefaults, ToolsConfig
+from nanobot.agent.turn_authority import UNRESTRICTED, TurnAuthority
 from nanobot.agent.turn_provenance import (
     TurnProvenance,
     bind_turn_provenance,
     log_recording_failure,
     reset_turn_provenance,
 )
+from nanobot.bus.events import INBOUND_META_ROOM_SCOPE, InboundMessage
+from nanobot.bus.queue import MessageBus
+from nanobot.config.schema import AgentDefaults, ToolsConfig
 from nanobot.llm_usage.context import (
     LLMUsageSource,
     current_llm_usage_source,
     current_llm_usage_turn_id,
 )
+
+# Ziggy-local (fork, MIT-202/MIT-186): Langfuse subagent span helpers.
+from nanobot.observability import capture_trace_context, observe_subagent
 from nanobot.providers.base import LLMProvider, LLMUsage
 from nanobot.security.workspace_access import (
     WorkspaceScope,
@@ -62,6 +64,14 @@ def _inherited_room_scope() -> dict[str, Any] | None:
     return room_scope(ctx.metadata) if ctx is not None else None
 
 
+def _inherited_authority() -> TurnAuthority:
+    """The spawning turn's tool authority (MIT-1827): a child never runs wider."""
+    from nanobot.agent.tools.context import current_request_context
+
+    ctx = current_request_context()
+    return ctx.authority if ctx is not None else UNRESTRICTED
+
+
 class _SubagentOrigin(TypedDict):
     channel: str
     chat_id: str
@@ -77,6 +87,10 @@ class _SubagentOrigin(TypedDict):
     # log lines carry it; the child keeps its own provenance record (with
     # ``parent_turn_id``) and never writes into the parent's.
     parent_turn_id: NotRequired[str | None]
+    # MIT-1827: the spawning turn's authority. The child's RequestContext
+    # carries it, so its registry is never wider than the parent's turn
+    # (before this, a child dropped the parent's read_only).
+    authority: NotRequired[TurnAuthority]
 
 
 @dataclass(slots=True)
@@ -283,6 +297,7 @@ class SubagentManager:
             "llm_usage_source": current_llm_usage_source(),
             "room_scope": _inherited_room_scope(),
             "parent_turn_id": current_llm_usage_turn_id(),
+            "authority": _inherited_authority(),
         }
 
         status = SubagentStatus(
@@ -357,6 +372,7 @@ class SubagentManager:
             "llm_usage_source": current_llm_usage_source(),
             "room_scope": _inherited_room_scope(),
             "parent_turn_id": current_llm_usage_turn_id(),
+            "authority": _inherited_authority(),
         }
         status = SubagentStatus(
             task_id=task_id,
@@ -478,6 +494,7 @@ class SubagentManager:
                     if inherited_room_scope
                     else {}
                 ),
+                authority=origin.get("authority", UNRESTRICTED),
             ))
             token = bind_workspace_scope(workspace_scope) if workspace_scope is not None else None
             # Ziggy-local (MIT-1010): a subagent coroutine is created with a
