@@ -1,6 +1,6 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: steps 0–4 built (golden requests; the value; registry enforcement; admission; join barrier). Base branch `ziggy-main`. Replaces
+Status: steps 0–5 built (golden requests; the value; registry enforcement; admission; join barrier; recovery and ask_user). Base branch `ziggy-main`. Replaces
 the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
@@ -361,3 +361,33 @@ Settled while building step 4 (join barrier):
   is what the barrier avoids). The turn's own save merges the narrower value (step 3).
 - **Equal joins.** A message with no grant in a scoped session, or with a grant that leaves the authority as it
   is, joins: the barrier rarely triggers within one session.
+
+Settled while building step 5 (recovery and ask_user):
+
+- **One rule, no new mechanism.** Every turn that resumes is a turn of its own, so `_admit_turn_authority` resolves
+  it from the stored value at resume time (refreshed from the file) and nothing the original turn carried. No
+  stored record changed format: the inbox, the ask ledger, the recovery record and the checkpoint sidecar are as
+  before. Step 5 adds no product code; it proves each path with restarts and records the decisions below.
+- **Paths, and what covers them.** RR is `tests/channels/test_restart_inbox_redelivery.py` (real loop, recovery,
+  WebSocket inbox and turn coordinator, killed and restarted processes). "Traced" means read in the source, not
+  tested for authority.
+
+  | Path | Authority, where | Stored value changed before the resume | Covered by |
+  |---|---|---|---|
+  | Recovery Continue (`handle_action` → `_queue_continuation`) | The stored value; admission in `_restore_turn` | Narrowed: runs narrower. Refusing: the refusal once, no model request; the turn ends `failed`, so `turn_completed` puts the recovery back to `awaiting_user` with the same id and receipts. A restart offers it again and runs nothing; Continue refuses once more; Dismiss resolves it and closes the receipts | RR: Continue after a narrowing; refused Continue over a restart, then Dismiss |
+  | Read-only auto-continue at start (`_read_only_resumable`) | Same | The skill narrowed: runs narrower. The skill deleted: the refusal once, at start, then `awaiting_user`; the next start delivers nothing | RR: auto-continue narrowed; refused auto-continue over two starts |
+  | The session record written by another writer while the process was down | The in-flight checkpoint is distrusted (the record is newer than the sidecar), so recovery waits for the user (`restart_requires_confirmation`) and never runs by itself; a Continue runs under the new value | | RR |
+  | A crash after a refused Continue was delivered, before the recovery went back to `awaiting_user` | The loop guard: a `resuming` record whose transcript did not grow goes to `awaiting_user` (`loop_guard`) at the next start, receipts kept, nothing re-run | | RR |
+  | Parked `ask_user` answer | Its own turn's admission; `_build_turn` raises a refusal before `_accept_ask_user_answer` | Narrowed: the resumed turn runs narrower. Refusing: the refusal once, the answer not stored, the question still parked (also after a restart); the reply's receipt closes. A later reply answers it once the stored value admits again | RR: refused answer, restart, the skill back with a narrower list, answered |
+  | Inbox redelivery after a crash (MIT-2406) | A held copy is dropped before admission; a real one is its own turn | A crash between delivering a refusal and closing the receipt redelivers once more (at least once: recording the receipt finished first could lose the reply) | step 3 RR tests |
+  | Journaled follow-up replay | Step 4 (barrier, then its own admission) | | step 4 RR tests |
+  | Sustained-goal continuation slice (`maybe_continue_turn`) | Its own turn's admission; the slice copies the message metadata, so a grant is applied again (it only narrows) | Narrowed: the slice runs narrower. Refusing: the refusal, and no further slice is queued; the goal stays in the session for the user | traced, not tested |
+  | Within-turn goal continuation (`continuation_callback`) | The running turn's authority (step 4: a turn keeps its admitted authority to its end) | | traced, not tested |
+  | Checkpoint materialized at resume (`restore_runtime_checkpoint`) | Pending calls are never executed; they become interrupted results and the model decides again under the resumed turn's authority, which the registry enforces at execution | | traced (registry: step 2 tests) |
+  | Provider conversation state resumed | The request's tool list is the resumed turn's (filtered by the registry, step 6 for the provider list) | | traced, not tested |
+  | Subagents running at the crash | Not resumed after a restart | | traced |
+
+- **A refused auto-continue speaks once.** At start the user gets the refusal sentence for the interrupted request
+  without having asked again: it says why the request will not finish. The recovery then waits for the user.
+- **A refused answer is not stored.** Like any refused turn it adds nothing to history; the question stays parked,
+  so nothing is lost and the next accepted reply answers it.

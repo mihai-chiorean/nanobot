@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import shutil
 import sqlite3
 import threading
 from pathlib import Path
@@ -26,6 +27,7 @@ import pytest
 from mcp import types as mcp_types
 
 from nanobot.agent.loop import AgentLoop
+from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.mcp import MCPToolWrapper
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
@@ -1877,6 +1879,391 @@ async def test_a_joined_follow_up_replayed_after_a_restart_keeps_the_sessions_au
         assert [texts[-1] for texts in model.user_texts()] == ["question B"]
         assert old.tool.name not in model.offered[0]
         assert _stored_authority(new) == READ_ONLY_AUTHORITY
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+# -- MIT-1827 step 5: turns that resume run under the stored value at resume time ----
+
+#: A restriction that leaves the harness's write tool out.
+NARROW_AUTHORITY = {
+    "v": 1,
+    "skill": None,
+    "tools": ["read_file"],
+    "read_only": False,
+    "origin_task_id": None,
+}
+
+
+def _store_authority(workspace: Path, value: dict[str, Any]) -> None:
+    """Another writer (an operator script, the CLI) changes the stored value on disk."""
+    assert SessionManager(workspace).update_session_metadata(
+        SESSION_KEY, {TURN_AUTHORITY_KEY: dict(value)}, fsync=True
+    )
+
+
+def _refusals(texts: list[str]) -> list[str]:
+    return [t for t in texts if "could not be confirmed" in t]
+
+
+def _write_removed_skill_back(workspace: Path, allowed: str = "read_file") -> None:
+    folder = workspace / "skills" / "removed-skill"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        "---\nname: removed-skill\ndescription: Fake skill.\n"
+        f"allowed-tools: {allowed}\n---\n\nFake.\n",
+        encoding="utf-8",
+    )
+
+
+async def _continue(process: _Process) -> str:
+    state = process.recovery_state()
+    assert state is not None and state["status"] == "awaiting_user", state
+    await process.recovery.handle_action(
+        "continue", {"chat_id": CHAT_ID, "recovery_id": state["recovery_id"]}
+    )
+    await process.settle()
+    await process.bus.drain()
+    return state["recovery_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_continue_after_a_narrowing_runs_under_the_narrower_value(
+    tmp_path: Path,
+) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    _store_authority(tmp_path, NARROW_AUTHORITY)
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+    try:
+        await new.start_up()
+        await new.settle()
+        assert model.requests == []
+        await _continue(new)
+        assert len(model.requests) == 1
+        assert new.tool.name not in model.offered[0]
+        assert model.offered[0] <= {"read_file"}
+        assert _stored_authority(new) == NARROW_AUTHORITY
+        state = new.recovery_state()
+        assert state is not None and (state["status"], state["reason"]) == ("recovered", "continued")
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_continue_is_delivered_once_and_the_recovery_stays_offered(
+    tmp_path: Path,
+) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    _store_authority(tmp_path, REFUSED_SKILL_AUTHORITY)
+    processes = [old]
+    try:
+        model = _Model([])
+        first = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+        processes.append(first)
+        await first.start_up()
+        await first.settle()
+        recovery_id = await _continue(first)
+        assert model.requests == []
+        assert len(_refusals(first.outbound_texts())) == 1
+        state = first.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+        assert _receipt_ids(state) == ["cm-a"]
+        assert await _open_receipts(first) == ["cm-a"]
+        await first.stop()
+
+        # A restart offers it again and refuses nothing by itself.
+        second = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+        processes.append(second)
+        await second.start_up()
+        await second.settle()
+        await second.bus.drain()
+        assert model.requests == []
+        assert _refusals(second.outbound_texts()) == []
+        state = second.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+
+        # The user can act on it: Dismiss resolves it and closes the receipt.
+        await second.recovery.handle_action(
+            "dismiss", {"chat_id": CHAT_ID, "recovery_id": recovery_id}
+        )
+        state = second.recovery_state()
+        assert state is not None and (state["status"], state["reason"]) == ("recovered", "dismissed")
+        assert await _open_receipts(second) == []
+        assert model.requests == []
+    finally:
+        for process in reversed(processes):
+            await _reap(process)
+
+
+def _ask_step(question: str) -> LLMResponse:
+    return LLMResponse(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=[
+            ToolCallRequest(
+                id="call-ask",
+                name="ask_user",
+                arguments={"question": question, "options": ["Fiction", "Essays"]},
+            )
+        ],
+    )
+
+
+def _ask_answers(request: list[dict[str, Any]]) -> list[str]:
+    return [
+        _text(m) for m in request if m.get("role") == "tool" and m.get("name") == "ask_user"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_answer_keeps_the_question_and_a_later_answer_is_narrowed(
+    tmp_path: Path,
+) -> None:
+    """A parked question outlives a refusal and a restart; the answer that is
+    finally accepted runs under the stored value at that time."""
+    model = _Model([_ask_step("Which fake list?")])
+    first = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+    first.start_loop()
+    try:
+        assert await first.send("pick a list", "cm-a") == "accepted"
+        await first.settle()
+        assert len(model.requests) == 1
+        _store_authority(tmp_path, REFUSED_SKILL_AUTHORITY)
+        rows_before = first.session_rows()
+
+        assert await first.send("Fiction", "cm-b") == "accepted"
+        await first.settle()
+        assert len(model.requests) == 1
+        assert len(_refusals(first.outbound_texts())) == 1
+        assert first.session_rows() == rows_before
+        assert await _open_receipts(first) == []
+    finally:
+        await first.stop()
+
+    # The skill comes back with a narrower list; the question is still parked.
+    _write_removed_skill_back(tmp_path)
+    model = _Model([LLMResponse(content="Here is the fake fiction list.", finish_reason="stop")])
+    second = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+    try:
+        await second.start_up()
+        await second.settle()
+        assert model.requests == []
+        assert _refusals(second.outbound_texts()) == []
+        assert await second.send("Fiction", "cm-c") == "accepted"
+        await second.settle()
+        assert len(model.requests) == 1
+        assert _ask_answers(model.requests[0]) == ["Fiction"]
+        assert second.tool.name not in model.offered[0]
+        assert model.offered[0] <= {"read_file"}
+    finally:
+        await second.stop()
+
+
+class _HangingRead(Tool):
+    """A read-only tool that never returns, so a 'kill' lands inside it."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "fake_read"
+
+    @property
+    def description(self) -> str:
+        return "Read something."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, **kwargs: Any) -> str:
+        self.calls += 1
+        self.started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+
+def _with_read(process: _Process) -> _HangingRead:
+    read = _HangingRead()
+    process.loop.tools.register(read)
+    return read
+
+
+def _read_step() -> LLMResponse:
+    return LLMResponse(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=[ToolCallRequest(id="call-read", name="fake_read", arguments={})],
+    )
+
+
+SKILL_NAME = "fare-watch"
+
+
+def _write_skill(workspace: Path, allowed: str) -> None:
+    folder = workspace / "skills" / SKILL_NAME
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {SKILL_NAME}\ndescription: Fake skill.\nallowed-tools: {allowed}\n---\n\nFake.\n",
+        encoding="utf-8",
+    )
+
+
+async def _kill_inside_a_read(tmp_path: Path) -> _Process:
+    """A skill-bound turn that only read, killed inside the read.
+
+    Recovery may continue it by itself. The skill file is what changes while
+    the process is down: an out-of-band write to the session record instead
+    makes recovery distrust the in-flight checkpoint and wait for the user.
+    """
+    _write_skill(tmp_path, "fake_read read_file")
+    old = _Process(tmp_path, _Model([_read_step()]), _Connector())
+    session = old.sessions.get_or_create(SESSION_KEY)
+    session.metadata[TURN_AUTHORITY_KEY] = {
+        "v": 1, "skill": SKILL_NAME, "tools": None, "read_only": False, "origin_task_id": None,
+    }
+    old.sessions.save(session, fsync=True)
+    read = _with_read(old)
+    old.start_loop()
+    assert await old.send("question A", "cm-a") == "accepted"
+    await asyncio.wait_for(read.started.wait(), timeout=10)
+    return old
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_auto_continue_runs_under_the_narrower_value(tmp_path: Path) -> None:
+    old = await _kill_inside_a_read(tmp_path)
+    _write_skill(tmp_path, "fake_read")
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+    _with_read(new)
+    try:
+        await new.start_up()
+        await new.settle()
+        await new.bus.drain()
+        assert len(model.requests) == 1
+        assert model.offered[0] == {"fake_read"}
+        state = new.recovery_state()
+        assert state is not None and state["status"] == "recovered"
+        assert _stored_authority(new)["tools"] == ["fake_read"]
+    finally:
+        await new.stop()
+        await _reap(old)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_auto_continue_is_delivered_once_and_waits_for_the_user(
+    tmp_path: Path,
+) -> None:
+    old = await _kill_inside_a_read(tmp_path)
+    shutil.rmtree(tmp_path / "skills" / SKILL_NAME)
+    processes = [old]
+    try:
+        model = _Model([])
+        first = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+        _with_read(first)
+        processes.append(first)
+        await first.start_up()
+        await first.settle()
+        await first.bus.drain()
+        assert model.requests == []
+        assert len(_refusals(first.outbound_texts())) == 1
+        state = first.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        recovery_id = state["recovery_id"]
+        assert _receipt_ids(state) == ["cm-a"]
+        await first.stop()
+
+        second = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+        _with_read(second)
+        processes.append(second)
+        await second.start_up()
+        await second.settle()
+        await second.bus.drain()
+        assert model.requests == []
+        assert _refusals(second.outbound_texts()) == []
+        state = second.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+    finally:
+        for process in reversed(processes):
+            await _reap(process)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_a_refused_continue_does_not_refuse_again_at_start(
+    tmp_path: Path,
+) -> None:
+    """The refusal was delivered, then the process died before the recovery went
+    back to ``awaiting_user``: the next start offers it, it does not re-run it."""
+    old = await _kill_with_a_open(tmp_path)
+    _store_authority(tmp_path, REFUSED_SKILL_AUTHORITY)
+    processes = [old]
+    try:
+        model = _Model([])
+        # No turn coordinator: the turn's end never reaches recovery, as if the
+        # process died right after the refusal was delivered.
+        first = _Process(tmp_path, model, _Connector())
+        processes.append(first)
+        await first.start_up()
+        await first.settle()
+        recovery_id = await _continue(first)
+        assert len(_refusals(first.outbound_texts())) == 1
+        state = first.recovery_state()
+        assert state is not None and state["status"] == "resuming"
+        await first.stop()
+
+        second = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+        processes.append(second)
+        await second.start_up()
+        await second.settle()
+        await second.bus.drain()
+        assert model.requests == []
+        assert _refusals(second.outbound_texts()) == []
+        state = second.recovery_state()
+        assert state is not None
+        assert (state["status"], state["recovery_id"]) == ("awaiting_user", recovery_id)
+        assert await _open_receipts(second) == ["cm-a"]
+    finally:
+        for process in reversed(processes):
+            await _reap(process)
+
+
+@pytest.mark.asyncio
+async def test_a_change_to_the_session_record_while_down_makes_recovery_wait_for_the_user(
+    tmp_path: Path,
+) -> None:
+    """Another writer narrows the stored value while the process is down. The
+    in-flight checkpoint no longer matches the record, so recovery runs
+    nothing by itself; a Continue then runs under the narrower value."""
+    old = await _kill_inside_a_read(tmp_path)
+    _store_authority(
+        tmp_path, {"v": 1, "skill": SKILL_NAME, "tools": ["read_file"], "read_only": False,
+                   "origin_task_id": None},
+    )
+    model = _Model([LLMResponse(content="Answer A.", finish_reason="stop")])
+    new = _Process(tmp_path, model, _Connector(), turn_coordinator=True)
+    _with_read(new)
+    try:
+        await new.start_up()
+        await new.settle()
+        assert model.requests == []
+        state = new.recovery_state()
+        assert state is not None and state["status"] == "awaiting_user"
+        await _continue(new)
+        assert len(model.requests) == 1
+        assert model.offered[0] == {"read_file"}
     finally:
         await new.stop()
         await _reap(old)
