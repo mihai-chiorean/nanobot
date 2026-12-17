@@ -449,6 +449,74 @@ class _FsTool(Tool):
     def _resolve(self, path: str) -> Path:
         return self._resolve_read(path)
 
+    def resolved_read_path(self, path: str) -> Path:
+        """The file a read of ``path`` opens, bundled-skill fallback included.
+
+        Provenance (TP-06) asks the same question after a read succeeds, so
+        it records the file that was actually read. Part of the shared
+        ``_authorize_read`` chain: the builtin-skill fallback can reassign
+        the resolved path, and the post-fallback sensitive/device passes must
+        see the final value.
+        """
+        fp = self._resolve_read(path)
+        if not fp.exists():
+            fp = _builtin_skill_read_path(path) or fp
+        return fp
+
+    def _authorize_read(self, path: str) -> tuple[Path, str | None]:
+        """The full read_file authorization chain, shared by every reader.
+
+        MIT-1968 review: split_document used to run ``_resolve_read`` only,
+        so a PDF ``read_file`` refuses (a device path, a sensitive name like
+        ``.env.pdf``, or a per-instance read denial such as Dream's history
+        log) was still extracted. Every tool that opens a file for reading
+        resolves and authorizes through this one method — the checks are
+        never copied.
+
+        Returns ``(resolved_path, error)``; a non-None ``error`` is the exact
+        ToolResult text ``read_file`` would return for the same path.
+        """
+        # Device path blacklist
+        if _is_blocked_device(path):
+            return Path(path), (
+                f"Error: Reading {path} is blocked (device path that could hang "
+                "or produce infinite output)."
+            )
+        # Ziggy-local (fork, MIT-121): sensitive-path blocklist. Refuse to read
+        # private keys, credential caches, keyrings, etc. Runs on the raw input
+        # AND on the resolved path so a symlink at an innocent name or a ".."
+        # traversal that terminates in a sensitive location is still caught.
+        #
+        # Policy: "better false positive than leak." is_sensitive_path() blocks
+        # broadly and deliberately: private key material, credential caches
+        # (~/.aws, ~/.config/gcloud, ~/.docker/config.json), .env files, and
+        # credential JSON. MIT-140 narrowed the id_*.pub case.
+        if is_sensitive_path(path):
+            return Path(path), (
+                f"Error: Reading {path} is blocked (sensitive path — credentials "
+                "or key material)."
+            )
+
+        fp = self.resolved_read_path(path)
+        # Post-resolve pass: defence in depth against symlink / traversal
+        # escapes. Runs *after* the builtin-skill fallback, which can
+        # reassign fp -- checking before it would leave the final value
+        # unvalidated.
+        if is_sensitive_path(fp):
+            return fp, (
+                f"Error: Reading {path} is blocked (sensitive path — credentials "
+                "or key material)."
+            )
+        if _is_blocked_device(fp):
+            return fp, (
+                f"Error: Reading {fp} is blocked (device path that could hang or "
+                "produce infinite output)."
+            )
+        denial = self._read_denial(fp)
+        if denial is not None:
+            return fp, f"Error: Reading {path} is not available here. {denial}"
+        return fp, None
+
     def _display_workspace(self) -> Path | None:
         return current_tool_workspace(self._workspace).project_path
 
@@ -550,17 +618,6 @@ class ReadFileTool(_FsTool):
     def read_only(self) -> bool:
         return True
 
-    def resolved_read_path(self, path: str) -> Path:
-        """The file a read of ``path`` opens, bundled-skill fallback included.
-
-        Provenance (TP-06) asks the same question after a read succeeds, so
-        it records the file that was actually read.
-        """
-        fp = self._resolve_read(path)
-        if not fp.exists():
-            fp = _builtin_skill_read_path(path) or fp
-        return fp
-
     async def execute(
         self,
         path: str | None = None,
@@ -574,34 +631,13 @@ class ReadFileTool(_FsTool):
             if not path:
                 return ToolResult.error("Error reading file: Unknown path")
 
-            # Device path blacklist
-            if _is_blocked_device(path):
-                return ToolResult.error(f"Error: Reading {path} is blocked (device path that could hang or produce infinite output).")
-
-            # Ziggy-local (fork, MIT-121): sensitive-path blocklist. Refuse to read
-            # private keys, credential caches, keyrings, etc. Runs on the raw input
-            # AND on the resolved path so a symlink at an innocent name or a ".."
-            # traversal that terminates in a sensitive location is still caught.
-            #
-            # Policy: "better false positive than leak." is_sensitive_path() blocks
-            # broadly and deliberately: private key material, credential caches
-            # (~/.aws, ~/.config/gcloud, ~/.docker/config.json), .env files, and
-            # credential JSON. MIT-140 narrowed the id_*.pub case.
-            if is_sensitive_path(path):
-                return ToolResult.error(f"Error: Reading {path} is blocked (sensitive path — credentials or key material).")
-
-            fp = self.resolved_read_path(path)
-            # Post-resolve pass: defence in depth against symlink / traversal
-            # escapes. Runs *after* the builtin-skill fallback, which can
-            # reassign fp -- checking before it would leave the final value
-            # unvalidated.
-            if is_sensitive_path(fp):
-                return ToolResult.error(f"Error: Reading {path} is blocked (sensitive path — credentials or key material).")
-            if _is_blocked_device(fp):
-                return ToolResult.error(f"Error: Reading {fp} is blocked (device path that could hang or produce infinite output).")
-            denial = self._read_denial(fp)
-            if denial is not None:
-                return ToolResult.error(f"Error: Reading {path} is not available here. {denial}")
+            # Shared read_file authorization chain (device blacklist,
+            # sensitive paths raw + resolved, per-instance read denials).
+            # split_document runs the same method (MIT-1968 review), so a
+            # file refused here is refused there with the same message.
+            fp, authorization_error = self._authorize_read(path)
+            if authorization_error is not None:
+                return ToolResult.error(authorization_error)
             if not fp.exists():
                 return ToolResult.error(f"Error: File not found: {path}")
             if not fp.is_file():
