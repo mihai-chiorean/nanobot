@@ -439,6 +439,194 @@ class TestReadAuthorization:
         assert result.returncode == 0, result.stdout[-2000:]
 
 
+class TestAtomicBundle:
+    """Bundles are written atomically and never overwrite (MIT-1968 review)."""
+
+    @pytest.mark.asyncio
+    async def test_two_same_stem_pdfs_keep_both_bundles(self, tmp_path: Path) -> None:
+        first = tmp_path / "a"
+        second = tmp_path / "b"
+        first.mkdir()
+        second.mkdir()
+        pdf_a = first / "report.pdf"
+        pdf_b = second / "report.pdf"
+        make_bundle_pdf(pdf_a)
+        make_bundle_pdf(pdf_b)
+        tool = _split_tool(tmp_path)
+        result_a = await tool.execute(
+            mode="split", path=str(pdf_a), documents=_true_ranges()
+        )
+        result_b = await tool.execute(
+            mode="split", path=str(pdf_b), documents=_true_ranges()
+        )
+        # The first bundle is untouched and the second landed beside it.
+        assert sorted(p.name for p in (tmp_path / "documents" / "report").iterdir()) == [
+            "01-Document-A.md",
+            "02-Document-B.md",
+            "03-Document-C.md",
+            "index.md",
+        ]
+        assert sorted(p.name for p in (tmp_path / "documents" / "report-2").iterdir()) == [
+            "01-Document-A.md",
+            "02-Document-B.md",
+            "03-Document-C.md",
+            "index.md",
+        ]
+        # Each index says which directory was written.
+        assert f"Written to: {tmp_path / 'documents' / 'report'}" in str(result_a)
+        assert f"Written to: {tmp_path / 'documents' / 'report-2'}" in str(result_b)
+
+    @pytest.mark.asyncio
+    async def test_write_failure_leaves_no_new_directory_and_old_bundle_untouched(
+        self, bundle: Path, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        tool = _split_tool(tmp_path)
+        # A good run creates the original bundle, then one file is edited so a
+        # silent overwrite would be visible.
+        await tool.execute(mode="split", path=str(bundle), documents=_true_ranges())
+        out_dir = tmp_path / "documents" / "bundle"
+        before = {p.name: p.read_text(encoding="utf-8") for p in sorted(out_dir.iterdir())}
+        poisoned = out_dir / "01-Document-A.md"
+        poisoned.write_text("OLD CONTENT", encoding="utf-8")
+        before[poisoned.name] = "OLD CONTENT"
+
+        real_write_text = Path.write_text
+        calls = {"n": 0}
+
+        def failing_write(self: Path, data: str, **kwargs: object) -> int:
+            calls["n"] += 1
+            if calls["n"] == 2:  # the second file of the new bundle
+                raise OSError("disk full")
+            return real_write_text(self, str(data), **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(Path, "write_text", failing_write):
+            # The existing directory is never reused: the retried split targets
+            # bundle-2, and its second write fails there.
+            result = await tool.execute(mode="split", path=str(bundle), documents=_true_ranges())
+        assert "Error" in str(result)
+        assert "disk full" in str(result)
+        # The old bundle is byte-identical (including the poisoned file) and no
+        # new bundle was published.
+        after = {p.name: p.read_text(encoding="utf-8") for p in sorted(out_dir.iterdir())}
+        assert after == before
+        assert sorted(p.name for p in (tmp_path / "documents").iterdir()) == ["bundle"]
+        # And a following clean run succeeds (the temp directory was removed).
+        result = await tool.execute(mode="split", path=str(bundle), documents=_true_ranges())
+        assert "Pages covered" in str(result)
+
+    @pytest.mark.asyncio
+    async def test_symlinked_documents_root_outside_the_workspace_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        import tempfile as tempfile_mod
+
+        pdf = tmp_path / "bundle.pdf"
+        make_bundle_pdf(pdf)
+        outside = Path(tempfile_mod.mkdtemp(prefix="outside-docs-"))
+        try:
+            documents = tmp_path / "documents"
+            documents.symlink_to(outside)
+            result = await _split_tool(tmp_path).execute(
+                mode="split", path=str(pdf), documents=_true_ranges()
+            )
+            assert "Error" in str(result)
+            assert not any(outside.iterdir()), "nothing may be written outside the workspace"
+        finally:
+            for entry in outside.iterdir():
+                if entry.is_dir():
+                    for child in entry.iterdir():
+                        child.unlink()
+                entry.unlink()
+            outside.rmdir()
+
+    @pytest.mark.asyncio
+    async def test_symlinked_documents_root_inside_the_workspace_writes_where_the_link_points(
+        self, tmp_path: Path
+    ) -> None:
+        pdf = tmp_path / "bundle.pdf"
+        make_bundle_pdf(pdf)
+        real_dir = tmp_path / "real-docs"
+        real_dir.mkdir()
+        documents = tmp_path / "documents"
+        documents.symlink_to(real_dir)
+        await _split_tool(tmp_path).execute(
+            mode="split", path=str(pdf), documents=_true_ranges()
+        )
+        # The bundle is inside the link target, reached through the resolved path.
+        assert (real_dir / "bundle" / "index.md").exists()
+        assert (documents / "bundle" / "index.md").exists()
+
+
+class TestRangeListLimits:
+    """Only the declared number of ranges is ever considered (MIT-1968 review)."""
+
+    def test_documents_longer_than_the_limit_are_rejected(self, tmp_path: Path) -> None:
+        import nanobot.agent.tools.document_split as mod
+
+        tool = _split_tool(tmp_path)
+        raw = [{"title": f"D{i}", "start_page": i, "end_page": i} for i in range(1, mod._MAX_SPLIT_DOCUMENTS + 2)]
+        with pytest.raises(ValueError, match="at most"):
+            tool._documents_from(raw)
+
+    def test_boolean_page_numbers_are_rejected(self, tmp_path: Path) -> None:
+        tool = _split_tool(tmp_path)
+        with pytest.raises(ValueError, match="integer"):
+            tool._documents_from([{"title": "A", "start_page": True, "end_page": 2}])
+        with pytest.raises(ValueError, match="integer"):
+            tool._documents_from([{"title": "A", "start_page": 1, "end_page": True}])
+
+    def test_schema_declares_max_items(self, tmp_path: Path) -> None:
+        import nanobot.agent.tools.document_split as mod
+
+        schema = _split_tool(tmp_path).parameters["properties"]
+        assert schema["documents"]["maxItems"] == mod._MAX_SPLIT_DOCUMENTS
+
+
+class TestTitleRendering:
+    """A title cannot break the index table or inject headings (MIT-1968 review)."""
+
+    @pytest.mark.asyncio
+    async def test_title_with_pipe_is_escaped_in_the_index_table(
+        self, bundle: Path, tmp_path: Path
+    ) -> None:
+        result = await _split_tool(tmp_path).execute(
+            mode="split",
+            path=str(bundle),
+            documents=[{"title": "Agreement | Appendix", "start_page": 1, "end_page": TOTAL_PAGES}],
+        )
+        index = str(result)
+        assert "| 01-Agreement-_-Appendix.md | Agreement \\| Appendix | 1–47 |" in index
+        # The row still has the table's column count: 6 unescaped separators.
+        row = next(line for line in index.splitlines() if "Agreement" in line)
+        assert row.replace("\\|", "").count("|") == 6
+
+    @pytest.mark.asyncio
+    async def test_title_with_a_newline_is_rejected(self, bundle: Path, tmp_path: Path) -> None:
+        result = await _split_tool(tmp_path).execute(
+            mode="split",
+            path=str(bundle),
+            documents=[{"title": "one\ntwo", "start_page": 1, "end_page": TOTAL_PAGES}],
+        )
+        assert "Error" in str(result)
+        assert "single line" in str(result)
+        assert not (tmp_path / "documents").exists()
+
+    @pytest.mark.asyncio
+    async def test_leading_hash_cannot_inject_a_heading(
+        self, bundle: Path, tmp_path: Path
+    ) -> None:
+        await _split_tool(tmp_path).execute(
+            mode="split",
+            path=str(bundle),
+            documents=[{"title": "# Evil", "start_page": 1, "end_page": TOTAL_PAGES}],
+        )
+        content = (tmp_path / "documents" / "bundle" / "01-Evil.md").read_text(encoding="utf-8")
+        # Only the file's own heading is a bare heading; the title's # is escaped.
+        assert content.startswith("# \\# Evil\n")
+
+
 class TestPathContainment:
     @pytest.mark.asyncio
     async def test_escaping_title_is_slugified_inside_the_workspace(
