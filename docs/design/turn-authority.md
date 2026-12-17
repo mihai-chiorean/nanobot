@@ -1,6 +1,6 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: steps 0–3 built (golden requests; the value; registry enforcement; admission). Base branch `ziggy-main`. Replaces
+Status: steps 0–4 built (golden requests; the value; registry enforcement; admission; join barrier). Base branch `ziggy-main`. Replaces
 the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
@@ -309,3 +309,36 @@ Settled while building step 3 (admission):
   choice and stores none.
 - **Left to later steps.** A refused recovery Continue returns to `awaiting_user` with its receipts (step 5). Under
   unified routing the authority belongs to the shared session key, so it applies to every channel routed there.
+
+Settled while building step 4 (join barrier):
+
+- **The one join point.** A message joins a running turn only through `_drain_pending` (the runner's injection
+  callback between model steps, and its terminal wait for subagent results). There the barrier asks
+  `AgentLoop._joins_running_turn`: the message's own authority, resolved as admission would resolve it (the
+  session's stored value brought up to date with its file by the step 3 `stat` check, and the message's grant or
+  legacy `read_only` key), must equal the running turn's (`origin_task_id` takes no part). It writes nothing. It
+  runs for every pending message, subagent results and session messages included, before the workspace-scope
+  check. A held message, and everything behind it (FIFO), waits for its own turn, whose admission resolves and
+  stores it. An unrestricted session pays one `stat` per pending message and reads nothing.
+- **Every other path already runs its own admission.** Each arrival while a turn runs, and what it gets:
+
+  | Path | Authority | Where |
+  |---|---|---|
+  | Follow-up injected between model steps (any channel, unified routing included) | Its own; joins only if equal | the barrier in `_drain_pending` |
+  | Subagent result or timeout notice, session message or reply timeout (`system`) | Same; joins only if equal | the barrier |
+  | Message held by the barrier, or queued behind the turn and not injectable (commands, `/compact`, internal and recovery continuations, cron and local-trigger turns) | Its own turn's admission | `_restore_turn` |
+  | Command beside the turn (`_dispatch_command_inline`) | Its own, not stored; never joins | `_command_authority` (step 3) |
+  | Cron or local-trigger turn into a busy session | Deferred or queued, then its own admission; never injected (`owns_turn`) | `_restore_turn` |
+  | Work hub message into a busy session | Its own: its legacy `read_only` key counts as a grant at the barrier | the barrier, then `_restore_turn` |
+  | `process_direct` (CLI, API, SDK, Work runner, cron work) | Waits on the session lock, never injected | `_restore_turn` |
+  | Ask-user answer | A parked question means no turn runs, so it is its own turn; a reply that arrives while a turn runs is a follow-up (MIT-2369) and meets the barrier | `_restore_turn` / the barrier |
+  | Journaled WebUI follow-up replayed after a restart | Its own, from the journaled metadata (a grant or `read_only` key is kept, never dropped) | the barrier if a turn runs, else `_restore_turn` |
+  | Ephemeral turn | Has no pending queue: nothing joins it | none |
+
+- **A message whose authority refuses** (its skill went away, or its grant names another skill) waits like any
+  held message; its own turn delivers the refusal. Messages before it in the same snapshot still join.
+- **The running turn keeps its admitted authority to its end.** A narrowing that another writer stores while the
+  turn runs holds back the messages that arrive after it; it does not change the running turn's tool list (that
+  is what the barrier avoids). The turn's own save merges the narrower value (step 3).
+- **Equal joins.** A message with no grant in a scoped session, or with a grant that leaves the authority as it
+  is, joins: the barrier rarely triggers within one session.
