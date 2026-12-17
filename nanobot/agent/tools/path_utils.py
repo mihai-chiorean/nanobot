@@ -5,6 +5,8 @@ from pathlib import Path
 from nanobot.config.paths import get_media_dir
 from nanobot.security.workspace_policy import resolve_allowed_path
 
+__all__ = ["get_media_dir", "resolve_allowed_path", "resolve_workspace_path"]
+
 
 def resolve_workspace_path(
     path: str,

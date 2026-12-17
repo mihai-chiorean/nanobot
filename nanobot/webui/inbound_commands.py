@@ -46,7 +46,15 @@ from nanobot.session.webui_turns import (
     websocket_turn_wall_started_at,
 )
 from nanobot.utils.prompt_templates import render_template
+from nanobot.webui.chat_model_api import ChatModelError
 from nanobot.webui.cli_apps_api import normalize_cli_app_mentions
+from nanobot.webui.first_message_model import (
+    FIRST_MESSAGE_CHAT_MODEL_FIELD,
+    FIRST_MESSAGE_CHAT_MODEL_META,
+    check_first_message_choice,
+    parse_first_message_choice,
+    strip_first_message_choice,
+)
 from nanobot.webui.forking import handle_webui_fork_chat
 from nanobot.webui.gateway_services import GatewayServices
 from nanobot.webui.mcp_presets_api import normalize_mcp_preset_mentions
@@ -169,6 +177,7 @@ class WebUICommandTransport(Protocol):
         client_message_id: str,
         status: str,
         detail: str | None = None,
+        error: str | None = None,
     ) -> None: ...
 
     async def broadcast_room_event(self, chat_id: str, event: str, **fields: Any) -> None: ...
@@ -715,12 +724,14 @@ class WebUICommandRouter:
                 )
                 return
             message = fields.get("message")
+            error = fields.get("error")
             await self._transport.send_message_ack(
                 connection,
                 chat_id=chat_id if isinstance(chat_id, str) else "",
                 client_message_id=client_message_id,
                 status="rejected",
                 detail=message if isinstance(message, str) and message else detail,
+                error=error if isinstance(error, str) and error else None,
             )
 
         if not is_valid_webui_chat_id(chat_id):
@@ -807,6 +818,21 @@ class WebUICommandRouter:
             )
         except TemporaryChatError as exc:
             await reject(exc.detail)
+            return
+
+        # MIT-2407: a new chat's first message may carry its model choice.
+        # Checked before anything is stored (media, receipt, transcript,
+        # session), so a refused choice leaves nothing behind.
+        try:
+            first_choice = await self._first_message_choice(
+                connection,
+                chat_id,
+                envelope,
+                temporary=temporary_policy is not None,
+                client_message_id=client_message_id,
+            )
+        except ChatModelError as exc:
+            await reject(exc.code, message=exc.message, error=exc.code)
             return
 
         raw_media = envelope.get("media")
@@ -1000,6 +1026,13 @@ class WebUICommandRouter:
             if prepared is None:
                 await reject("Message was not accepted.")
                 return
+            if first_choice is not None:
+                # Stored with the receipt and carried to the agent loop, which
+                # applies it when this message's turn creates the session.
+                prepared = dataclasses.replace(
+                    prepared,
+                    metadata={**prepared.metadata, FIRST_MESSAGE_CHAT_MODEL_META: first_choice},
+                )
             prepared = await self._claim_client_message(
                 connection,
                 prepared,
@@ -1174,6 +1207,58 @@ class WebUICommandRouter:
                    if partial is not None and record else {}),
             )
 
+    async def _first_message_choice(
+        self,
+        connection: ServerConnection,
+        chat_id: str,
+        envelope: dict[str, Any],
+        *,
+        temporary: bool,
+        client_message_id: str | None,
+    ) -> dict[str, Any] | None:
+        """A new chat's checked model choice (MIT-2407), or None to store nothing.
+
+        See ``nanobot.webui.first_message_model``. The field is ignored, even
+        when malformed, in a shared room, in a temporary chat, when the chat's
+        session already exists and when the message already has a receipt (a
+        resend: the receipt's choice stands). Otherwise a malformed or refused
+        choice, or one on a frame without ``client_message_id`` (no receipt,
+        so it could not survive a restart), raises ``ChatModelError``.
+        """
+        raw = envelope.get(FIRST_MESSAGE_CHAT_MODEL_FIELD)
+        sessions = self.gateway.session_manager
+        if raw is None or temporary or sessions is None:
+            return None
+        if self._transport.room_turn_metadata(connection, chat_id):
+            return None
+        if sessions.read_session_metadata(webui_session_key(chat_id)) is not None:
+            return None
+        if client_message_id is not None and await self._has_receipt(
+            chat_id, client_message_id
+        ):
+            return None
+        parsed = parse_first_message_choice(raw)
+        if parsed is None:
+            return None
+        if client_message_id is None:
+            raise ChatModelError(
+                400,
+                "invalid_request",
+                "chat_model needs a client_message_id.",
+            )
+        model, thinking = parsed
+        return await check_first_message_choice(
+            model,
+            thinking,
+            self._http_router.gateway_models,
+        )
+
+    async def _has_receipt(self, chat_id: str, client_message_id: str) -> bool:
+        inbox = self._transport.chat_inbox
+        if inbox is None:
+            return (chat_id, client_message_id) in self._transport.accepted_client_messages
+        return await inbox.has_receipt(chat_id, client_message_id)
+
     async def _claim_client_message(
         self,
         connection: ServerConnection,
@@ -1209,7 +1294,19 @@ class WebUICommandRouter:
             return None
         if disposition == "existing":
             discard_duplicate_media(prepared.media, record.message.media)
-            prepared = dataclasses.replace(prepared, media=list(record.message.media))
+            # MIT-2407: the receipt's first-message model choice is
+            # authoritative; a resend's own field (or its absence) never
+            # replaces what was accepted first.
+            metadata = dict(prepared.metadata)
+            strip_first_message_choice(metadata)
+            stored_choice = record.message.metadata.get(FIRST_MESSAGE_CHAT_MODEL_META)
+            if stored_choice is not None:
+                metadata[FIRST_MESSAGE_CHAT_MODEL_META] = stored_choice
+            prepared = dataclasses.replace(
+                prepared,
+                media=list(record.message.media),
+                metadata=metadata,
+            )
         if not await inbox.claim_for_enqueue(chat_id, client_message_id):
             await self._transport.send_message_ack(
                 connection,

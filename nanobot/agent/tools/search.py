@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator, TypeVar
 
 from nanobot.agent.tools.base import ToolResult
-from nanobot.agent.tools.filesystem import ListDirTool, _FsTool
+from nanobot.agent.tools.filesystem import ListDirTool, _FsTool, _ReadAuthorization
 from nanobot.utils.document import (
     LocatedDocumentLine,
     PdfPageRangeError,
@@ -187,30 +187,83 @@ class _SearchTool(_FsTool):
     _IGNORE_DIRS = set(ListDirTool._IGNORE_DIRS)
 
     def _display_path(self, target: Path, root: Path) -> str:
+        """Relative display name for a walked entry, by its walked name.
+
+        MIT-2402 review: entries are opened at their resolved path, but the
+        result reports the name the walk found (e.g. ``alias.txt`` for a
+        link, not its target's name). Relative paths outside *root* (an
+        unrestricted search over an outside symlink) fall back to the
+        absolute walked path, matching the previous behaviour.
+        """
         workspace = self._display_workspace()
         if workspace:
             with suppress(ValueError):
                 return target.relative_to(workspace).as_posix()
-        return target.relative_to(root).as_posix()
+        try:
+            return target.relative_to(root).as_posix()
+        except ValueError:
+            return target.as_posix()
 
-    def _iter_files(self, root: Path) -> Iterable[Path]:
+    def _walk_authorization(self) -> _ReadAuthorization:
+        """One read authorization per search, shared with the direct path.
+
+        MIT-2402 review: the turn-invariant part (workspace access, effective
+        root, resolved roots) is computed once per search, not per entry; a
+        large workspace would otherwise pay several ``resolve()`` calls per
+        file before the filename filter runs. Includes the enabled plugin
+        skill dirs so a walk rooted inside one matches a direct read there.
+        """
+        return self._read_authorization(include_plugin_skill_dirs=True)
+
+    def _iter_files(self, root: Path) -> Iterable[tuple[Path, Path]]:
+        """Yield ``(display_entry, resolved_path)`` pairs for a search walk.
+
+        ``display_entry`` is the path as the walk found it (a symlink keeps
+        its own name) and is used for display, glob, and type filtering only.
+        ``resolved_path`` is what a direct read of the entry would open, and
+        is the only path the caller may ``stat`` or open (MIT-2402 review).
+        Entries a direct read would refuse are not yielded at all.
+        """
+        authorization = self._walk_authorization()
         if root.is_file():
-            yield root
+            resolved = self._walk_entry_allowed(root, authorization)
+            if resolved is not None:
+                yield root, resolved
             return
 
         for dirpath, dirnames, filenames in os.walk(root):
             current = Path(dirpath)
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in self._IGNORE_DIRS and not self._is_history_path(current / d)
-            )
-            for filename in sorted(filenames):
-                file_path = current / filename
-                # A file symlink can point into history/; check the target.
-                if self._is_history_path(file_path):
+            kept: list[str] = []
+            for dirname in sorted(dirnames):
+                if dirname in self._IGNORE_DIRS:
                     continue
-                yield file_path
+                # MIT-2402: a directory symlink can resolve outside the
+                # allowed roots or into history/; prune it like a direct
+                # read would refuse it. Entries inside are re-checked
+                # individually when the walk descends.
+                if self._walk_entry_allowed(current / dirname, authorization) is None:
+                    continue
+                kept.append(dirname)
+            dirnames[:] = kept
+            for filename in sorted(filenames):
+                entry = current / filename
+                resolved = self._walk_entry_allowed(entry, authorization)
+                if resolved is None:
+                    continue
+                yield entry, resolved
+
+    def _walk_entry_allowed(
+        self,
+        path: Path,
+        authorization: _ReadAuthorization,
+    ) -> Path | None:
+        """The resolved path a direct read would open for *path*, or ``None``.
+
+        The shared authorization on ``_FsTool`` decides (history refusal +
+        containment over the same roots ``_resolve_read`` uses), so a walked
+        entry is searchable exactly when a direct read of it would be allowed.
+        """
+        return _FsTool._walk_entry_allowed(self, path, authorization)
 
 
 class FindFilesTool(_SearchTool):
@@ -314,6 +367,10 @@ class FindFilesTool(_SearchTool):
                         continue
                     if self._is_history_path(Path(raw_entry.path)):
                         continue
+                    # MIT-2402: find_files only lists names, never content.
+                    # Listing a file symlink's own name inside the workspace
+                    # is fine even when it points out; grep's walk performs
+                    # the containment skip before anything is opened.
 
                     entry = self._entry(Path(raw_entry.path), root, is_dir=is_dir)
                     sort_path = entry.display_path + ("/" if is_dir else "")
@@ -769,19 +826,25 @@ class GrepTool(_SearchTool):
                 self._MAX_EXPLICIT_FILE_BYTES if target.is_file() else self._MAX_FILE_BYTES
             )
 
-            for file_path in self._iter_files(target):
-                rel_path = file_path.relative_to(root).as_posix()
-                if glob and not _match_glob(rel_path, file_path.name, glob):
+            for display_entry, file_path in self._iter_files(target):
+                # display_entry keeps the walked name (a symlink stays under
+                # its own name); file_path is the resolved path the check
+                # authorized and the only one opened or stat'ed.
+                try:
+                    rel_path = display_entry.relative_to(root).as_posix()
+                except ValueError:
+                    rel_path = display_entry.name
+                if glob and not _match_glob(rel_path, display_entry.name, glob):
                     continue
-                if not _matches_type(file_path.name, type):
+                if not _matches_type(display_entry.name, type):
                     continue
                 # MIT-136: silently skip sensitive files during recursive
                 # grep so one stray key file cannot fail the whole call,
                 # while still preventing contents from reaching the model.
-                if is_sensitive_path(file_path):
+                if is_sensitive_path(display_entry) or is_sensitive_path(file_path):
                     skipped_sensitive += 1
                     continue
-                display_path = self._display_path(file_path, root)
+                display_path = self._display_path(display_entry, root)
 
                 try:
                     file_size = file_path.stat().st_size
