@@ -62,7 +62,11 @@ def message_ack_fields(
     client_message_id: str,
     status: str,
     detail: str | None = None,
+    error: str | None = None,
 ) -> dict[str, Any]:
+    """The ``message.ack`` fields. ``error`` (MIT-2407) is a stable code on
+    some ``rejected`` acks, such as a refused first-message model choice;
+    ``detail`` then holds its sentence. Absent on every other ack."""
     fields: dict[str, Any] = {
         "chat_id": chat_id,
         "client_message_id": client_message_id,
@@ -70,6 +74,8 @@ def message_ack_fields(
     }
     if detail:
         fields["detail"] = detail
+    if error:
+        fields["error"] = error
     return fields
 
 

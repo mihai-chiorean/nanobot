@@ -10,11 +10,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from nanobot.bus.events import InboundMessage
+from nanobot.bus.events import INBOUND_META_FIRST_MESSAGE_CHAT_MODEL, InboundMessage
 from nanobot.utils.helpers import ensure_dir
 from nanobot.webui.metadata import WEBUI_TURN_METADATA_KEY
 
 _MAX_PROCESSED_RECEIPTS = 4_096
+_FINGERPRINT_EXCLUDED_METADATA = frozenset(
+    {"remote", WEBUI_TURN_METADATA_KEY, INBOUND_META_FIRST_MESSAGE_CHAT_MODEL}
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,10 @@ class ChatInboxStore:
         client_message_id: str,
     ) -> tuple[str, ChatInboxRecord]:
         return await asyncio.to_thread(self._accept, message, client_message_id)
+
+    async def has_receipt(self, chat_id: str, client_message_id: str) -> bool:
+        """Whether a receipt for this id exists, in any state (MIT-2407)."""
+        return await asyncio.to_thread(self._has_receipt, chat_id, client_message_id)
 
     async def mark_enqueued(self, chat_id: str, client_message_id: str) -> None:
         await self.claim_for_enqueue(chat_id, client_message_id)
@@ -186,11 +193,14 @@ class ChatInboxStore:
         # is minted per dispatch since MIT-1840 when the client sent none, so a
         # legitimate resend would otherwise hash differently and be rejected as
         # a conflict. The id itself is still stored verbatim in metadata_json.
+        # MIT-2407: a first message's model choice is carried only while the
+        # chat has no session, so a resend after that lacks it; it is not
+        # part of what the user sent twice.
         fingerprint_metadata_json = json.dumps(
             {
                 key: value
                 for key, value in message.metadata.items()
-                if key not in {"remote", WEBUI_TURN_METADATA_KEY}
+                if key not in _FINGERPRINT_EXCLUDED_METADATA
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -238,6 +248,17 @@ class ChatInboxStore:
         if record.payload_sha256 != payload_sha256:
             return "conflict", record
         return ("inserted" if cursor.rowcount == 1 else "existing"), record
+
+    def _has_receipt(self, chat_id: str, client_message_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM chat_inbox
+                WHERE chat_id = ? AND client_message_id = ?
+                """,
+                (chat_id, client_message_id),
+            ).fetchone()
+        return row is not None
 
     def _claim_for_enqueue(self, chat_id: str, client_message_id: str) -> bool:
         now = time.time_ns()

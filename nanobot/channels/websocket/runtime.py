@@ -704,6 +704,7 @@ class WebSocketChannel(BaseChannel):
         client_message_id: str,
         status: str,
         detail: str | None = None,
+        error: str | None = None,
     ) -> None:
         await self._send_event(
             connection,
@@ -713,6 +714,7 @@ class WebSocketChannel(BaseChannel):
                 client_message_id=client_message_id,
                 status=status,
                 detail=detail,
+                error=error,
             ),
         )
 

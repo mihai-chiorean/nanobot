@@ -8,7 +8,12 @@ from typing import Any, cast
 
 from loguru import logger
 
-from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage, OutboundMessage
+from nanobot.bus.events import (
+    INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
+    INBOUND_META_INBOX_REDELIVERY,
+    InboundMessage,
+    OutboundMessage,
+)
 from nanobot.bus.queue import MessageBus
 from nanobot.pairing import (
     PAIRING_CODE_META_KEY,
@@ -370,9 +375,14 @@ class BaseChannel(ABC):
             return None
 
         meta = metadata or {}
-        if INBOUND_META_INBOX_REDELIVERY in meta:
-            # Minted only by the start-up inbox sweep, never by a client.
-            meta = {k: v for k, v in meta.items() if k != INBOUND_META_INBOX_REDELIVERY}
+        if INBOUND_META_INBOX_REDELIVERY in meta or INBOUND_META_FIRST_MESSAGE_CHAT_MODEL in meta:
+            # Minted only by the start-up inbox sweep and the WebSocket
+            # channel's first-message check (MIT-2407), never by a client.
+            meta = {
+                k: v
+                for k, v in meta.items()
+                if k not in {INBOUND_META_INBOX_REDELIVERY, INBOUND_META_FIRST_MESSAGE_CHAT_MODEL}
+            }
         if self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
 

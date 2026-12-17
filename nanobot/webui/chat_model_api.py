@@ -127,6 +127,16 @@ def parse_set_body(body: object) -> tuple[str, object, object]:
     chat_id = data.get("chat_id")
     if not isinstance(chat_id, str) or not chat_id:
         raise ChatModelError(400, "invalid_request", "chat_id is required.")
+    model, thinking = parse_choice(data)
+    return chat_id, model, thinking
+
+
+def parse_choice(data: Mapping[str, Any]) -> tuple[object, object]:
+    """The ``model`` and ``thinking`` keys of a choice (``_UNSET`` if absent).
+
+    Shared by the POST body and a first message's ``chat_model`` object
+    (``nanobot.webui.first_message_model``), so both read keys the same way.
+    """
     model: object = _UNSET
     if "model" in data:
         model = None if data["model"] is None else _model_id(data["model"])
@@ -135,7 +145,7 @@ def parse_set_body(body: object) -> tuple[str, object, object]:
         thinking = data["thinking"]
         if thinking is not None and not isinstance(thinking, bool):
             raise ChatModelError(400, "invalid_request", "thinking must be true, false or null.")
-    return chat_id, model, thinking
+    return model, thinking
 
 
 def apply_choice(
