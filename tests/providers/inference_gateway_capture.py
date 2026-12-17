@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -107,11 +107,22 @@ class ResponsePlan:
     json_body: Any = None
 
 
+#: Builds a custom answer for one request: given the URL and the decoded JSON
+#: body, return ``(content_type, content)``, or ``None`` for the default answer.
+Responder = Callable[[str, dict[str, Any]], "tuple[str, bytes] | None"]
+
+
 @contextmanager
 def capture_requests(
     plan: ResponsePlan | None = None,
+    *,
+    respond: Responder | None = None,
 ) -> Iterator[list[Captured]]:
-    """Record every request and answer it from ``plan`` (default: a 200)."""
+    """Record every request and answer it from ``plan`` (default: a 200).
+
+    ``respond`` lets a caller answer wire formats other than Chat Completions
+    (for example a Responses API event stream).
+    """
     captured: list[Captured] = []
     answer = plan or ResponsePlan()
 
@@ -129,6 +140,16 @@ def capture_requests(
                 body=body,
             )
         )
+        if respond is not None:
+            custom = respond(str(request.url), json.loads(body or b"{}"))
+            if custom is not None:
+                content_type, content = custom
+                return http.Response(
+                    200,
+                    headers={"content-type": content_type, **answer.headers},
+                    content=content,
+                    request=request,
+                )
         if answer.status != 200:
             return http.Response(
                 answer.status,
