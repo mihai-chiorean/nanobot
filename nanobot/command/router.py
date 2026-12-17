@@ -13,6 +13,7 @@ from nanobot.bus.events import OutboundMessage
 
 if TYPE_CHECKING:
     from nanobot.agent.loop import AgentLoop
+    from nanobot.agent.turn_authority import TurnAuthority
     from nanobot.bus.events import InboundMessage
     from nanobot.session.manager import Session
     from nanobot.utils.llm_runtime import LLMRuntime
@@ -46,6 +47,13 @@ def normalize_command_text(text: str) -> str:
 DIRECT_TURN: ContextVar[bool] = ContextVar("nanobot_direct_turn", default=False)
 
 
+def _unrestricted() -> TurnAuthority:
+    # Imported here: ``nanobot.agent`` imports this module while it loads.
+    from nanobot.agent.turn_authority import UNRESTRICTED
+
+    return UNRESTRICTED
+
+
 @dataclass
 class CommandContext:
     """Everything a command handler needs to produce a response."""
@@ -59,6 +67,9 @@ class CommandContext:
     runtime: LLMRuntime | None = None
     is_user_turn: bool = False
     turn_scopes: list[AbstractContextManager[Any]] = field(default_factory=list)
+    # MIT-1827: the authority admission resolved for this message, or
+    # ``DENY_ALL`` when admission refused it (the command still runs).
+    authority: TurnAuthority = field(default_factory=lambda: _unrestricted())
 
 
 class CommandRouter:

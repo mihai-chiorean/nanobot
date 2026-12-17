@@ -51,6 +51,9 @@ async def test_user_shell_uses_exec_tool_with_workspace_scope(tmp_path: Path) ->
     scope = SimpleNamespace(project_path=tmp_path)
     loop = MagicMock()
     loop.tools.get.return_value = tool
+    # MIT-1827: the registry's authority check runs first; an unrestricted
+    # context (none bound here) is never denied.
+    loop.tools.authority_denial.return_value = None
     loop.sessions.get_or_create.return_value = session
     loop.workspace_scopes.for_turn.return_value = scope
     ctx = _context(loop, trusted=True)

@@ -558,6 +558,11 @@ class TestEphemeralDirect:
                 context_window_tokens=32_000,
                 memory_index_enabled=False,
             )
+        # MIT-1827: this session manager is a MagicMock, so the session it
+        # hands out has a MagicMock for ``metadata``; admission would read that
+        # mock as a malformed stored authority and refuse. Real sessions always
+        # carry a dict. Give the mock one, as an ordinary unrestricted session.
+        loop.sessions.get_or_create.return_value.metadata = {}
 
         return loop, store
 
@@ -848,6 +853,8 @@ class TestEphemeralHooks:
                 hooks=[spy],
                 memory_index_enabled=False,
             )
+        # MIT-1827: see ``_make_loop`` above.
+        loop.sessions.get_or_create.return_value.metadata = {}
 
         return loop, spy
 

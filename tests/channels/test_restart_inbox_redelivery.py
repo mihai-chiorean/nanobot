@@ -1597,3 +1597,166 @@ async def test_receipts_stay_private_while_a_turn_is_in_flight(tmp_path: Path) -
             _assert_private(item)
     finally:
         await _reap(old)
+
+
+# -- MIT-1827 step 3: admission sits after the held-redelivery drop -------------
+
+TURN_AUTHORITY_KEY = "turn_authority"
+REFUSED_SKILL_AUTHORITY = {
+    "v": 1,
+    "skill": "removed-skill",
+    "tools": None,
+    "read_only": False,
+    "origin_task_id": None,
+}
+
+
+def _bind_to_a_removed_skill(process: _Process) -> None:
+    """A session whose stored authority names a skill that no longer exists."""
+    session = process.sessions.get_or_create(SESSION_KEY)
+    session.metadata[TURN_AUTHORITY_KEY] = dict(REFUSED_SKILL_AUTHORITY)
+    process.sessions.save(session, fsync=True)
+
+
+def _stored_authority(process: _Process) -> Any:
+    record = process.sessions.read_session_metadata(SESSION_KEY)
+    assert record is not None
+    return record["metadata"].get(TURN_AUTHORITY_KEY)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_turn_is_delivered_then_its_receipt_closes(tmp_path: Path) -> None:
+    model = _Model([])
+    process = _Process(tmp_path, model, _Connector())
+    _bind_to_a_removed_skill(process)
+    rows_before = process.session_rows()
+    process.start_loop()
+    try:
+        assert await process.send("check fares", "cm-a") == "accepted"
+        await process.settle()
+        assert model.requests == []
+        assert [t for t in process.outbound_texts() if "could not be confirmed" in t]
+        assert process.session_rows() == rows_before
+        assert await _open_receipts(process) == []
+    finally:
+        await process.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_crash_between_refusal_and_receipt_close_refuses_once_more_then_closes(
+    tmp_path: Path,
+) -> None:
+    first = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(first)
+    first.start_loop()
+    assert await first.send("check fares", "cm-a") == "accepted"
+    await first.settle()
+    assert [t for t in first.outbound_texts() if "could not be confirmed" in t]
+    rows_before = first.session_rows()
+    await first.stop()
+    # The process died after delivering the refusal, before the close landed.
+    _reopen_receipt(tmp_path, "cm-a")
+
+    model = _Model([])
+    restarted = _Process(tmp_path, model, _Connector())
+    try:
+        await restarted.start_up()
+        await restarted.settle()
+        assert model.requests == []
+        refusals = [t for t in restarted.outbound_texts() if "could not be confirmed" in t]
+        assert len(refusals) == 1
+        assert restarted.session_rows() == rows_before
+        assert _stored_authority(restarted) == REFUSED_SKILL_AUTHORITY
+        assert await _open_receipts(restarted) == []
+    finally:
+        await restarted.stop()
+
+    # A third start finds nothing to redeliver.
+    again = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await again.start_up()
+        await again.settle()
+        assert again.outbound_texts() == []
+    finally:
+        await again.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_held_redelivery_is_dropped_before_admission(tmp_path: Path) -> None:
+    """A redelivery the session already finished never mints, changes or refuses."""
+    process = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(process)
+    session = process.sessions.get_or_create(SESSION_KEY)
+    session.metadata[FINISHED_RECEIPTS_KEY] = [{"chat_id": CHAT_ID, "client_message_id": "cm-a"}]
+    process.sessions.save(session, fsync=True)
+    message = InboundMessage(
+        channel="websocket",
+        sender_id="owner",
+        chat_id=CHAT_ID,
+        content="check fares",
+        metadata={
+            "webui": True,
+            "client_message_id": "cm-a",
+            INBOX_REDELIVERY_META: True,
+            "turn_grant": {"skill": "other-skill"},
+        },
+    )
+    process.start_loop()
+    try:
+        await process.bus.publish_inbound(message)
+        await process.settle()
+        assert process.outbound_texts() == []
+        assert _stored_authority(process) == REFUSED_SKILL_AUTHORITY
+    finally:
+        await process.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_stored_authority_stays_private(tmp_path: Path) -> None:
+    process = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(process)
+    session = process.sessions.get_or_create(SESSION_KEY)
+    stored = process.sessions.read_session_file(SESSION_KEY)
+    assert stored is not None
+    assert TURN_AUTHORITY_KEY in stored["metadata"]
+    for item in (
+        snapshot_from_session(session).metadata,
+        snapshot_from_session(session, include_runtime_context=True).metadata,
+        snapshot_from_payload(stored).metadata,
+        snapshot_from_payload(stored, include_runtime_context=True).metadata,
+        list_webui_sessions(process.sessions),
+    ):
+        text = json.dumps(item, default=str)
+        assert TURN_AUTHORITY_KEY not in text and "removed-skill" not in text, text
+
+
+@pytest.mark.asyncio
+async def test_a_refused_journaled_follow_up_is_acknowledged_and_not_replayed(
+    tmp_path: Path,
+) -> None:
+    """A journaled follow-up refused after a restart leaves the journal."""
+    seed = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(seed)
+    _journal(seed.sessions, SESSION_KEY, CHAT_ID, "question B", "cm-b")
+    rows_before = seed.session_rows()
+
+    model = _Model([])
+    first = _Process(tmp_path, model, _Connector())
+    try:
+        await first.start_up()
+        await first.settle()
+        assert model.requests == []
+        assert len([t for t in first.outbound_texts() if "could not be confirmed" in t]) == 1
+        assert first.session_rows() == rows_before
+    finally:
+        await first.stop()
+    record = SessionManager(tmp_path).read_session_metadata(SESSION_KEY)
+    assert record is not None and PENDING_FOLLOWUPS_KEY not in record["metadata"]
+
+    second = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await second.start_up()
+        await second.settle()
+        assert second.outbound_texts() == []
+    finally:
+        await second.stop()

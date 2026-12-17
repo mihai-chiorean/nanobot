@@ -115,6 +115,34 @@ def _record_tool_call(
     )
 
 
+def record_denied_call(
+    tools: ToolRegistry,
+    name: str,
+    params: Any,
+    denial: str,
+    started_at: float,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """The one audit row of a call a gate refused before it ran.
+
+    Shared by the model's calls (below) and the user's own ``!`` command
+    (MIT-1827), so both land as the same row: ``refused`` for the policy
+    gates, ``error`` for schema/not-found style rejections.
+    """
+    record = getattr(tools, "record_call", None)
+    if not callable(record):
+        return
+    record(
+        name,
+        params if isinstance(params, dict) else {},
+        "refused" if _is_policy_denial(denial) else "error",
+        (time.monotonic() - started_at) * 1000,
+        error=denial[:200],
+        extra=extra,
+    )
+
+
 def _with_retry_hint(payload: str) -> str:
     """Append the recovery hint exactly once."""
     if payload.endswith(_RETRY_HINT):
@@ -389,13 +417,12 @@ async def _execute_one_tool_call(
         # Ziggy-local (MIT-1849): a call the gates refused still gets its
         # exactly-one audit row — ``refused`` for the policy gates, ``error``
         # for schema/not-found style rejections.
-        _record_tool_call(
+        record_denied_call(
             tools,
-            tool_call,
+            tool_call.name,
             params,
-            "refused" if _is_policy_denial(str(prep_error)) else "error",
+            str(prep_error),
             started_at,
-            error=str(prep_error)[:200],
             extra=_repaired_call_extra(repairs),
         )
         payload = _with_retry_hint(prep_error)

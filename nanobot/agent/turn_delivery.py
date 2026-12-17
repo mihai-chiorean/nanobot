@@ -62,11 +62,20 @@ def _bind_events(
     return EventSink(publish, accepts)
 
 
+#: The stop reason of a turn admission refused (MIT-1827): no model request,
+#: the refusal sentence as its reply, a failed Work row.
+AUTHORITY_REFUSED_STOP_REASON = "authority_refused"
+
+
 def _turn_outcome(stop_reason: object) -> tuple[str, str | None]:
     if stop_reason == "error":
         return "failed", "model"
     if stop_reason == "tool_error":
         return "failed", "tool"
+    if stop_reason == AUTHORITY_REFUSED_STOP_REASON:
+        # MIT-1827: admission refused the turn. Unlike "error", its reply (the
+        # refusal sentence) is still published, so a WebSocket user sees it.
+        return "failed", "authority"
     return "completed", None
 
 

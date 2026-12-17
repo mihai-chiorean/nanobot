@@ -33,6 +33,7 @@ from nanobot.agent.tools.room_policy import (
 from nanobot.utils.sensitive import redact_if_sensitive
 
 if TYPE_CHECKING:
+    from nanobot.agent.turn_authority import TurnAuthority
     from nanobot.runtime_context import RuntimeContextProvider
 
 
@@ -290,6 +291,23 @@ class ToolRegistry:
         tool, params, error, _repairs = self.prepare_call_ex(name, params)
         return tool, params, error
 
+    def _authority_denial(self, authority: TurnAuthority, tool: Tool) -> str | None:
+        return authority.denial(tool.name, bool(tool.read_only), self._original_name(tool.name))
+
+    def authority_denial(self, name: str) -> str | None:
+        """The bound turn authority's refusal for running *name*, or ``None``.
+
+        MIT-1827: the check a model call gets in :meth:`prepare_call`, for a
+        caller that runs a registered tool itself (the user's ``!`` command).
+        """
+        ctx = current_request_context()
+        if ctx is None or not ctx.authority.restricts_registry:
+            return None
+        tool = self.get(name)
+        if tool is None:
+            return ctx.authority.denial(name, False)
+        return self._authority_denial(ctx.authority, tool)
+
     def prepare_call_ex(
         self,
         name: str,
@@ -339,11 +357,7 @@ class ToolRegistry:
         # Guarded so a turn without registry restrictions reads neither
         # tool.read_only nor the MCP original name.
         if ctx is not None and ctx.authority.restricts_registry:
-            denial = ctx.authority.denial(
-                tool.name,
-                bool(tool.read_only),
-                self._original_name(tool.name),
-            )
+            denial = self._authority_denial(ctx.authority, tool)
             if denial is not None:
                 return tool, params, ToolResult.error(denial), repairs
         # Compatibility for external tools that still implement the legacy

@@ -1,6 +1,6 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: steps 0–2 built (golden requests; the value; registry enforcement). Base branch `ziggy-main`. Replaces
+Status: steps 0–3 built (golden requests; the value; registry enforcement; admission). Base branch `ziggy-main`. Replaces
 the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
@@ -246,3 +246,66 @@ Also settled while building steps 1 and 2:
   five places build a `RequestContext` (the turn, the queued-join drain, user shell commands, the runner's
   default and subagents), and existing tests build it directly with the key. It only narrows (it intersects with
   any explicit authority). Step 3 removes it when admission sets `authority` explicitly.
+
+Settled while building step 3 (admission):
+
+- **Order.** `_admit_turn_authority` runs in `_restore_turn` right after the session is loaded. The MIT-2406
+  held-redelivery drop runs earlier, in `run()` and at the top of `_dispatch_one`, so a redelivery the session
+  already holds never reaches admission: it mints, changes and refuses nothing.
+- **The legacy `read_only` key.** The Work hub and the scheduled Work runner still send `read_only` in message
+  metadata (step 9 turns them into grants). Clients can no longer set it (below), so admission treats it as a
+  trusted grant with `read_only=True` and stores it. A read-only Work session therefore stays read-only for every
+  later message in it, which closes the §9 hole.
+- **Client input.** `turn_grant`, `turn_authority` and `read_only` are dropped at every client-facing channel entry
+  point, where `_inbox_redelivery` already was: `BaseChannel._prepare_message` (every channel, WebSocket included)
+  and Signal's own `_handle_message`, which skips it.
+- **Storage.** The stored form is written only when the admitted value differs from it, with
+  `update_session_metadata(..., fsync=True)`, or a full fsynced save when the session has no file yet. The file is
+  written first and the session object changed after, so a failed write leaves nothing a later turn would take for
+  already stored. An ephemeral turn keeps its authority on the turn only, never on the session object, so no save
+  can write it. An unrestricted session never reaches the write: no key, no extra save, no fsync.
+- **Other writers.** In one gateway process there is one `SessionManager` (built in `gateway_runtime`, passed to
+  the loop, the channels, the WebUI turn coordinator and recovery), and the loop's `_store_turn_authority` is the
+  only writer of the key. Two cases can still hold a copy that is behind the file: another process on the same
+  sessions directory (the CLI, the API server, the SDK) and an older object of this process kept by a background
+  task after `invalidate` (for example `/new`). Each session object records the file it last read or wrote (inode,
+  mtime, size). Admission compares it with one `stat`; only when it differs is the metadata record read, under the
+  session-file lock, and the narrower value kept. Every full save does the same merge under the lock, so a save
+  never drops or widens a stored authority (two different skills become a value that refuses).
+- **Damaged metadata.** A session file whose outer `metadata` is not an object loads (in load, repair, the metadata
+  reads, metadata updates and `Session` itself) with a turn authority that refuses, instead of as empty: the record
+  may have held a restriction. Every later write keeps it; the user starts a new chat.
+- **Privacy.** The stored authority is runtime enforcement state: `public_session_metadata` drops it, so SDK
+  snapshots and the session list never show it.
+- **Refusal.** A refusal is held on the turn (`DENY_ALL` on `ctx.authority`, the error in
+  `ctx.authority_refusal`), so the safe controls still dispatch: `/help`, `/stop`, `/status` and `/restart`, none of
+  which sends a model request or runs a tool. Every other command (`/new`, `/compact`, `!cmd`, ...) gets the
+  refusal, on the turn path and beside a running turn. In a WebUI chat in its own session the way out is a new
+  chat, and the refusal sentence says so. Elsewhere (a direct message on a chat network reaches the same session
+  key every time; unified routing shares one key) there is no new chat: the sentence says the conversation stays
+  blocked until the person who runs the assistant resets it.
+  `/new` does not unbind: it keeps the session's binding, so it cannot escape a restriction that is still valid (a
+  skill that is only unreadable for a moment refuses too). A skill file that cannot be read or decoded refuses like a
+  missing skill. `_build_turn` raises it before anything else. The turn then
+  ends with stop reason `authority_refused`: the refusal sentence is its reply (published on WebSocket too, unlike
+  `error`; turn outcome `failed`, failure kind `authority`), the work stage marks the Work row failed (the
+  scheduled runner reads that back and raises `CronRunFailedError`), and nothing is added to history. The caller
+  closes the message's inbox receipt as for any completed turn. A crash between delivering the refusal and closing
+  the receipt redelivers the message once, which is refused again with no side effect and then closed. A refused
+  journaled follow-up is also taken out of the journal (durably, before the receipt closes), since no history row
+  will ever acknowledge it.
+- **Operator recovery for a fixed-key session: open follow-up.** No host command deletes or resets one session by
+  key today. `nanobot sessions` has only `restore-workspace` and `backfill-transcripts`; the WebUI delete route
+  takes WebUI chats only; `SessionManager.delete_session` is reachable from the SDK (`sessions.delete`), but an SDK
+  script is a second process, and the running gateway's cached copy of the session would write the file back. The
+  gap: a `nanobot sessions delete <key>` (or reset) that the running gateway honours (or that requires it stopped),
+  after which the same key is admitted again as a new session. Not built in this step.
+- **User shell commands.** The session's authority limits everything that runs in it. `!cmd` runs `exec` only after
+  the registry's authority check, with the same denial sentence and audit row as a call the model makes; a refused
+  session refuses it.
+- **The bridge is gone.** `RequestContext.__post_init__` no longer reads the `read_only` key; `read_only` reaches a
+  context only through the admitted authority.
+- **First-message model choice (MIT-2407).** Admission runs before the choice is applied; a refused turn strips the
+  choice and stores none.
+- **Left to later steps.** A refused recovery Continue returns to `awaiting_user` with its receipts (step 5). Under
+  unified routing the authority belongs to the shared session key, so it applies to every channel routed there.

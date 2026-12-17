@@ -38,6 +38,7 @@ from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.execution import execute_tool_calls
 from nanobot.agent.tools.registry import ToolRegistry
+from nanobot.agent.turn_authority import TurnAuthority
 from nanobot.bus.events import INBOUND_META_ROOM_SCOPE, InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
@@ -176,7 +177,8 @@ async def test_read_only_turn_denial_writes_one_refused_row(tmp_path: Path) -> N
     write_tool = _ScriptedTool("write_note", result="written", read_only=False)
     tools.register(write_tool)
 
-    with request_context(_turn_ctx(metadata={"read_only": True})):
+    # MIT-1827 step 3: read_only reaches the registry only on the admitted authority.
+    with request_context(_turn_ctx(authority=TurnAuthority(read_only=True))):
         _results, events, _fatal = await _execute(tools, "write_note")
 
     assert write_tool.calls == [], "denied tool must not execute"

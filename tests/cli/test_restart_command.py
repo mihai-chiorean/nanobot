@@ -40,6 +40,11 @@ def _make_loop():
             workspace=workspace,
             memory_index_enabled=False,
         )
+    # MIT-1827: admission reads the session's metadata. The mocked manager's
+    # session has a MagicMock there, which reads as a malformed stored
+    # authority (a refused session runs only /help, /stop, /status and
+    # /restart). Real sessions always carry a dict.
+    loop.sessions.get_or_create.return_value.metadata = {}
     return loop, bus
 
 
@@ -359,6 +364,7 @@ class TestRestartCommand:
     async def test_history_shows_recent_messages(self):
         loop, _bus = _make_loop()
         session = MagicMock()
+        session.metadata = {}  # MIT-1827: see _make_loop
         session.get_history.return_value = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there!"},
@@ -381,6 +387,7 @@ class TestRestartCommand:
     async def test_history_respects_count_argument(self):
         loop, _bus = _make_loop()
         session = MagicMock()
+        session.metadata = {}  # MIT-1827: see _make_loop
         session.get_history.return_value = [
             {"role": "user", "content": f"message {i}"} for i in range(20)
         ]
@@ -398,6 +405,7 @@ class TestRestartCommand:
     async def test_history_clamps_count_and_extracts_text_blocks(self):
         loop, _bus = _make_loop()
         session = MagicMock()
+        session.metadata = {}  # MIT-1827: see _make_loop
         session.get_history.return_value = [
             {
                 "role": "user",
@@ -433,6 +441,7 @@ class TestRestartCommand:
     async def test_history_empty_session(self):
         loop, _bus = _make_loop()
         session = MagicMock()
+        session.metadata = {}  # MIT-1827: see _make_loop
         session.get_history.return_value = []
         loop.sessions.get_or_create.return_value = session
 
