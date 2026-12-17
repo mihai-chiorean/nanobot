@@ -15,6 +15,11 @@ from nanobot.utils.helpers import ensure_dir
 from nanobot.webui.metadata import WEBUI_TURN_METADATA_KEY
 
 _MAX_PROCESSED_RECEIPTS = 4_096
+# ``nanobot.webui.first_message_model.FIRST_MESSAGE_CHAT_MODEL_META``.
+_FIRST_MESSAGE_CHAT_MODEL_META = "_ziggy_first_message_chat_model"
+_FINGERPRINT_EXCLUDED_METADATA = frozenset(
+    {"remote", WEBUI_TURN_METADATA_KEY, _FIRST_MESSAGE_CHAT_MODEL_META}
+)
 
 
 @dataclass(frozen=True)
@@ -186,11 +191,14 @@ class ChatInboxStore:
         # is minted per dispatch since MIT-1840 when the client sent none, so a
         # legitimate resend would otherwise hash differently and be rejected as
         # a conflict. The id itself is still stored verbatim in metadata_json.
+        # MIT-2407: a first message's model choice is carried only while the
+        # chat has no session, so a resend after that lacks it; it is not
+        # part of what the user sent twice.
         fingerprint_metadata_json = json.dumps(
             {
                 key: value
                 for key, value in message.metadata.items()
-                if key not in {"remote", WEBUI_TURN_METADATA_KEY}
+                if key not in _FINGERPRINT_EXCLUDED_METADATA
             },
             ensure_ascii=False,
             separators=(",", ":"),

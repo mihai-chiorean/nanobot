@@ -51,6 +51,10 @@ from nanobot.session.webui_turns import (
     mark_websocket_turn_transcript_persistence_failed,
     websocket_turn_transcript_persistence_failed,
 )
+from nanobot.webui.first_message_model import (
+    apply_first_message_choice,
+    pop_first_message_choice,
+)
 from nanobot.webui.gateway_services import GatewayServices
 from nanobot.webui.http_utils import (
     issue_route_secret_matches as _issue_route_secret_matches,
@@ -76,7 +80,7 @@ from nanobot.webui.outbound_wire import (
     encode_turn_model_updated,
     project_tool_events,
 )
-from nanobot.webui.session_identity import is_valid_webui_chat_id
+from nanobot.webui.session_identity import is_valid_webui_chat_id, webui_session_key
 from nanobot.webui.transcript import WEBUI_TRANSCRIPT_INCOMPLETE_KEY
 from nanobot.webui.websocket_logging import websockets_server_logger
 
@@ -658,6 +662,7 @@ class WebSocketChannel(BaseChannel):
                     continue
             record.message.metadata[INBOUND_META_INBOX_REDELIVERY] = True
             try:
+                self._apply_redelivered_first_choice(record.message)
                 await self.bus.publish_inbound(record.message)
             except Exception:
                 await inbox.release_enqueue_claim(
@@ -668,6 +673,20 @@ class WebSocketChannel(BaseChannel):
             recovered += 1
         if recovered:
             self.logger.info("Recovered {} durable WebSocket message(s)", recovered)
+
+    def _apply_redelivered_first_choice(self, message: InboundMessage) -> None:
+        """Store a redelivered first message's model choice before its turn.
+
+        MIT-2407: the receipt carries a new chat's checked choice; the live
+        path stores it before publishing, but a kill between the receipt and
+        that write leaves it only here. Applying is a no-op once the session
+        holds a choice, so this runs exactly once in effect.
+        """
+        choice = pop_first_message_choice(message.metadata)
+        sessions = self.gateway.session_manager
+        if choice is None or sessions is None or message.session_key_override is not None:
+            return
+        apply_first_message_choice(sessions, webui_session_key(message.chat_id), choice)
 
     async def webui_prepare_message(
         self,
@@ -704,6 +723,7 @@ class WebSocketChannel(BaseChannel):
         client_message_id: str,
         status: str,
         detail: str | None = None,
+        error: str | None = None,
     ) -> None:
         await self._send_event(
             connection,
@@ -713,6 +733,7 @@ class WebSocketChannel(BaseChannel):
                 client_message_id=client_message_id,
                 status=status,
                 detail=detail,
+                error=error,
             ),
         )
 

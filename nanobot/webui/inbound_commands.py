@@ -46,7 +46,16 @@ from nanobot.session.webui_turns import (
     websocket_turn_wall_started_at,
 )
 from nanobot.utils.prompt_templates import render_template
+from nanobot.webui.chat_model_api import ChatModelError
 from nanobot.webui.cli_apps_api import normalize_cli_app_mentions
+from nanobot.webui.first_message_model import (
+    FIRST_MESSAGE_CHAT_MODEL_FIELD,
+    FIRST_MESSAGE_CHAT_MODEL_META,
+    apply_first_message_choice,
+    check_first_message_choice,
+    parse_first_message_choice,
+    pop_first_message_choice,
+)
 from nanobot.webui.forking import handle_webui_fork_chat
 from nanobot.webui.gateway_services import GatewayServices
 from nanobot.webui.mcp_presets_api import normalize_mcp_preset_mentions
@@ -169,6 +178,7 @@ class WebUICommandTransport(Protocol):
         client_message_id: str,
         status: str,
         detail: str | None = None,
+        error: str | None = None,
     ) -> None: ...
 
     async def broadcast_room_event(self, chat_id: str, event: str, **fields: Any) -> None: ...
@@ -715,12 +725,14 @@ class WebUICommandRouter:
                 )
                 return
             message = fields.get("message")
+            error = fields.get("error")
             await self._transport.send_message_ack(
                 connection,
                 chat_id=chat_id if isinstance(chat_id, str) else "",
                 client_message_id=client_message_id,
                 status="rejected",
                 detail=message if isinstance(message, str) and message else detail,
+                error=error if isinstance(error, str) and error else None,
             )
 
         if not is_valid_webui_chat_id(chat_id):
@@ -807,6 +819,20 @@ class WebUICommandRouter:
             )
         except TemporaryChatError as exc:
             await reject(exc.detail)
+            return
+
+        # MIT-2407: a new chat's first message may carry its model choice.
+        # Checked before anything is stored (media, receipt, transcript,
+        # session), so a refused choice leaves nothing behind.
+        try:
+            first_choice = await self._first_message_choice(
+                connection,
+                chat_id,
+                envelope,
+                temporary=temporary_policy is not None,
+            )
+        except ChatModelError as exc:
+            await reject(exc.code, message=exc.message, error=exc.code)
             return
 
         raw_media = envelope.get("media")
@@ -1000,6 +1026,13 @@ class WebUICommandRouter:
             if prepared is None:
                 await reject("Message was not accepted.")
                 return
+            if first_choice is not None:
+                # Stored with the receipt, so a restart before the first turn
+                # still applies it (``_recover_chat_inbox``).
+                prepared = dataclasses.replace(
+                    prepared,
+                    metadata={**prepared.metadata, FIRST_MESSAGE_CHAT_MODEL_META: first_choice},
+                )
             prepared = await self._claim_client_message(
                 connection,
                 prepared,
@@ -1019,6 +1052,15 @@ class WebUICommandRouter:
 
         accepted = False
         try:
+            if prepared is not None:
+                # The receipt holds it; the published message does not.
+                pop_first_message_choice(prepared.metadata)
+            if first_choice is not None and self.gateway.session_manager is not None:
+                apply_first_message_choice(
+                    self.gateway.session_manager,
+                    webui_session_key(chat_id),
+                    first_choice,
+                )
             # MIT-1622: a worker-originated turn (no ``webui`` flag) carries a
             # ``client_message_id`` for exactly-once delivery; journaling its
             # user message is what lets ``/webui-thread`` serve the turn
@@ -1173,6 +1215,39 @@ class WebUICommandRouter:
                                      "partial": partial}]}
                    if partial is not None and record else {}),
             )
+
+    async def _first_message_choice(
+        self,
+        connection: ServerConnection,
+        chat_id: str,
+        envelope: dict[str, Any],
+        *,
+        temporary: bool,
+    ) -> dict[str, Any] | None:
+        """A new chat's checked model choice (MIT-2407), or None to store nothing.
+
+        See ``nanobot.webui.first_message_model``. The field is ignored in a
+        shared room, in a temporary chat and when the chat's session already
+        exists (then even a malformed one is ignored); otherwise a malformed
+        or refused choice raises ``ChatModelError``.
+        """
+        raw = envelope.get(FIRST_MESSAGE_CHAT_MODEL_FIELD)
+        sessions = self.gateway.session_manager
+        if raw is None or temporary or sessions is None:
+            return None
+        if self._transport.room_turn_metadata(connection, chat_id):
+            return None
+        if sessions.read_session_metadata(webui_session_key(chat_id)) is not None:
+            return None
+        parsed = parse_first_message_choice(raw)
+        if parsed is None:
+            return None
+        model, thinking = parsed
+        return await check_first_message_choice(
+            model,
+            thinking,
+            self._http_router.gateway_models,
+        )
 
     async def _claim_client_message(
         self,
