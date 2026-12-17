@@ -4140,8 +4140,8 @@ class AgentLoop:
         names the receipt explicitly:
 
         * ``open`` (the session still owes it; the receipt stays open): the
-          pending-turn record, an unresolved recovery record, or a journaled
-          follow-up other than this message's own journal copy;
+          pending-turn record of a turn running now, an unresolved recovery
+          record, or a journaled follow-up (see ``receipt_holder``);
         * ``terminal`` (finished; the receipt is closed once durable): a
           resolved recovery record, or the bounded list of receipts whose
           turns completed normally.
@@ -4164,11 +4164,7 @@ class AgentLoop:
             return None
         if session is None:
             return None
-        return receipt_holder(
-            session,
-            receipt,
-            own_followup_id=msg.metadata.get(PENDING_FOLLOWUP_ID_KEY),
-        )
+        return receipt_holder(session, receipt)
 
     async def _drop_held_redelivery(self, msg: InboundMessage) -> bool:
         """Drop a start-up redelivery the session already holds (MIT-2406).

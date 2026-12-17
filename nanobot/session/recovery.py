@@ -151,25 +151,29 @@ def remember_finished_receipts(
     metadata[FINISHED_RECEIPTS_KEY] = finished[-FINISHED_RECEIPTS_LIMIT:]
 
 
-def receipt_holder(
-    session: Session,
-    receipt: Mapping[str, str],
-    *,
-    own_followup_id: object = None,
-) -> str | None:
+def receipt_holder(session: Session, receipt: Mapping[str, str]) -> str | None:
     """Whether the session holds an inbox receipt: ``open``, ``terminal`` or ``None``.
 
-    MIT-2406. ``open``: the session still owes the message (the pending-turn
-    record, an unresolved recovery record, or a journaled follow-up other
-    than ``own_followup_id``). ``terminal``: it is finished (a resolved
-    recovery record, or the bounded list of normally completed turns).
-    A stored user row alone is never a holder.
+    MIT-2406, for start-up inbox redeliveries only (live messages and journal
+    replays are never checked, so a journal entry is never the message's own
+    copy). ``open``, the session still owes the message:
+
+    * a journaled follow-up: the recovery scan republishes it;
+    * the pending-turn record: the turn is running in this process. The
+      scan turns every pending WebSocket turn left by the previous process
+      into a recovery record before the sweep runs, but it also republishes
+      journaled follow-ups, and the agent loop runs concurrently with the
+      channel start-up that sweeps the inbox. A replayed follow-up can
+      therefore persist its row (acknowledging its journal entry and
+      recording its receipt here) before the sweep republishes the same
+      message. That turn owns the receipt and closes it when it finishes;
+    * an unresolved recovery record: the user's Continue or Dismiss.
+
+    ``terminal``: a resolved recovery record, or the bounded list of turns
+    that answered the user. A stored user row alone is never a holder.
     """
     for followup in pending_followups(session):
-        if (
-            inbound_receipt(followup) == receipt
-            and followup.metadata.get(PENDING_FOLLOWUP_ID_KEY) != own_followup_id
-        ):
+        if inbound_receipt(followup) == receipt:
             return "open"
     metadata = session.metadata
     if metadata.get(PENDING_USER_TURN_KEY) is True and receipt in receipts_from(

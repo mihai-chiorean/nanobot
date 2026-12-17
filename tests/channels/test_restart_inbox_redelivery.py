@@ -47,6 +47,7 @@ from nanobot.session.recovery import (
 from nanobot.session.webui_turns import WebuiTurnCoordinator
 from nanobot.webui.gateway_services import build_gateway_services
 from nanobot.webui.session_access import _visible_messages  # pyright: ignore[reportPrivateUsage]
+from nanobot.webui.session_list_index import list_webui_sessions
 from nanobot.webui.transcript import (
     _session_user_event,  # pyright: ignore[reportPrivateUsage]
     build_webui_thread_response,
@@ -79,6 +80,12 @@ class _Model:
             await asyncio.Event().wait()
         if isinstance(step, Exception):
             raise step
+        if isinstance(step, tuple):
+            # (gate, response): hold the request open until the gate is set.
+            gate, response = step
+            self.holding.set()
+            await gate.wait()
+            return response
         return step
 
     def user_texts(self) -> list[list[str]]:
@@ -1505,3 +1512,88 @@ async def test_failed_completing_save_committed_by_a_later_save_is_not_rerun(
         await _wait_for_receipts(new, [])
     finally:
         await new.stop()
+
+
+# -- a start-up redelivery that meets the turn already running it -------------
+
+
+async def _accept_unpublished(workspace: Path, content: str, client_message_id: str) -> None:
+    """A message the previous process accepted and enqueued (receipt open)."""
+    inbox = ChatInboxStore(workspace)
+    message = InboundMessage(
+        channel="websocket",
+        sender_id="owner",
+        chat_id=CHAT_ID,
+        content=content,
+        metadata={"webui": True, "client_message_id": client_message_id},
+    )
+    disposition, _ = await inbox.accept(message, client_message_id)
+    assert disposition == "inserted"
+    assert await inbox.claim_for_enqueue(CHAT_ID, client_message_id)
+
+
+@pytest.mark.asyncio
+async def test_sweep_copy_of_a_replayed_follow_up_already_running_is_dropped(
+    tmp_path: Path,
+) -> None:
+    """The recovery scan replays journaled B and the agent loop starts it
+    (its row persisted, its journal entry acknowledged, its receipt in the
+    pending-turn record) before the channel's inbox sweep republishes B.
+    The running turn owns B: the swept copy is dropped, B runs once and its
+    receipt closes when that turn ends."""
+    _journal(SessionManager(tmp_path), SESSION_KEY, CHAT_ID, "question B", "cm-b")
+    await _accept_unpublished(tmp_path, "question B", "cm-b")
+
+    gate = asyncio.Event()
+    model = _Model([(gate, LLMResponse(content="Answer B.", finish_reason="stop"))])
+    new = _Process(tmp_path, model, _Connector())
+    try:
+        await new.recovery.scan()
+        new.start_loop()
+        await asyncio.wait_for(model.holding.wait(), timeout=10)
+        metadata = new.sessions.get_or_create(SESSION_KEY).metadata
+        assert PENDING_FOLLOWUPS_KEY not in metadata
+        assert metadata["pending_user_turn_sources"] == [
+            {"chat_id": CHAT_ID, "client_message_id": "cm-b"}
+        ]
+
+        await new.channel._recover_chat_inbox()  # pyright: ignore[reportPrivateUsage]
+        await _wait_for(lambda: new.bus.inbound.qsize() == 0, "the sweep copy to be read")
+        await asyncio.sleep(0.2)
+        queue = new.loop._pending_queues.get(SESSION_KEY)  # pyright: ignore[reportPrivateUsage]
+        assert queue is None or queue.qsize() == 0
+        assert PENDING_FOLLOWUPS_KEY not in new.sessions.get_or_create(SESSION_KEY).metadata
+
+        gate.set()
+        await new.settle()
+        assert model.user_texts() == [["question B"]]
+        assert new.user_rows() == ["question B"]
+        assert await _open_receipts(new) == []
+    finally:
+        gate.set()
+        await new.stop()
+
+
+@pytest.mark.asyncio
+async def test_receipts_stay_private_while_a_turn_is_in_flight(tmp_path: Path) -> None:
+    old = await _kill_with_a_open(tmp_path)
+    try:
+        session = old.sessions.get_cached(SESSION_KEY)
+        assert session is not None
+        # The runtime keeps the receipt in the pending-turn record meanwhile.
+        assert session.metadata["pending_user_turn_sources"] == [
+            {"chat_id": CHAT_ID, "client_message_id": "cm-a"}
+        ]
+        stored = old.sessions.read_session_file(SESSION_KEY)
+        assert stored is not None
+        assert "pending_user_turn_sources" in stored["metadata"]
+        for item in (
+            snapshot_from_session(session).metadata,
+            snapshot_from_session(session, include_runtime_context=True).metadata,
+            snapshot_from_payload(stored).metadata,
+            snapshot_from_payload(stored, include_runtime_context=True).metadata,
+            list_webui_sessions(old.sessions),
+        ):
+            _assert_private(item)
+    finally:
+        await _reap(old)
