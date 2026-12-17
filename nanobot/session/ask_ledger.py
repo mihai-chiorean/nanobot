@@ -35,6 +35,8 @@ from typing import Any, Callable, Mapping, cast
 
 from loguru import logger
 
+from nanobot.session.summary import is_summary_checkpoint
+
 ASK_USER_TOOL_NAME = "ask_user"
 
 # A parked ``ask_user`` is only answerable while it is the live tail of the
@@ -352,7 +354,14 @@ def build_ask_ledger(
     # which is also the one the resume path reads.
     asks: dict[str, dict[str, Any]] = {}
     awaiting: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
-    for message in messages:
+    # Position of each ask, and of each summary checkpoint marker: the first
+    # marker after an ask is the compaction that took it out of the window.
+    positions: dict[int, int] = {}
+    checkpoints: list[tuple[int, Any]] = []
+    for index, message in enumerate(messages):
+        if is_summary_checkpoint(message):
+            checkpoints.append((index, message.get("timestamp")))
+            continue
         role = message.get("role")
         if role == "tool":
             call_id = message.get("tool_call_id")
@@ -377,10 +386,24 @@ def build_ask_ledger(
             }
             asks.pop(call_id, None)
             asks[call_id] = entry
+            positions[id(entry)] = index
             awaiting.setdefault(call_id, []).append((entry, tool_call))
     for pairs in awaiting.values():
         for entry, tool_call in pairs:
             entry["status"] = "open"
+            if not entry["in_window"]:
+                # MIT-2403: record when the question left the window, so the
+                # state can say whether its answer window had ended by then.
+                archived_at = next(
+                    (
+                        _safe_timestamp(stamp)
+                        for marker_index, stamp in checkpoints
+                        if marker_index > positions[id(entry)]
+                    ),
+                    None,
+                )
+                if archived_at is not None:
+                    entry["archived_at"] = _iso(archived_at)
             arguments = _tool_call_arguments(tool_call)
             question = arguments.get("question")
             options = arguments.get("options")
@@ -547,6 +570,51 @@ def _entry_expired(entry: Mapping[str, Any], now: datetime) -> bool:
         return False
 
 
+def _archived_after_expiry(entry: Mapping[str, Any]) -> bool:
+    """Whether *entry* left the window after its own answer window had ended."""
+    archived_at = _safe_timestamp(entry.get("archived_at"))
+    expires_at = _safe_timestamp(entry.get("expires_at"))
+    if archived_at is None or expires_at is None:
+        return False
+    try:
+        return archived_at > expires_at
+    except TypeError:
+        return False
+
+
+def holds_idle_compaction(
+    ledger: Mapping[str, Any] | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Whether idle compaction must leave the session alone for now (MIT-2403).
+
+    True while the session has an open question a reply would answer (the
+    ledger's ``pending_call_id``) that is still inside its own 24-hour answer
+    window. Compaction would move it out of the replay window, after which a
+    reply no longer answers it. ``answer_held`` does not matter: the question
+    is still open and becomes ``waiting`` again once the hold ends. Older
+    parked questions are not the pending call and never hold compaction. A
+    pending question without a usable ``asked_at`` has no end to its window,
+    so it does not hold compaction either (nothing may hold it forever).
+    """
+    if ledger is None:
+        return False
+    try:
+        pending = ledger.get("pending_call_id")
+        if not isinstance(pending, str):
+            return False
+        entries = cast(list[dict[str, Any]], ledger.get("asks") or [])
+        entry = next((e for e in entries if e.get("call_id") == pending), None)
+        if entry is None or _safe_timestamp(entry.get("asked_at")) is None:
+            return False
+        return not _entry_expired(entry, now if now is not None else _utcnow())
+    except Exception as exc:
+        # Derived data: a malformed ledger leaves compaction as it was.
+        logger.warning("Could not read the ask ledger for idle compaction: {}", type(exc).__name__)
+        return False
+
+
 def ask_state(
     ledger: Mapping[str, Any] | None,
     *,
@@ -629,9 +697,12 @@ def _project_ask_state(
             item["state"] = "expired"
             item["reason"] = "age"
         elif not entry.get("in_window"):
-            # Out of the replay window: compaction archived it.
+            # Out of the replay window: compaction archived it, or it had
+            # already expired by age when compaction ran (MIT-2403: idle
+            # compaction waits for a waiting question to be answered or to
+            # expire, so that is how such a question leaves the window).
             item["state"] = "expired"
-            item["reason"] = "archived"
+            item["reason"] = "age" if _archived_after_expiry(entry) else "archived"
         elif pending_mode == "expired":
             item["state"] = "expired"
             item["reason"] = "superseded"

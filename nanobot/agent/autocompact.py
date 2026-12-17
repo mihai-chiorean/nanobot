@@ -11,6 +11,11 @@ from loguru import logger
 
 from nanobot.events import NO_EVENTS, EventSink
 from nanobot.providers.request_context import reset_scheduling_class, set_scheduling_class
+from nanobot.session.ask_ledger import (
+    ask_ledger_for_read,
+    holds_idle_compaction,
+    stored_ask_ledger,
+)
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.summary import (
     SessionSummary,
@@ -65,6 +70,26 @@ class AutoCompact:
             for message in session.messages[session.last_archived:]
         )
 
+    def _question_waiting(self, key: str, metadata_payload: object = None) -> bool:
+        """Whether *key* has an open ``ask_user`` question still inside its window.
+
+        MIT-2403: compacting such a chat would move the question out of the
+        replay window, and a reply would then start a new turn instead of
+        answering it. Reads the stored ask ledger (the cached session's, or the
+        record's first line), never the transcript; only a record written
+        before the ledger existed is computed from its transcript.
+        """
+        payload = metadata_payload if isinstance(metadata_payload, dict) else None
+        try:
+            ledger = stored_ask_ledger(self.sessions.current_ask_ledger(key, payload))
+        except Exception:
+            # The idle scan must not stop the loop; compaction stays as it was.
+            logger.exception("Auto-compact: could not read the ask ledger of {}", key)
+            return False
+        if ledger is None:
+            ledger = ask_ledger_for_read(None, lambda: self.sessions.get_or_create(key))
+        return holds_idle_compaction(ledger)
+
     @classmethod
     def _is_internal_session(cls, key: str) -> bool:
         return key.startswith(cls._INTERNAL_SESSION_PREFIXES)
@@ -84,7 +109,14 @@ class AutoCompact:
             if key in active_session_keys:
                 continue
             updated_at = info.get("updated_at")
-            if self._is_expired(updated_at, now) and self._has_unarchived_messages(key):
+            if not self._is_expired(updated_at, now):
+                continue
+            # MIT-2403: a question the user can still answer keeps the chat
+            # as it is until it is answered or its own answer window ends.
+            # Checked before the transcript is touched; again in _archive.
+            if self._question_waiting(key):
+                continue
+            if self._has_unarchived_messages(key):
                 session = self.sessions.get_or_create(key)
                 # Ziggy-local (MIT-1010): never rewrite a shared room's history.
                 # Compaction replaces turns with a summary, and every guest who
@@ -139,6 +171,12 @@ class AutoCompact:
         payload = self.sessions.read_session_metadata(key)
         metadata = payload.get("metadata") if isinstance(payload, dict) else None
         if isinstance(metadata, dict) and metadata.get("shared_room") is True:
+            self._archiving.discard(key)
+            return
+        # MIT-2403: and a question can be asked between the scan and this
+        # point by a write that does not move the idle clock (turn rows are
+        # appended without touching ``updated_at``).
+        if self._question_waiting(key, payload):
             self._archiving.discard(key)
             return
         try:
