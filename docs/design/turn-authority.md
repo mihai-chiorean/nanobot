@@ -1,6 +1,7 @@
 # Turn authority: per-skill tool allowlist in the nanobot fork (MIT-1827)
 
-Status: design, not built. Base branch `ziggy-main`. Replaces the approach on the MIT-1827 PR branch.
+Status: steps 0–2 built (golden requests; the value; registry enforcement). Base branch `ziggy-main`. Replaces
+the approach on the MIT-1827 PR branch. Amended after step 0: see "Amendments after step 0" at the end.
 
 ## Problem
 
@@ -15,11 +16,11 @@ New module `nanobot/agent/turn_authority.py`. It owns all of the following:
 
 | Name | What it is |
 |---|---|
-| `TurnAuthority` (frozen dataclass) | `tools: frozenset[str] \| None` (None = unrestricted), `read_only: bool`, `skill: str \| None`, `origin_task_id: str \| None` (provenance for logs only, never read for ownership) |
-| `UNRESTRICTED`, `NO_TOOLS` | Singletons. `UNRESTRICTED.is_unrestricted` is true. |
+| `TurnAuthority` (frozen dataclass) | `tools: frozenset[str] \| None` (None = no list), `read_only: bool`, `skill: str \| None`, `origin_task_id: str \| None` (provenance for logs only, never read for ownership, not part of equality), `hosted_denied: bool` (set only by the auxiliary value; never stored) |
+| `UNRESTRICTED`, `HOSTED_DENIED` | Singletons. `UNRESTRICTED.is_unrestricted` is true. `HOSTED_DENIED` removes every provider-hosted or configured tool from the final provider list and keeps the function definitions the call site passes itself; it filters nothing in the registry. |
 | `TurnAuthority.intersect(other)` | The only combining operation. Sets intersect, `read_only` ORs, and different non-null skills refuse. The result is never wider than either input. |
-| `allows(name, tool_is_read_only)`, `filter_definitions(defs)`, `filter_provider_tools(tools)` | Checks used by the enforcement points. Hosted tools match by their `type` (keeps the branch's `hosted_tool_name`). |
-| `for_auxiliary()` | Returns `UNRESTRICTED` for an unrestricted turn and `NO_TOOLS` otherwise. |
+| `allows(name, tool_is_read_only)`, `filter_definitions(defs)`, `filter_provider_tools(tools)` | Checks used by the enforcement points. Hosted tools match by their `type` (keeps the branch's `hosted_tool_name`). In the provider list, hosted tools go on `read_only` and `hosted_denied` (nothing proves a hosted tool side-effect free), and otherwise stay only when the allowlist names their type. Function entries (Chat, Responses and Bedrock `toolSpec` shapes) are checked against the allowlist and `MINTING_TOOLS`; `read_only` was already applied to them by the registry. Names passed as `keep_names` stay (Bedrock's placeholder tool). Unrecognised entries go on a restricted call. |
+| `for_auxiliary()` | Returns `UNRESTRICTED` for an unrestricted turn and `HOSTED_DENIED` otherwise. Used by title, evaluator, structured output and runner finalize; not by consolidation (§4d). |
 | `TurnGrant` | A request to narrow a turn: `{skill, allowed_tools, read_only}` under inbound metadata key `turn_grant`. Only minting sites create one: the Work hub, Work REST create, and the cron work runner. Channel adapters drop a client-supplied `turn_grant`. A grant can only narrow. |
 | `AuthorityRefused` | Raised when the authority cannot be resolved. |
 | `MINTING_TOOLS` | Tools that start turns outside the session: `send_session_message`, `schedule_work`, `cron`, plus Work connector create/schedule tools matched by MCP original name. They are denied on every restricted turn, even when the allowlist names them. |
@@ -80,8 +81,8 @@ and announcements is removed. That copying caused the regression for unscoped ta
 |---|---|---|
 | (a) Tool definitions offered | `ToolRegistry.get_definitions` | `RequestContext.authority`, a typed field rather than metadata parsing |
 | (b) Execution | `ToolRegistry.prepare_call_ex` | `RequestContext.authority`, checked before coercion, with the denial text kept from the branch |
-| (c) Final provider tool list | `LLMProvider._apply_tool_authority(body)`, called as the **last** step of every request builder, after the `extra_body` merge, default hosted tools and hosted-search rewrites (openai_compat chat and Responses paths, xai_grok, codex, bedrock) | Explicit `tool_authority=` keyword on `chat_with_retry` / `chat_stream_with_retry` (FallbackProvider forwards it) |
-| (d) Auxiliary calls: title, consolidation, evaluator, runner finalize, structured output | Each call site | Explicit `tool_authority=ctx.authority.for_auxiliary()`. The title path takes it from `TurnCompleted.context`, captured before the turn's scope resets |
+| (c) Final provider tool list | `LLMProvider._apply_tool_authority(body)`, called as the **last** step of every request builder, after the `extra_body` merge, default hosted tools and hosted-search rewrites (openai_compat chat and Responses paths, xai_grok, codex, bedrock). It filters whatever the final list is: for codex that is the configured `extra_body.tools` when set, since they replace the function tools today. For bedrock it filters `toolConfig.tools` and a `tools` list inside `additionalModelRequestFields` (where `extra_body` lands), and keeps the placeholder tool Bedrock adds when history holds tool calls | Explicit `tool_authority=` keyword on `chat_with_retry` / `chat_stream_with_retry` (FallbackProvider forwards it) |
+| (d) Auxiliary calls | Each call site | Consolidation: the **turn's** authority, because it reuses the turn's prompt prefix for the cache; it sends the same filtered definitions the turn's own calls send. Title, evaluator, structured output and runner finalize: explicit `tool_authority=ctx.authority.for_auxiliary()` (`HOSTED_DENIED` on a restricted turn), which keeps the function definitions the call site passes (the evaluator's own function tool is a structured-output device run by harness code, not a registry tool) and removes every provider-hosted or configured tool. The title path takes it from `TurnCompleted.context`, captured before the turn's scope resets. Suppression happens only in the provider helper of (c): passing `tools=[]` does not suppress hosted tools on any provider path (the step 0 goldens show identical bodies for `None` and `[]`) |
 
 Where a contextvar stays:
 - `RequestContext` is already the per-turn contextvar, and tools call back into the registry (`schedule_work`,
@@ -102,7 +103,7 @@ flag.
 - A session with no `turn_authority` key, a message with no `turn_grant` and no inherited authority give the
   `UNRESTRICTED` singleton. That path calls no loader, writes nothing to the session and takes no new branch.
 - Every enforcement helper starts with `if authority.is_unrestricted: return input` and returns the same object.
-- Auxiliary calls under `UNRESTRICTED` keep today's behaviour, including any provider default hosted tools.
+- Auxiliary calls under `UNRESTRICTED` keep today's behaviour exactly as the goldens record it, including any provider default or configured hosted tools.
 - Proof:
   - **New golden tests, committed to `ziggy-main` before any feature code.** They record the final provider
     request body (openai_compat Chat and Responses with `extra_body.tools` and default tools, and xai) for: a plain
@@ -164,8 +165,8 @@ that check in the PR.
 | 3 | Admission and session persistence | plain message into a scoped Work session is scoped; new loop on the same directory is still scoped; skill deleted → refused and row failed; `/stop` still delivered |
 | 4 | Join barrier | scoped message queued during an unscoped turn runs as its own turn; equal authority still joins |
 | 5 | Recovery and ask-user | `_queue_continuation` turn and a parked-answer turn get the stored authority |
-| 6 | Provider final list | for each provider class: deny-all with `extra_body.tools` and defaults sends no tools; an unwired provider refuses |
-| 7 | Auxiliary calls | title after a scoped turn sends no tools; unscoped title matches the golden |
+| 6 | Provider final list | for each provider class: deny-all with `extra_body.tools` and defaults sends no tools (Bedrock keeps only its placeholder); an unwired provider refuses |
+| 7 | Auxiliary calls | title after a scoped turn sends no hosted or configured tools; consolidation after a scoped turn sends the turn's filtered definitions; unscoped auxiliary calls match the goldens |
 | 8 | Children and minting tools | inline and background child limited; `send_session_message`/`schedule_work` denied when scoped; an unscoped recipient finishing first leaves the sender's task untouched |
 | 9 | Minting sites and MIT-2246 | `work.create` with `allowed_tools`/`read_only` (no skill) is scoped; cron refusal raises `CronRunFailedError` |
 
@@ -189,7 +190,7 @@ Round-three findings mapped to the design:
     `read_only` is message metadata only.
   - Configured `extra_body` hosted tools are not filtered on read-only turns.
   - A subagent's `RequestContext` drops `read_only`. Today that is masked only because `spawn` is not marked
-    read-only.
+    read-only. (Closed in step 2: children inherit the parent's authority.)
   - The join check ignores `read_only`.
 - **Workspace scope does not have them.** Its ceiling is operator configuration, checked by
   `enforce_workspace_scope_ceiling` on every path. It is already stored in the session (`persist_message_scope`),
@@ -202,3 +203,36 @@ Round-three findings mapped to the design:
 1. Should editing a skill to widen its `allowed-tools` reach tasks that are already running? Proposed: no, only new tasks.
 2. Is it acceptable that skill-scoped runs can never message sessions or schedule work, until someone needs that?
 3. Should an interactive `$skill` ever narrow a chat? Proposed: no.
+
+## Amendments after step 0
+
+Step 0's goldens (`tests/providers/test_unrestricted_request_goldens.py`) showed four places where this design and
+the code disagreed. Decisions:
+
+1. **Bedrock.** The provider helper handles Bedrock's shape: `toolConfig.tools` plus `additionalModelRequestFields`
+   (configured `extra_body` is deep-merged there). The placeholder tool Bedrock adds when the history holds tool
+   calls is protocol plumbing the model cannot act with; it stays on restricted turns (`keep_names`). §4c.
+2. **Codex.** Configured `extra_body.tools` replace the function tools today. That stays; the helper filters
+   whatever the final list is. §4c.
+3. **Auxiliary calls.** §4d's single rule is replaced: consolidation takes the turn's authority; title,
+   evaluator, structured output and runner finalize take `HOSTED_DENIED` on restricted turns (renamed from
+   `NO_TOOLS`; it removes hosted and configured provider tools and keeps the call site's own function
+   definitions); unrestricted turns keep every auxiliary call exactly as the goldens record.
+4. **`tools=[]`.** It does not suppress hosted tools on any path, so suppression only ever happens in the
+   provider-side helper (§4c). §4d says so.
+
+Also settled while building steps 1 and 2:
+
+- `origin_task_id` takes no part in equality, so `intersect` is commutative and the step 4 join barrier compares
+  only what limits a turn.
+- An authority that names a skill counts as restricted even without an allowlist, so `MINTING_TOOLS` are denied
+  in skill sessions (§6).
+- `MINTING_TOOLS` are hidden and refused on every restricted turn, including a `read_only` turn whose minting tool
+  declares itself read-only. The Work connector tools matched by MCP original name are `work_schedule_create`
+  and `work_schedule_update`.
+- A turn with an allowlist hears only the allowlist denial for an unknown tool name: no suggestion and no list of
+  the registry.
+- Step 2's bridge from the `read_only` message-metadata key sits in `RequestContext.__post_init__`, not in the loop:
+  five places build a `RequestContext` (the turn, the queued-join drain, user shell commands, the runner's
+  default and subagents), and existing tests build it directly with the key. It only narrows (it intersects with
+  any explicit authority). Step 3 removes it when admission sets `authority` explicitly.
