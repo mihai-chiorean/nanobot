@@ -140,3 +140,98 @@ def test_leak_check_ignores_symlinked_markers(home_isolation, tmp_path) -> None:
     target.write_text(str(ours))
     (sessions / "ns" / ".workspace").symlink_to(target)
     assert home_isolation.attributable_new_entries(sessions, frozenset(), (ours,)) == []
+
+
+# --- review follow-ups -------------------------------------------------------
+
+
+def _tiktoken_cache_dir() -> str:
+    """Where ``tiktoken.load.read_file_cached`` would cache right now."""
+    if "TIKTOKEN_CACHE_DIR" in os.environ:
+        return os.environ["TIKTOKEN_CACHE_DIR"]
+    if "DATA_GYM_CACHE_DIR" in os.environ:
+        return os.environ["DATA_GYM_CACHE_DIR"]
+    return os.path.join(tempfile.gettempdir(), "data-gym-cache")
+
+
+def test_tiktoken_cache_stays_where_it_was_before_the_redirect(home_isolation) -> None:
+    cache_dir = _tiktoken_cache_dir()
+    assert cache_dir == home_isolation.tiktoken_cache_dir
+    assert cache_dir == "" or not _under(Path(cache_dir), home_isolation.temp_root)
+
+
+def test_import_time_constant_list_matches_a_static_scan(home_isolation) -> None:
+    package_root = Path(__file__).resolve().parents[1] / "nanobot"
+    found = home_isolation.scan_import_time_path_constants(package_root)
+    assert found == home_isolation.import_time_path_constants
+
+
+def test_import_time_constants_are_checked(home_isolation, monkeypatch) -> None:
+    server = pytest.importorskip("nanobot.dashboard.server")
+    assert home_isolation.import_time_problems(home_isolation.run_roots) == []
+    real = home_isolation.real_sessions_dirs[0].parent
+    monkeypatch.setattr(server, "_NANOBOT_DIR", real)
+    problems = home_isolation.import_time_problems(home_isolation.run_roots)
+    assert problems == [f"nanobot.dashboard.server._NANOBOT_DIR: {real}"]
+
+
+@pytest.mark.parametrize("how", ["delenv", "clear"])
+def test_home_without_home_env_stays_in_the_temp_home(home_isolation, monkeypatch, how) -> None:
+    if os.name != "posix":
+        pytest.skip("the passwd fallback is POSIX only")
+    if how == "delenv":
+        monkeypatch.delenv("HOME")
+        resolved = _runtime_paths()
+    else:
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {}, clear=True):
+            resolved = _runtime_paths()
+            resolved["expanduser"] = Path(os.path.expanduser("~"))
+            resolved["media"] = paths.get_media_dir()
+    for path in resolved.values():
+        assert _under(path, home_isolation.session_home), path
+
+
+def test_passwd_lookup_is_patched_only_for_the_current_user(home_isolation) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX only")
+    import pwd
+
+    me = pwd.getpwuid(os.getuid())
+    assert me.pw_dir == str(home_isolation.session_home)
+    assert pwd.getpwnam(me.pw_name).pw_dir == str(home_isolation.session_home)
+    if os.getuid() != 0:
+        assert pwd.getpwuid(0).pw_dir != str(home_isolation.session_home)
+
+
+def test_unlistable_sessions_dir_is_reported_not_raised(home_isolation, tmp_path) -> None:
+    if os.name != "posix" or os.getuid() == 0:
+        pytest.skip("needs a non-root POSIX user")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    sessions.chmod(0)
+    try:
+        assert home_isolation.list_entries(sessions) is None
+        assert home_isolation.attributable_new_entries(sessions, None, (tmp_path,)) == []
+    finally:
+        sessions.chmod(0o700)
+
+
+def test_leak_check_skips_symlinked_namespaces(home_isolation, tmp_path) -> None:
+    sessions = tmp_path / "sessions"
+    ours = tmp_path / "run"
+    real_ns = tmp_path / "elsewhere-ns"
+    real_ns.mkdir()
+    (real_ns / ".workspace").write_text(str(ours / "ws"))
+    sessions.mkdir()
+    (sessions / "ns").symlink_to(real_ns, target_is_directory=True)
+    assert home_isolation.attributable_new_entries(sessions, frozenset(), (ours,)) == []
+
+
+def test_leak_keeps_an_interrupted_or_internal_error_status(home_isolation) -> None:
+    status = home_isolation.status_after_leak
+    assert status(pytest.ExitCode.OK) == pytest.ExitCode.TESTS_FAILED
+    assert status(pytest.ExitCode.TESTS_FAILED) == pytest.ExitCode.TESTS_FAILED
+    assert status(pytest.ExitCode.INTERRUPTED) == pytest.ExitCode.INTERRUPTED
+    assert status(pytest.ExitCode.INTERNAL_ERROR) == pytest.ExitCode.INTERNAL_ERROR
