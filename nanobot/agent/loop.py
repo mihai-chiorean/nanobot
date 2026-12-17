@@ -115,8 +115,10 @@ from nanobot.providers.factory import ProviderSnapshot
 from nanobot.providers.gateway_models import find_gateway_models
 from nanobot.providers.request_context import (
     reset_scheduling_class,
+    reset_turn_allowed_tools,
     scheduling_class_for_turn,
     set_scheduling_class,
+    set_turn_allowed_tools,
 )
 from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
@@ -2524,6 +2526,16 @@ class AgentLoop:
         # concurrent interactive turn never sees it) and reset in ``finally``
         # so a finished Work run cannot leave later turns marked background.
         scheduling_token = set_scheduling_class(scheduling_class_for_turn(request_metadata))
+        # MIT-1827 (PR review round two): the turn's ``allowed-tools`` ceiling
+        # rides the same per-turn contextvars so providers can honor it too --
+        # hosted tools are appended provider-side after the registry filter
+        # and never pass ``prepare_call``, so a scoped turn must not be
+        # offered them. ``None`` (unscoped turn) leaves the default in place.
+        from nanobot.agent.tools.allowed_tools import allowed_tools_for_turn
+
+        allowed_tools_token = set_turn_allowed_tools(
+            allowed_tools_for_turn(request_metadata)
+        )
         # Ziggy-local (MIT-1010): report_progress / publish_artifact resolve the
         # task from contextvars. The work_task cron runner binds them around its
         # own process_direct call; a task created over work.create arrives as an
@@ -2651,6 +2663,7 @@ class AgentLoop:
             reset_request_context(request_token)
             reset_file_states(file_state_token)
             reset_scheduling_class(scheduling_token)
+            reset_turn_allowed_tools(allowed_tools_token)
         if session is not None and not ephemeral:
             session.provider_state = result.provider_state
         if result.stop_reason == "max_iterations":

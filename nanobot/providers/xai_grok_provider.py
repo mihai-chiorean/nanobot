@@ -29,6 +29,7 @@ from nanobot.providers.openai_responses import (
     convert_tools,
 )
 from nanobot.providers.registry import ProviderModelSpec, find_by_name
+from nanobot.providers.request_context import current_turn_allowed_tools
 from nanobot.providers.xai_oauth import (
     XAI_CLIENT_VERSION,
     get_xai_oauth_login_status,
@@ -129,6 +130,27 @@ class XAIGrokProvider(LLMProvider):
             if not tools_are_explicit:
                 stage = "model_capabilities"
                 supports_backend_search = await self._supports_backend_search(wire_model)
+            # MIT-1827 (PR review round two): a skill-scoped turn must not be
+            # handed hosted x_search, which runs remotely without the
+            # registry's ``prepare_call`` gate. On a scoped turn the hosted
+            # tool is offered only when the allowlist names it explicitly.
+            turn_allowed_tools = current_turn_allowed_tools()
+            if turn_allowed_tools is not None:
+                from nanobot.agent.tools.allowed_tools import hosted_tool_allowed
+
+                supports_backend_search = hosted_tool_allowed(
+                    "x_search", turn_allowed_tools
+                ) and supports_backend_search
+                configured_hosted_search = configured_hosted_search and bool(
+                    configured_tools
+                ) and all(
+                    hosted_tool_allowed(
+                        cast(dict[object, object], tool).get("type", "x_search"),
+                        turn_allowed_tools,
+                    )
+                    for tool in cast(list[object], configured_tools)
+                    if _is_hosted_x_search_tool(tool)
+                )
             converted_tools = convert_tools(tools or [])
             if isinstance(configured_tools, list):
                 converted_tools.extend(cast(list[dict[str, Any]], configured_tools))
