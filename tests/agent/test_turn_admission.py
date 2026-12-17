@@ -925,3 +925,40 @@ async def test_a_session_with_damaged_metadata_is_refused(tmp_path: Path) -> Non
     await _send(again, "and again")
     assert again_calls == []
     assert len(calls) == 1
+
+
+# -- MIT-2407: the first-message model choice comes after admission ----------------
+
+
+@pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.asyncio
+async def test_a_refused_first_message_stores_no_model_choice(
+    tmp_path: Path, refused: bool
+) -> None:
+    from nanobot.bus.events import INBOUND_META_FIRST_MESSAGE_CHAT_MODEL
+    from nanobot.session.chat_model import CHAT_MODEL_METADATA_KEY
+    from nanobot.webui.session_identity import webui_session_key
+
+    key = webui_session_key(CHAT)
+    loop, calls = _loop(tmp_path)
+    metadata: dict[str, Any] = {
+        INBOUND_META_FIRST_MESSAGE_CHAT_MODEL: {"model": "fast", "thinking": False},
+    }
+    if refused:
+        # A grant naming a skill that does not exist: admission refuses.
+        metadata[TURN_GRANT_METADATA_KEY] = {"skill": "no-such-skill"}
+    reply = await loop.process_direct(
+        "hello", session_key=key, channel="websocket", chat_id=CHAT, metadata=metadata
+    )
+
+    record = SessionManager(tmp_path).read_session_metadata(key)
+    stored = record["metadata"] if record is not None else {}
+    in_memory = loop.sessions.get_or_create(key).metadata
+    if refused:
+        assert reply is not None and "could not be confirmed" in reply.content
+        assert calls == []
+        assert CHAT_MODEL_METADATA_KEY not in stored
+        assert CHAT_MODEL_METADATA_KEY not in in_memory
+    else:
+        # The control: the same first message, admitted, stores the choice.
+        assert CHAT_MODEL_METADATA_KEY in stored

@@ -21,6 +21,12 @@ INBOUND_META_USER_SHELL = "_user_shell"
 # are checked against what the session already holds; channel ingress strips
 # the key from anything a client sends.
 INBOUND_META_INBOX_REDELIVERY = "_inbox_redelivery"
+# MIT-2407: a new chat's first-message model choice, checked by the WebSocket
+# channel (``nanobot.webui.first_message_model``) and carried in the durable
+# inbox receipt to the agent loop, which applies it when the message's turn
+# creates the session and strips it from the message there. Channel ingress
+# strips the key from anything a client sends.
+INBOUND_META_FIRST_MESSAGE_CHAT_MODEL = "_ziggy_first_message_chat_model"
 # Ziggy-local (MIT-1010). Present only on turns that belong to a shared room:
 # guest frames arriving on a room-credentialled connection, and owner turns in a
 # session whose metadata says ``shared_room``. Value is

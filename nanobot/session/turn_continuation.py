@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Any, Mapping, MutableMapping
 
 from loguru import logger
 
-from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY
+from nanobot.bus.events import (
+    INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
+    INBOUND_META_INBOX_REDELIVERY,
+)
 from nanobot.session.goal_state import (
     goal_state_runtime_lines,
     sustained_goal_active,
@@ -81,6 +84,8 @@ _STRIPPED_INBOUND_META_KEYS = {
     INTERNAL_CONTINUATION_PENDING_META,
     # MIT-2406: a continuation is never a start-up inbox redelivery.
     INBOUND_META_INBOX_REDELIVERY,
+    # MIT-2407: a continuation never creates its chat.
+    INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
     "goal_requested",
     "original_command",
 }

@@ -210,6 +210,10 @@ from nanobot.utils.progress_events import output_events
 from nanobot.utils.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
 )
+from nanobot.webui.first_message_model import (
+    admit_first_message_choice,
+    strip_first_message_choice,
+)
 from nanobot.webui.metadata import WEBSOCKET_TURN_OWNER_METADATA_KEY, WEBUI_TURN_METADATA_KEY
 from nanobot.webui.session_identity import webui_session_key
 from nanobot.work.context import reset_work_context, set_work_context
@@ -2946,6 +2950,8 @@ class AgentLoop:
 
         pending = self._pending_queues.get(session_key)
         if pending is not None:
+            # MIT-2407: the session is busy, so this message does not create it.
+            strip_first_message_choice(msg.metadata)
             # MIT-2369: a message that waits behind (or is injected into) a
             # running turn arrived while the ask ledger may have reported no
             # question waiting; if so it is never an answer, even when it runs
@@ -3839,6 +3845,16 @@ class AgentLoop:
         # was dropped before this turn existed (MIT-2406), so it never
         # mints, changes or refuses an authority.
         self._admit_turn_authority(ctx)
+        # MIT-2407: a new chat's first-message model choice, before the turn
+        # picks its model; saved by this turn's own first save. After
+        # authority admission: a refused turn stores no choice (it is only
+        # stripped from the message).
+        if ctx.authority_refusal is None:
+            admit_first_message_choice(
+                session, msg, ctx.session_key, user_turn=ctx.kind is TurnKind.USER
+            )
+        else:
+            strip_first_message_choice(msg.metadata)
 
         if ctx.kind is TurnKind.SYSTEM:
             logger.info("Processing system message from {}", msg.sender_id)

@@ -17,7 +17,11 @@ from uuid import uuid4
 
 from loguru import logger
 
-from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage
+from nanobot.bus.events import (
+    INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
+    INBOUND_META_INBOX_REDELIVERY,
+    InboundMessage,
+)
 from nanobot.bus.outbound_events import (
     RecoveryStateEvent,
     SessionUpdatedEvent,
@@ -251,6 +255,8 @@ def record_pending_followup(session: Session, message: InboundMessage) -> str | 
         return None
     metadata = cast(dict[str, Any], metadata_value)
     metadata.pop(INBOUND_META_INBOX_REDELIVERY, None)
+    # MIT-2407: a follow-up joins a running turn, so its chat already exists.
+    metadata.pop(INBOUND_META_FIRST_MESSAGE_CHAT_MODEL, None)
     existing_id = metadata.pop(PENDING_FOLLOWUP_ID_KEY, None)
     followup_id = (
         existing_id

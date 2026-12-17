@@ -10,7 +10,12 @@ from loguru import logger
 
 from nanobot.agent.tools.read_only import READ_ONLY_META_KEY
 from nanobot.agent.turn_authority import TURN_AUTHORITY_METADATA_KEY, TURN_GRANT_METADATA_KEY
-from nanobot.bus.events import INBOUND_META_INBOX_REDELIVERY, InboundMessage, OutboundMessage
+from nanobot.bus.events import (
+    INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
+    INBOUND_META_INBOX_REDELIVERY,
+    InboundMessage,
+    OutboundMessage,
+)
 from nanobot.bus.queue import MessageBus
 from nanobot.pairing import (
     PAIRING_CODE_META_KEY,
@@ -29,6 +34,8 @@ from nanobot.utils.security import sanitize_input
 CLIENT_FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset(
     {
         INBOUND_META_INBOX_REDELIVERY,
+        # MIT-2407: minted by the WebSocket channel's first-message check.
+        INBOUND_META_FIRST_MESSAGE_CHAT_MODEL,
         TURN_GRANT_METADATA_KEY,
         TURN_AUTHORITY_METADATA_KEY,
         READ_ONLY_META_KEY,
