@@ -53,7 +53,12 @@ from nanobot.runtime_context import public_history_message
 from nanobot.session.ask_ledger import ask_state, stored_ask_ledger
 from nanobot.session.goal_state import goal_state_ws_blob
 from nanobot.session.history_visibility import is_hidden_history_message
-from nanobot.session.manager import Session, SessionManager
+from nanobot.session.manager import (
+    REMOVE_METADATA_KEY,
+    Session,
+    SessionManager,
+    apply_metadata_updates,
+)
 from nanobot.session.recovery import RecoveryCoordinator
 from nanobot.session.session_handles import session_handle_for_name
 from nanobot.session.session_messages import (
@@ -174,17 +179,30 @@ def _titleable(session_key: str, metadata: dict[str, Any]) -> bool:
 
 def _title_is_user_owned(session: Session) -> bool:
     """True once the user named the chat (rename route or legacy WebUI edit)."""
-    return (
-        session.metadata.get(WEBUI_TITLE_USER_EDITED_METADATA_KEY) is True
-        or session.metadata.get("title_user_defined") is True
-    )
+    return _metadata_title_is_user_owned(session.metadata)
 
 
 def _title_attempts(session: Session) -> int:
-    attempts = session.metadata.get(WEBUI_TITLE_ATTEMPTS_METADATA_KEY)
+    return _metadata_title_attempts(session.metadata)
+
+
+def _metadata_title_is_user_owned(metadata: Mapping[str, Any]) -> bool:
+    """``_title_is_user_owned`` for a metadata dict (as stored on disk)."""
+    return (
+        metadata.get(WEBUI_TITLE_USER_EDITED_METADATA_KEY) is True
+        or metadata.get("title_user_defined") is True
+    )
+
+
+def _metadata_title_attempts(metadata: Mapping[str, Any]) -> int:
+    attempts = metadata.get(WEBUI_TITLE_ATTEMPTS_METADATA_KEY)
     if not isinstance(attempts, int) or isinstance(attempts, bool):
         return 0
     return attempts
+
+
+class _TitleCommitSkippedError(Exception):
+    """Abort a title commit without writing (see ``maybe_generate_webui_title``)."""
 
 
 def _title_reads_like_request(title: str) -> bool:
@@ -274,6 +292,7 @@ async def maybe_generate_webui_title(
     provider: LLMProvider,
     model: str,
     target_session_key: str | None = None,
+    should_commit: Callable[[], bool] | None = None,
 ) -> bool:
     """Generate and persist a short title for WebUI-owned sessions.
 
@@ -281,6 +300,10 @@ async def maybe_generate_webui_title(
     routing this is the shared session while WebUI renders per-chat sessions,
     so pass ``target_session_key`` to project the title onto that per-chat
     session instead of storing it on the shared one.
+
+    ``should_commit`` is checked after the model answers; returning False
+    drops the answer (a stopped background caller). Returns True only when a
+    title was written.
     """
     routed_session = sessions.get_or_create(session_key)
     target_is_routed = target_session_key is None or target_session_key == session_key
@@ -355,41 +378,77 @@ async def maybe_generate_webui_title(
         logger.debug("Failed to generate webui session title for {}", session_key, exc_info=True)
         return False
 
-    # The model call can take seconds; a rename that landed meanwhile wins.
-    # Read the same session object again (the manager hands out one per key):
-    # fetching a fresh one here would recreate a chat deleted meanwhile.
-    # A different cached object means the session was reloaded meanwhile
-    # (compaction); this one is stale, so leave the title to the next turn.
-    cached = sessions.get_cached(target_session.key)
-    if cached is not None and cached is not target_session:
-        return False
-    if _title_is_user_owned(target_session):
-        return False
-    renamed = target_session.metadata.get(WEBUI_TITLE_METADATA_KEY)
-    if isinstance(renamed, str) and renamed.strip():
+    if should_commit is not None and not should_commit():
+        # The caller was stopped while the model ran (gateway shutdown): a late
+        # answer commits nothing.
         return False
     # Judge the model's whole answer: truncation would hide an over-long one.
     rejected = _title_reads_like_request(_sanitize_title(response.content))
     title = clean_generated_title(response.content)
-    if not title or title.lower().startswith("error") or rejected:
+    usable = bool(title) and not title.lower().startswith("error") and not rejected
+    if not usable:
         logger.debug(
             "WebUI title generation returned no usable title for {} (finish_reason={})",
             session_key,
             response.finish_reason,
         )
-        if response.finish_reason != "error":
+        if response.finish_reason == "error":
             # A provider outage is not the model's answer; only real answers
             # count towards giving up.
-            # Count from the stored value: overlapping calls must add up.
-            target_session.metadata[WEBUI_TITLE_ATTEMPTS_METADATA_KEY] = (
-                _title_attempts(target_session) + 1
-            )
-            sessions.save(target_session)
+            return False
+    # The model call can take seconds, and ``target_session`` may be stale by
+    # now: compaction can reload the chat into a new object, which can then
+    # gain messages or be deleted. Never save this object from here; commit
+    # only the title keys, decided against the metadata as stored now, under
+    # the session-file lock. A missing record (chat deleted) writes nothing,
+    # and a rename or another title that landed meanwhile wins. The manager
+    # applies the same keys to the cached object, if any.
+    def has_usable_title(metadata: Mapping[str, Any]) -> bool:
+        value = metadata.get(WEBUI_TITLE_METADATA_KEY)
+        return isinstance(value, str) and bool(clean_generated_title(value))
+
+    def merge(current: dict[str, Any]) -> dict[str, Any]:
+        # The live cached object is checked too: it may hold a rename that is
+        # not on disk yet.
+        live = sessions.get_cached(target_session.key)
+        for metadata in (current, live.metadata if live is not None else {}):
+            if _metadata_title_is_user_owned(metadata) or has_usable_title(metadata):
+                raise _TitleCommitSkippedError
+        stored = current.get(WEBUI_TITLE_METADATA_KEY)
+        if usable:
+            return {
+                WEBUI_TITLE_METADATA_KEY: title,
+                WEBUI_TITLE_ATTEMPTS_METADATA_KEY: REMOVE_METADATA_KEY,
+            }
+        # Count from the stored value: overlapping calls must add up.
+        updates: dict[str, Any] = {
+            WEBUI_TITLE_ATTEMPTS_METADATA_KEY: _metadata_title_attempts(current) + 1
+        }
+        if stored is not None:
+            # A stored title that cleans to nothing is no title (see above).
+            updates[WEBUI_TITLE_METADATA_KEY] = REMOVE_METADATA_KEY
+        return updates
+
+    try:
+        with sessions.locked_session_files():
+            written = sessions.merge_session_metadata(target_session.key, merge)
+            if (
+                written is None
+                and sessions.get_cached(target_session.key) is target_session
+                and not target_session.deleted
+            ):
+                # No record on disk, yet this object is still the live cached
+                # one: a chat that was never persisted (e.g. the per-chat
+                # projection under unified routing), not a deleted one
+                # (deletion retires and evicts the cached object under this
+                # lock). Persisting the live object is what a turn would do.
+                updates = merge(dict(target_session.metadata))
+                apply_metadata_updates(target_session.metadata, updates)
+                sessions.save(target_session)
+                written = target_session.metadata
+    except _TitleCommitSkippedError:
         return False
-    target_session.metadata.pop(WEBUI_TITLE_ATTEMPTS_METADATA_KEY, None)
-    target_session.metadata[WEBUI_TITLE_METADATA_KEY] = title
-    sessions.save(target_session)
-    return True
+    return usable and written is not None
 
 
 async def maybe_generate_webui_title_after_turn(

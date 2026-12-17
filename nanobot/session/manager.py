@@ -104,6 +104,33 @@ _PUBLISHED_MESSAGE_ID_KEY = "_published_message_id"
 _MAX_PUBLISHED_FILE_BYTES = 2 * 1024 * 1024
 
 
+class _RemoveMetadataKey:
+    """Marker value for metadata updates: remove the key instead of writing it."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "REMOVE_METADATA_KEY"
+
+    def __copy__(self) -> "_RemoveMetadataKey":
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_RemoveMetadataKey":
+        return self
+
+
+REMOVE_METADATA_KEY = _RemoveMetadataKey()
+
+
+def apply_metadata_updates(metadata: dict[str, Any], updates: dict[str, Any]) -> None:
+    """Apply *updates* to *metadata*; a ``REMOVE_METADATA_KEY`` value removes the key."""
+    for key, value in updates.items():
+        if value is REMOVE_METADATA_KEY:
+            metadata.pop(key, None)
+        else:
+            metadata[key] = deepcopy(value)
+
+
 def _json_object(value: object) -> dict[str, Any]:
     """Narrow a decoded JSON object while preserving its original values."""
     if not isinstance(value, dict):
@@ -1431,7 +1458,7 @@ class JsonlSessionStore:
                         if isinstance(raw_metadata, dict)
                         else {}
                     )
-                    metadata.update(deepcopy(updates))
+                    apply_metadata_updates(metadata, updates)
                     data["metadata"] = metadata
                     if touch_updated_at:
                         data["updated_at"] = (updated_at or datetime.now()).isoformat()
@@ -2576,6 +2603,8 @@ class SessionManager:
     ) -> bool:
         """Atomically update metadata without replacing session history.
 
+        A ``REMOVE_METADATA_KEY`` value removes that key.
+
         The cached session object is updated before the session-file lock is
         released, so a save of that object (which takes the same lock) can
         never write the old values back over the new ones.
@@ -2590,7 +2619,7 @@ class SessionManager:
                 updated_at=stamp,
             )
             if updated and (session := self.get_cached(key)) is not None:
-                session.metadata.update(deepcopy(updates))
+                apply_metadata_updates(session.metadata, updates)
                 if stamp is not None:
                     session.updated_at = stamp
                     if self._store is self._jsonl_store and isinstance(
@@ -2628,7 +2657,7 @@ class SessionManager:
             updates = merge(current)
             if not self.update_session_metadata(key, updates, fsync=fsync):
                 return None
-            current.update(updates)
+            apply_metadata_updates(current, updates)
             return current
 
     def list_sessions(self) -> list[dict[str, Any]]:

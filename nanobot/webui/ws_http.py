@@ -169,6 +169,7 @@ from nanobot.webui.skills_marketplace import (
     trending_marketplace_skills,
 )
 from nanobot.webui.thread_disk import delete_webui_thread
+from nanobot.webui.title_backfill_runner import TitleBackfillRunner
 from nanobot.webui.transcript import (
     TranscriptReplayStats,
     build_webui_thread_response,
@@ -193,6 +194,10 @@ _OWNER_HTTP_SESSION_DELETE_RE = re.compile(r"^/api/sessions/([^/]+)/delete$")
 _OWNER_HTTP_AUTOMATION_DELETE_PATH = "/api/webui/automations/delete"
 _OWNER_HTTP_AUTOMATION_DELETE_MAX_BODY = 4096
 _OWNER_HTTP_AUTOMATION_ID_MAX_LEN = 256
+# Owner-bearer title backfill start/status (MIT-2256). Exact path, matched by
+# string equality in ``dispatch``: POST starts one run, GET reports counts.
+_OWNER_HTTP_TITLE_BACKFILL_PATH = "/api/webui/sessions/backfill-titles"
+_OWNER_HTTP_TITLE_BACKFILL_MAX_BODY = 4096
 
 
 def _quoted_etag(revision: str) -> str:
@@ -438,12 +443,16 @@ class GatewayHTTPHandler:
             Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None
         ) = None,
         gateway_models: Callable[[], GatewayModelsClient | None] | None = None,
+        title_backfill: TitleBackfillRunner | None = None,
         log: Any = logger,
     ) -> None:
         self.config = config
         # The active provider's inference-gateway model list, or None when it
         # has no ``inferenceGateway`` flag (then /api/webui/models is 404).
         self.gateway_models = gateway_models
+        # The gateway-owned title backfill (MIT-2256), or None when no runtime
+        # resolver is wired (then /api/webui/sessions/backfill-titles is 404).
+        self.title_backfill = title_backfill
         self.session_manager = session_manager
         self.static_dist_path = static_dist_path
         self.runtime_model_name = runtime_model_name
@@ -569,6 +578,9 @@ class GatewayHTTPHandler:
                 return response
             if got == CHAT_MODEL_PATH:
                 response = await self._handle_owner_http_chat_model(request)
+                return response
+            if got == _OWNER_HTTP_TITLE_BACKFILL_PATH:
+                response = self._handle_owner_http_title_backfill(request)
                 return response
             if got == "/api/settings/update":
                 # Plain-HTTP owner route (MIT-1431). The WebUI settings editor
@@ -837,6 +849,62 @@ class GatewayHTTPHandler:
         except ChatModelError as exc:
             return _http_json_response(exc.body(), status=exc.status)
         return _http_json_response(payload, extra_headers=[("Cache-Control", "no-store")])
+
+    def _handle_owner_http_title_backfill(self, request: WsRequest) -> Response:
+        """Owner-bearer start/status for the gateway's title backfill (MIT-2256).
+
+        Same gate as ``_handle_owner_http_models``: the owner API token itself
+        (``tokens.check_api_token``), never the trusted-proxy shortcut, so a
+        proxied room guest or a room credential gets 401. Answers 404 when no
+        title-backfill runner is wired (no runtime resolver).
+
+        ``POST`` with ``{"limit": 200, "dry_run": false}`` starts one
+        background task and answers ``202 {"state": "running"}``; a second
+        ``POST`` while one runs answers ``409``. ``GET`` answers the current
+        or last run as ``{"state": "idle"|"running", "last_outcome":
+        "completed"|"failed"|"cancelled"|null, "scanned", "candidates",
+        "titled", "rejected", "failed", "skipped"}`` — counters update live
+        during a run and survive a failed or cancelled one; counts only, never
+        keys, titles or message text.
+        """
+        if not self.tokens.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        runner = self.title_backfill
+        if runner is None:
+            return _http_error(404, "API route not found")
+        method = getattr(request, "method", "GET")
+        if method == "GET":
+            return _http_json_response(runner.status())
+        if method != "POST":
+            return _http_error(405, "Method Not Allowed")
+        raw_body = getattr(request, "body", b"") or b""
+        if len(raw_body) > _OWNER_HTTP_TITLE_BACKFILL_MAX_BODY:
+            return _http_error(413, "Payload Too Large")
+        body: Any = {}
+        if raw_body:
+            try:
+                body = json.loads(raw_body)
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                return _http_error(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return _http_error(400, "invalid JSON body")
+        raw_limit = cast(dict[str, Any], body).get("limit", 200)
+        if raw_limit is None:
+            raw_limit = 200
+        if (
+            isinstance(raw_limit, bool)
+            or not isinstance(raw_limit, int)
+            or not 1 <= raw_limit <= 10_000
+        ):
+            return _http_error(400, "invalid limit")
+        raw_dry_run = cast(dict[str, Any], body).get("dry_run", False)
+        if raw_dry_run is None:
+            raw_dry_run = False
+        if not isinstance(raw_dry_run, bool):
+            return _http_error(400, "invalid dry_run")
+        if not runner.start(limit=raw_limit, dry_run=raw_dry_run):
+            return _http_error(409, "title backfill already running")
+        return _http_json_response({"state": "running"}, status=202)
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if self.settings_routes.is_mutation_path(path):
