@@ -48,6 +48,8 @@ from typing import Any, Literal, cast
 import httpx
 from loguru import logger
 
+from nanobot.providers.inference_gateway import bounded_token_count
+
 CACHE_TTL_S = 10.0
 """How long one gateway answer (or failure) is reused before asking again."""
 
@@ -138,9 +140,7 @@ def _bool(value: object) -> bool:
 
 
 def _positive_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 0 < value < 2**53 else None
+    return bounded_token_count(value)
 
 
 def _timestamp(value: object) -> str | None:
@@ -328,15 +328,25 @@ class GatewayModelsClient:
             checked_at=self._checked_at,
         )
 
+    def model_entry(self, model_id: str) -> dict[str, Any] | None:
+        """The allowlisted entry for ``model_id`` in the last good list.
+
+        Matches the id exactly, else case-insensitively when only one entry
+        folds onto it. None when no list was ever fetched or the id is not in
+        it. Reads the cache only.
+        """
+        entry = self._by_id.get(model_id)
+        if entry is None:
+            entry = self._by_folded_id.get(model_id.casefold())
+        return entry
+
     def thinking_supported(self, model_id: str) -> bool | None:
         """``thinking.supported`` of ``model_id`` in the last good list.
 
         None when no list was ever fetched or the id is not in it. Reads the
         cache only: it never starts a request and never waits for one.
         """
-        entry = self._by_id.get(model_id)
-        if entry is None:
-            entry = self._by_folded_id.get(model_id.casefold())
+        entry = self.model_entry(model_id)
         if entry is None:
             return None
         return bool(entry["thinking"]["supported"])

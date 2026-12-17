@@ -2574,28 +2574,62 @@ class SessionManager:
         fsync: bool = False,
         touch_updated_at: bool = False,
     ) -> bool:
-        """Atomically update metadata without replacing session history."""
+        """Atomically update metadata without replacing session history.
+
+        The cached session object is updated before the session-file lock is
+        released, so a save of that object (which takes the same lock) can
+        never write the old values back over the new ones.
+        """
         stamp = datetime.now() if touch_updated_at else None
-        updated = self._store.update_metadata(
-            key,
-            updates,
-            fsync=fsync,
-            touch_updated_at=touch_updated_at,
-            updated_at=stamp,
-        )
-        if updated and (session := self.get_cached(key)) is not None:
-            session.metadata.update(deepcopy(updates))
-            if stamp is not None:
-                session.updated_at = stamp
-                if self._store is self._jsonl_store and isinstance(
-                    session.metadata.get(_RUNTIME_CHECKPOINT_KEY), dict
-                ):
-                    # The in-flight sidecar is only trusted while its
-                    # base_updated_at matches the main record, so re-base it
-                    # or the bump would silently drop the awaiting_tools
-                    # checkpoint a crash mid-tool needs (SR-09).
-                    self._jsonl_store.save_runtime_checkpoint(session)
+        with self.locked_session_files():
+            updated = self._store.update_metadata(
+                key,
+                updates,
+                fsync=fsync,
+                touch_updated_at=touch_updated_at,
+                updated_at=stamp,
+            )
+            if updated and (session := self.get_cached(key)) is not None:
+                session.metadata.update(deepcopy(updates))
+                if stamp is not None:
+                    session.updated_at = stamp
+                    if self._store is self._jsonl_store and isinstance(
+                        session.metadata.get(_RUNTIME_CHECKPOINT_KEY), dict
+                    ):
+                        # The in-flight sidecar is only trusted while its
+                        # base_updated_at matches the main record, so re-base
+                        # it or the bump would silently drop the
+                        # awaiting_tools checkpoint a crash mid-tool needs
+                        # (SR-09).
+                        self._jsonl_store.save_runtime_checkpoint(session)
         return updated
+
+    def merge_session_metadata(
+        self,
+        key: str,
+        merge: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        fsync: bool = False,
+    ) -> dict[str, Any] | None:
+        """Read, merge and write metadata as one step under the file lock.
+
+        ``merge`` gets the metadata as stored now and returns the keys to
+        write; it may raise to abort without writing. Returns the metadata
+        after the write, or None when the session does not exist. Callers that
+        computed a partial change from an older read use this so a concurrent
+        writer's change is merged, not overwritten.
+        """
+        with self.locked_session_files():
+            record = self._store.read_metadata(key)
+            if record is None:
+                return None
+            current = record.get("metadata")
+            current = dict(current) if isinstance(current, dict) else {}
+            updates = merge(current)
+            if not self.update_session_metadata(key, updates, fsync=fsync):
+                return None
+            current.update(updates)
+            return current
 
     def list_sessions(self) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], self._store.list_sessions())

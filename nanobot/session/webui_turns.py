@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -41,6 +41,14 @@ from nanobot.bus.runtime_events import (
 from nanobot.llm_usage.context import llm_usage_source
 from nanobot.providers.base import LLMProvider, LLMUsage
 from nanobot.providers.fallback_provider import FallbackModelObserver
+from nanobot.providers.inference_gateway import (
+    MODEL_UNAVAILABLE,
+    PROMPT_TOO_LONG,
+    ModelUnavailable,
+    PromptTooLong,
+    model_unavailable_message,
+    prompt_too_long_message,
+)
 from nanobot.runtime_context import public_history_message
 from nanobot.session.ask_ledger import ask_state, stored_ask_ledger
 from nanobot.session.goal_state import goal_state_ws_blob
@@ -615,6 +623,47 @@ class WebuiTurnRoutePolicy:
         return routed
 
 
+def _turn_model_event(event: TurnRuntimeAdmitted) -> TurnModelUpdatedEvent:
+    note = event.model_note or {}
+    requested = note.get("requested_model")
+    reason = note.get("fallback_reason")
+    return TurnModelUpdatedEvent(
+        model=event.runtime.model,
+        model_preset=event.runtime.model_preset,
+        context_window_tokens=event.runtime.context_window_tokens,
+        fallback=note.get("fallback") is True,
+        requested_model=requested if isinstance(requested, str) else None,
+        fallback_reason=reason if isinstance(reason, str) else None,
+    )
+
+
+def gateway_failure_message(
+    failure_error_kind: str | None,
+    failure_detail: Mapping[str, Any] | None,
+) -> str | None:
+    """The plain sentence for an inference gateway refusal, else None."""
+    if failure_detail is None:
+        return None
+    if failure_error_kind == MODEL_UNAVAILABLE:
+        return model_unavailable_message(
+            ModelUnavailable(
+                model=_text_or_none(failure_detail.get("model")),
+                status=_text_or_none(failure_detail.get("status")),
+                status_reason=_text_or_none(failure_detail.get("status_reason")),
+                status_until=_text_or_none(failure_detail.get("status_until")),
+            )
+        )
+    if failure_error_kind == PROMPT_TOO_LONG:
+        return prompt_too_long_message(
+            PromptTooLong(model=_text_or_none(failure_detail.get("model")))
+        )
+    return None
+
+
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def build_webui_fallback_model_observer(bus: MessageBus) -> FallbackModelObserver:
     """Translate provider fallback choices into chat-scoped WebUI events."""
 
@@ -839,11 +888,7 @@ class WebuiTurnCoordinator:
             outbound_message_for_event(
                 channel=event.context.channel,
                 chat_id=event.context.chat_id,
-                event=TurnModelUpdatedEvent(
-                    model=event.runtime.model,
-                    model_preset=event.runtime.model_preset,
-                    context_window_tokens=event.runtime.context_window_tokens,
-                ),
+                event=_turn_model_event(event),
                 metadata=event.context.metadata,
             )
         )
@@ -867,6 +912,7 @@ class WebuiTurnCoordinator:
             failure_attempts=event.failure_attempts,
             used=event.used,
             other_steps=event.other_steps,
+            failure_detail=event.failure_detail,
         )
         if self.recovery is not None:
             await self.recovery.turn_completed(event.context.session_key)
@@ -918,6 +964,7 @@ class WebuiTurnCoordinator:
         failure_attempts: int | None = None,
         used: list[dict[str, Any]] | None = None,
         other_steps: int | None = None,
+        failure_detail: dict[str, Any] | None = None,
     ) -> None:
         if msg.channel != "websocket":
             return
@@ -938,8 +985,11 @@ class WebuiTurnCoordinator:
                     failure_error_kind=failure_error_kind,
                     failure_attempts=failure_attempts,
                     failure_message=(
-                        "Model provider request failed. Check the provider configuration or "
-                        "service status, then try again."
+                        gateway_failure_message(failure_error_kind, failure_detail)
+                        or (
+                            "Model provider request failed. Check the provider configuration "
+                            "or service status, then try again."
+                        )
                         if failure_kind == "model"
                         else "This turn failed and has ended."
                         if outcome == "failed"
@@ -948,13 +998,14 @@ class WebuiTurnCoordinator:
                     used=used,
                     other_steps=other_steps,
                     ask_state=_with_asks(self.current_ask_state(session_key)),
+                    failure_detail=failure_detail if failure_kind == "model" else None,
                 ),
                 metadata=msg.metadata,
             )
         )
 
     def _schedule_title_update_from_event(self, event: TurnCompleted) -> None:
-        title_context = _validated_llm_runtime(event.runtime)
+        title_context = _validated_llm_runtime(event.auxiliary_runtime or event.runtime)
         if (
             event.context.channel != "websocket"
             or not _titleable(

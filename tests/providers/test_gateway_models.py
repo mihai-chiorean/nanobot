@@ -769,6 +769,7 @@ async def test_flag_off_is_byte_identical_with_a_list_cached(
                 status="paused",
                 status_reason="Paused for training",
                 status_until="2026-12-17T03:00:00Z",
+                status_code="training",
             ),
         ),
         (
@@ -778,6 +779,7 @@ async def test_flag_off_is_byte_identical_with_a_list_cached(
                 status="down",
                 status_reason="Not responding right now",
                 status_until=None,
+                status_code="unreachable",
             ),
         ),
     ],

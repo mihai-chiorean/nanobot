@@ -29,8 +29,10 @@ What the runtime reads back:
   fallback models; the user gets a plain sentence built from the gateway's
   human ``status_reason``.
 * A ``prompt_too_long`` error body (HTTP 413): the prompt is over the
-  model's prompt limit. Parsed by ``parse_prompt_too_long``; nothing acts on
-  it yet.
+  model's prompt limit. It is not retried by the provider and does not go to
+  fallback models; the runner trims the request to the reported limit and
+  sends it to the same model id once more (``nanobot.agent.runner``), and a
+  second refusal ends the turn with ``prompt_too_long_message``.
 
 Every field the gateway sends is optional here and parsed tolerantly: an
 unknown ``status`` value, a missing field or a wrong type never raises.
@@ -111,6 +113,9 @@ class ModelUnavailable:
     status: str | None = None
     status_reason: str | None = None
     status_until: str | None = None
+    status_code: str | None = None
+    """Machine code for the status (``training``, ``swapped``, ...); new
+    codes may appear."""
 
 
 def _error_object(payload: object) -> Mapping[str, Any] | None:
@@ -140,6 +145,7 @@ def parse_model_unavailable(payload: object) -> ModelUnavailable | None:
         status=_clean_text(error.get("status")),
         status_reason=_clean_text(error.get("status_reason")),
         status_until=_clean_text(error.get("status_until")),
+        status_code=_clean_text(error.get("status_code")),
     )
 
 
@@ -157,10 +163,24 @@ class PromptTooLong:
     prompt_tokens: int | None = None
 
 
-def _token_count(value: object) -> int | None:
+MAX_TOKEN_COUNT = 10_000_000
+"""Largest token count read from the gateway. No model's prompt comes near
+it, so anything larger is a malformed body, not a limit to compute with."""
+
+
+def bounded_token_count(value: object) -> int | None:
+    """A positive token count up to ``MAX_TOKEN_COUNT``, else None."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if value > 0 else None
+    return value if 0 < value <= MAX_TOKEN_COUNT else None
+
+
+def with_prompt_margin(tokens: int) -> int:
+    """``tokens`` less a 10% margin, in integer arithmetic (at least 1)."""
+    return max(1, tokens * 9 // 10)
+
+
+_token_count = bounded_token_count
 
 
 def parse_prompt_too_long(payload: object) -> PromptTooLong | None:
@@ -225,6 +245,22 @@ def _compose(info: object) -> str:
     if reason:
         head = f"{head}: {reason}"
     return f"{head}. Please try again later."
+
+
+def prompt_too_long_message(info: PromptTooLong | None) -> str:
+    """Return the plain sentence shown when a trimmed prompt is still too long.
+
+    Total, like ``model_unavailable_message``: any value yields a sentence.
+    """
+    try:
+        model = _literal(info.model) if isinstance(info, PromptTooLong) else None
+    except Exception:
+        model = None
+    name = f'the model "{model}"' if model else "this model"
+    return (
+        f"This conversation is too long for {name}, even after leaving out older "
+        "messages. Start a new chat, or pick a model that accepts longer conversations."
+    )
 
 
 def model_unavailable_message(info: ModelUnavailable | None) -> str:

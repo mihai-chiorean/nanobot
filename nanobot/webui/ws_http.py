@@ -32,12 +32,18 @@ from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
 from nanobot.security.workspace_access import WorkspaceScope
 from nanobot.session.ask_ledger import ask_ledger_for_read, ask_state, pending_ask_summary
+from nanobot.session.chat_model import (
+    CHAT_MODEL_METADATA_KEY,
+    chat_model_from_metadata,
+    chat_model_metadata_value,
+)
 from nanobot.session.manager import (
     _PUBLISHED_GRANTS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLISHED_MESSAGE_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLISHED_PROVENANCE_KEY,  # pyright: ignore[reportPrivateUsage]
     SessionManager,
 )
+from nanobot.session.model_selection import model_preset_from_metadata
 from nanobot.session.recovery import RecoveryActionError
 from nanobot.session.session_handles import (
     SessionHandleResolver,
@@ -46,6 +52,16 @@ from nanobot.triggers.local_types import LocalTrigger
 from nanobot.utils.activity_history import project_activity_history
 from nanobot.utils.sensitive import redact_if_sensitive
 from nanobot.webui.automation_results import cron_run_response, trigger_run_response
+from nanobot.webui.chat_model_api import (
+    CHAT_MODEL_PATH,
+    ChatModelError,
+    apply_choice,
+    chat_model_payload,
+    parse_set_body,
+)
+from nanobot.webui.chat_model_api import (
+    MAX_BODY_BYTES as _CHAT_MODEL_MAX_BODY,
+)
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,
     file_preview_availability_payload,
@@ -121,7 +137,12 @@ from nanobot.webui.session_automations import (
     session_automations_payload,
 )
 from nanobot.webui.session_context import session_context_payload
-from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
+from nanobot.webui.session_identity import (
+    is_valid_webui_chat_id,
+    is_webui_session_key,
+    webui_chat_id,
+    webui_session_key,
+)
 from nanobot.webui.session_list_index import (
     ASK_PENDING_INDEX_FIELD,
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
@@ -342,6 +363,17 @@ def _request_query(request: WsRequest) -> dict[str, list[str]]:
     return query
 
 
+def _is_room_chat(metadata: Mapping[str, Any]) -> bool:
+    return metadata.get("shared_room") is True
+
+
+def _session_model_preset(metadata: Mapping[str, Any]) -> str | None:
+    try:
+        return model_preset_from_metadata(metadata)
+    except ValueError:
+        return None
+
+
 def _default_model_name_from_config(config_path: Path | None = None) -> str | None:
     try:
         from nanobot.config.loader import load_config
@@ -544,6 +576,9 @@ class GatewayHTTPHandler:
             if got == MODELS_PATH:
                 response = await self._handle_owner_http_models(request)
                 return response
+            if got == CHAT_MODEL_PATH:
+                response = await self._handle_owner_http_chat_model(request)
+                return response
             if got == _OWNER_HTTP_TITLE_BACKFILL_PATH:
                 response = self._handle_owner_http_title_backfill(request)
                 return response
@@ -726,6 +761,94 @@ class GatewayHTTPHandler:
             content_type="application/json; charset=utf-8",
             extra_headers=headers,
         )
+
+    async def _handle_owner_http_chat_model(self, request: WsRequest) -> Response:
+        """Owner-bearer ``GET``/``POST /api/webui/chat-model``: one chat's model.
+
+        Same gate as ``_handle_owner_http_models``: the owner API token
+        itself (``tokens.check_api_token``), never the trusted-proxy shortcut,
+        so a proxied room guest or a room credential gets 401; that check runs
+        before anything else. 404 when the active provider is not an
+        inference gateway. The chat id travels in the query (GET) or the body
+        (POST), never in the path. A shared-room chat cannot be set (409) and
+        always runs on the default. See ``nanobot.webui.chat_model_api``.
+        """
+        method = getattr(request, "method", "GET")
+        if method not in {"GET", "POST"}:
+            return _http_error(405, "Method Not Allowed")
+        if not self.tokens.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        resolve = self.gateway_models
+        client = resolve() if resolve is not None else None
+        if client is None or self.session_manager is None:
+            return _http_error(404, "API route not found")
+        try:
+            if method == "GET":
+                chat_id: object = _query_first(_parse_query(request.path), "chat_id")
+                model: object = None
+                thinking: object = None
+            else:
+                raw_body = getattr(request, "body", b"") or b""
+                if len(raw_body) > _CHAT_MODEL_MAX_BODY:
+                    return _http_error(413, "Payload Too Large")
+                try:
+                    body: Any = json.loads(raw_body) if raw_body else None
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                    raise ChatModelError(400, "invalid_request", "The body is not valid JSON.")
+                chat_id, model, thinking = parse_set_body(body)
+            if not is_valid_webui_chat_id(chat_id):
+                raise ChatModelError(400, "invalid_request", "chat_id is missing or invalid.")
+            key = webui_session_key(chat_id)
+            record = self.session_manager.read_session_metadata(key)
+            if record is None:
+                raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
+            metadata = record.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            if method == "POST" and _is_room_chat(metadata):
+                raise ChatModelError(
+                    409,
+                    "room_chat",
+                    "A shared room always uses the default model.",
+                )
+            try:
+                result = await client.get()
+            except Exception as exc:  # the client never raises; belt and braces
+                self._log.warning("chat model route: {}", type(exc).__name__)
+                result = client.snapshot()
+            if method == "POST":
+                # The catalog fetch above is the only await. The change is
+                # applied to the metadata as stored now, under the session
+                # file lock, so a concurrent POST or turn save is merged with
+                # it rather than overwritten (and vice versa).
+                def merge(current: dict[str, Any]) -> dict[str, Any]:
+                    if _is_room_chat(current):
+                        raise ChatModelError(
+                            409,
+                            "room_chat",
+                            "A shared room always uses the default model.",
+                        )
+                    new = apply_choice(
+                        chat_model_from_metadata(current), model, thinking, result.models
+                    )
+                    return {CHAT_MODEL_METADATA_KEY: chat_model_metadata_value(new)}
+
+                merged = self.session_manager.merge_session_metadata(key, merge, fsync=True)
+                if merged is None:
+                    raise ChatModelError(404, "chat_not_found", "There is no chat with that id.")
+                metadata = merged
+            choice = chat_model_from_metadata(metadata)
+            configured = self.runtime_model_name() if self.runtime_model_name else None
+            payload = chat_model_payload(
+                chat_id,
+                choice,
+                result.models,
+                configured_model=configured,
+                room=_is_room_chat(metadata),
+                model_preset=_session_model_preset(metadata),
+            )
+        except ChatModelError as exc:
+            return _http_json_response(exc.body(), status=exc.status)
+        return _http_json_response(payload, extra_headers=[("Cache-Control", "no-store")])
 
     def _handle_owner_http_title_backfill(self, request: WsRequest) -> Response:
         """Owner-bearer start/status for the gateway's title backfill (MIT-2256).
