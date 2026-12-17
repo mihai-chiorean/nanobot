@@ -312,6 +312,17 @@ def _isolate_home_dir(
 
 
 @pytest.fixture(autouse=True)
+def _reset_active_config_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with no active config path, and restore that afterwards.
+
+    Code under test calls ``set_config_path`` (a module global that moves the
+    data dir and session root); without this, one test's value would decide
+    where later tests' runtime data goes.
+    """
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_sessions_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Redirect session storage away from the real active config data directory.
 
