@@ -286,3 +286,14 @@ def test_a_first_checkpoint_records_the_file_it_created(
     manager.refresh_stored_turn_authority(session)
     manager.save(session)
     assert reads == []
+
+
+def test_merging_two_different_skills_gives_the_refusing_marker() -> None:
+    from nanobot.agent.turn_authority import CONFLICTING_STORED_AUTHORITY, merge_stored
+
+    one = TurnAuthority(skill="one").to_stored()
+    two = TurnAuthority(skill="two").to_stored()
+    assert merge_stored(one, two) == CONFLICTING_STORED_AUTHORITY
+    assert merge_stored(two, one) == CONFLICTING_STORED_AUTHORITY
+    with pytest.raises(AuthorityRefused):
+        from_stored(CONFLICTING_STORED_AUTHORITY)

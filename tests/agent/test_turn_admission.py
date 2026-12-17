@@ -1047,3 +1047,94 @@ async def test_the_refusal_names_the_way_out_for_the_channel(
     if channel != "websocket":
         assert "new chat" not in reply.content.lower()
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_websocket_message_under_unified_routing_gets_the_operator_sentence(
+    tmp_path: Path,
+) -> None:
+    """The shared key is not the chat's own: a new chat would land in it again."""
+    from nanobot.session.keys import UNIFIED_SESSION_KEY
+
+    _write_skill(tmp_path)
+    loop, calls = _loop(tmp_path)
+    await loop.process_direct(
+        "hello", session_key=UNIFIED_SESSION_KEY, channel="websocket", chat_id=CHAT,
+        metadata={TURN_GRANT_METADATA_KEY: {"skill": SKILL}},
+    )
+    shutil.rmtree(tmp_path / "skills" / SKILL)
+    reply = await loop.process_direct(
+        "go on", session_key=UNIFIED_SESSION_KEY, channel="websocket", chat_id=CHAT
+    )
+    assert reply is not None
+    assert "the person who runs this assistant" in reply.content.lower()
+    assert "new chat" not in reply.content.lower()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_save_of_a_new_session_is_written_by_the_next_turn(
+    tmp_path: Path,
+) -> None:
+    """The new-session branch: a whole-session save that fails leaves nothing behind."""
+    loop, calls = _loop(tmp_path)
+    events: list[str] = []
+    real_save = loop.sessions.save
+    real_update = loop.sessions.update_session_metadata
+    failing = [True]
+
+    def save(session: Any, *, fsync: bool = False) -> None:
+        if fsync and TURN_AUTHORITY_METADATA_KEY in session.metadata:
+            if failing[0]:
+                failing[0] = False
+                raise OSError("no space left on device")
+            real_save(session, fsync=fsync)
+            events.append("durable")
+            return
+        real_save(session, fsync=fsync)
+
+    def update(key: str, values: dict[str, Any], **kwargs: Any) -> bool:
+        written = real_update(key, values, **kwargs)
+        if written and kwargs.get("fsync") and TURN_AUTHORITY_METADATA_KEY in values:
+            events.append("durable")
+        return written
+
+    model = loop.runner.provider.chat_stream_with_retry  # type: ignore[attr-defined]
+
+    async def chat(**kwargs: Any) -> LLMResponse:
+        events.append("model")
+        return await model(**kwargs)
+
+    loop.sessions.save = save  # type: ignore[method-assign]
+    loop.sessions.update_session_metadata = update  # type: ignore[method-assign]
+    loop.runner.provider.chat_stream_with_retry = chat  # type: ignore[attr-defined]
+    grant = {TURN_GRANT_METADATA_KEY: {"allowed_tools": "spy_read"}}
+
+    with pytest.raises(OSError):
+        await _send(loop, "first", **grant)
+    assert events == []
+    assert TURN_AUTHORITY_METADATA_KEY not in loop.sessions.get_or_create(KEY).metadata
+
+    await _send(loop, "again", **grant)
+    assert events[:2] == ["durable", "model"]
+    assert _offered(calls[-1]) == {"spy_read"}
+    assert _stored(tmp_path)["tools"] == ["spy_read"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_bound_to_another_skill_by_another_manager_is_refused(
+    tmp_path: Path,
+) -> None:
+    _write_skill(tmp_path, "skill-a")
+    _write_skill(tmp_path, "skill-b")
+    loop, calls = _loop(tmp_path)
+    await _send(loop, **{TURN_GRANT_METADATA_KEY: {"skill": "skill-a"}})
+    assert len(calls) == 1
+    assert SessionManager(tmp_path).update_session_metadata(
+        KEY, {TURN_AUTHORITY_METADATA_KEY: TurnAuthority(skill="skill-b").to_stored()}, fsync=True
+    )
+
+    reply = await _send(loop, "go on")
+
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert len(calls) == 1
