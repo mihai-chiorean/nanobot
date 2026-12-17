@@ -1909,6 +1909,54 @@ async def test_a_crash_after_refusing_a_message_without_a_receipt_still_shows_it
         await restarted.stop()
 
 
+@pytest.mark.asyncio
+async def test_a_refused_cards_only_follow_up_leaves_the_journal(tmp_path: Path) -> None:
+    """A WebSocket follow-up with only attachment cards has no text and no media.
+
+    The WebUI inbound handler accepts one (``attachment_cards`` and
+    ``display_content`` with empty ``content`` and no ``media`` pass its
+    "missing content" check), so a refused one has no user row to store; its
+    journal entry must still go with the refusal.
+    """
+    seed = _Process(tmp_path, _Model([]), _Connector())
+    _bind_to_a_removed_skill(seed)
+    session = seed.sessions.get_or_create(SESSION_KEY)
+    session.metadata["webui"] = True
+    assert record_pending_followup(
+        session,
+        InboundMessage(
+            channel="websocket",
+            sender_id="owner",
+            chat_id=CHAT_ID,
+            content="",
+            metadata={
+                "webui": True,
+                "client_message_id": "cm-cards",
+                "attachments": [{"name": "fake.pdf", "error": None}],
+            },
+        ),
+    )
+    seed.sessions.save(session)
+
+    first = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await first.start_up()
+        await first.settle()
+        assert len(_refusals(first.outbound_texts())) == 1
+    finally:
+        await first.stop()
+    record = SessionManager(tmp_path).read_session_metadata(SESSION_KEY)
+    assert record is not None and PENDING_FOLLOWUPS_KEY not in record["metadata"]
+
+    second = _Process(tmp_path, _Model([]), _Connector())
+    try:
+        await second.start_up()
+        await second.settle()
+        assert _refusals(second.outbound_texts()) == []
+    finally:
+        await second.stop()
+
+
 # -- MIT-1827 step 4: the join barrier across a restart -----------------------
 
 READ_ONLY_AUTHORITY = {

@@ -425,10 +425,18 @@ Settled while building step 5 (recovery and ask_user):
   Not covered by this: a refused command beside a running turn (`_dispatch_command_inline`) is published without
   a history row, as any inline command reply is; a refused recovery Continue or auto-continue keeps the recovery
   record (`awaiting_user`, receipts open) as its durable record and adds no row; a refused system-channel turn
-  (a subagent result, a session message) adds no row (step 8 for subagent results). Covered by RR: crash after
+  (a subagent result, a session message) adds no row (step 8 for subagent results); a refused ephemeral turn
+  writes nothing (`process_direct(ephemeral=True)` gets the persistent session object for a stored key, so the
+  check is on the turn, not left to `SessionManager.save`, which already skips non-persistent sessions such as
+  a Temporary Chat; a refusal cannot reach a Temporary Chat anyway, see step 4); a message with no text and no
+  media (a WebUI follow-up carrying only attachment cards) has no user row to store, so its refusal is only
+  queued, and its journal entry is acknowledged in the same save. Only the turn's own message has a receipt to
+  record: the refusal is raised before the runner can inject a follow-up. Covered by RR: crash after
   the receipt closed, before the outbound queue was consumed; crash while the refusal of a journaled follow-up
   was being queued (the journal entry used to be gone by then); a refused message without a receipt; crash
-  between the save and the receipt close.
+  between the save and the receipt close; a refused cards-only follow-up leaves the journal. TA
+  (`tests/agent/test_turn_admission.py`): a refused ephemeral turn on a new key and on a stored key writes
+  nothing.
 
 Left for later steps, found while reviewing step 5:
 

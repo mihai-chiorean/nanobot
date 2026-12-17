@@ -4054,6 +4054,11 @@ class AgentLoop:
         crash after it leaves the refusal in history and the redelivery is
         dropped as finished. ``_command`` rows are outside the history the ask
         ledger reads, so a refused answer leaves its question parked.
+
+        Only ``ctx.msg`` has a receipt to record: the refusal is raised in the
+        build stage, before the runner can inject a follow-up into the turn.
+        An ephemeral turn writes nothing: its session may be a persistent one
+        (``process_direct(ephemeral=True)`` on a stored key).
         """
         if ctx.ephemeral:
             return
@@ -4067,16 +4072,13 @@ class AgentLoop:
         if recorded:
             session.add_message("assistant", ctx.final_content, _command=True)
             self._clear_pending_user_turn(session)
-            finished = [
-                receipt
-                for inbound in (ctx.msg, *ctx.injected_messages)
-                if (receipt := inbound_receipt(inbound)) is not None
-            ]
-            if finished:
-                remember_finished_receipts(session.metadata, finished)
+            receipt = inbound_receipt(ctx.msg)
+            if receipt is not None:
+                remember_finished_receipts(session.metadata, [receipt])
         else:
-            # No row to acknowledge a journaled follow-up: take it out here,
-            # or recovery would publish it at every start.
+            # No row to acknowledge a journaled follow-up (a WebSocket
+            # follow-up with only attachment cards has no text and no media):
+            # take it out here, or recovery would publish it at every start.
             followup_id = (ctx.msg.metadata or {}).get(PENDING_FOLLOWUP_ID_KEY)
             if not isinstance(followup_id, str) or not followup_id:
                 return

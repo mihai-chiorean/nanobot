@@ -680,6 +680,42 @@ async def _refused(tmp_path: Path) -> tuple[AgentLoop, list[dict[str, Any]]]:
 
 
 @pytest.mark.asyncio
+async def test_a_refused_ephemeral_turn_on_a_new_key_leaves_nothing_on_disk(tmp_path: Path) -> None:
+    loop, calls = _loop(tmp_path)
+    key = "cli:ephemeral"
+
+    reply = await loop.process_direct(
+        "check fares",
+        session_key=key,
+        ephemeral=True,
+        metadata={TURN_GRANT_METADATA_KEY: {"skill": "missing-skill"}},
+    )
+
+    assert calls == []
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert SessionManager(tmp_path).read_session_file(key) is None
+    cached = loop.sessions.get_cached(key)
+    assert cached is None or cached.messages == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_ephemeral_turn_adds_no_rows_to_a_stored_session(tmp_path: Path) -> None:
+    """``process_direct(ephemeral=True)`` on a stored key gets the persistent session object."""
+    loop, calls = await _refused(tmp_path)
+    on_disk = list(SessionManager(tmp_path).get_or_create(KEY).messages)
+    cached = list(loop.sessions.get_or_create(KEY).messages)
+
+    reply = await loop.process_direct(
+        "check fares", session_key=KEY, channel="websocket", chat_id=CHAT, ephemeral=True
+    )
+
+    assert len(calls) == 1
+    assert reply is not None and "could not be confirmed" in reply.content
+    assert list(SessionManager(tmp_path).get_or_create(KEY).messages) == on_disk
+    assert list(loop.sessions.get_or_create(KEY).messages) == cached
+
+
+@pytest.mark.asyncio
 async def test_the_refusal_names_the_way_out() -> None:
     from nanobot.agent.turn_authority import AUTHORITY_REFUSED_MESSAGE
 
