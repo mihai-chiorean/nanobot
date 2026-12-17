@@ -51,6 +51,9 @@ __all__ = [
     "unavailable_models_client",
 ]
 
+# ``nanobot.bus.events.INBOUND_META_FIRST_MESSAGE_CHAT_MODEL``, spelled out so
+# the tests also import on revisions without it (failing-first runs).
+CARRIED_KEY = "_ziggy_first_message_chat_model"
 CHAT = "chat_new_1"
 SESSION_KEY = f"websocket:{CHAT}"
 CLIENT_MESSAGE_ID = "6cbeadb5-2fa4-4992-8eb6-36a5df57b9c9"
@@ -95,18 +98,59 @@ def acks(connection: AsyncMock) -> list[dict[str, Any]]:
     return [event for event in events(connection) if event["event"] == "message.ack"]
 
 
+class HoldingProvider(GatewayProvider):
+    """``GatewayProvider`` whose first ``hold`` requests never answer (a kill mid-turn)."""
+
+    def __init__(self, models: GatewayModelsClient | None, *, hold: int = 0) -> None:
+        super().__init__(models)
+        self.hold = hold
+        self.holding = asyncio.Event()
+
+    async def chat(self, messages, tools=None, model=None, **kwargs: Any) -> Any:
+        if self.hold > 0:
+            self.hold -= 1
+            self.calls.append({"model": model, "messages": list(messages), **kwargs})
+            self.holding.set()
+            await asyncio.Event().wait()
+        return await super().chat(messages, tools=tools, model=model, **kwargs)
+
+
+class GatedModels:
+    """A model-list client whose ``get`` waits for ``gate`` (a slow catalog)."""
+
+    def __init__(self, client: GatewayModelsClient) -> None:
+        self.client = client
+        self.gate = asyncio.Event()
+        self.waiting = asyncio.Event()
+
+    async def get(self) -> Any:
+        self.waiting.set()
+        await self.gate.wait()
+        return await self.client.get()
+
+    def snapshot(self) -> Any:
+        return self.client.snapshot()
+
+
 class Process:
     """One gateway process: bus, sessions, recovery, agent loop, WebSocket channel."""
 
-    def __init__(self, workspace: Path, models: GatewayModelsClient | None) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        models: GatewayModelsClient | None,
+        *,
+        unified: bool = False,
+        hold: int = 0,
+    ) -> None:
         self.workspace = workspace
-        self.models = models
+        self.models: Any = models
         self.bus = MessageBus()
         self.sessions = SessionManager(workspace)
         # The suite redirects session storage next to the test's tmp dir.
         assert self.sessions.sessions_dir.is_relative_to(workspace.parent.parent)
-        self.recovery = RecoveryCoordinator(self.sessions, self.bus)
-        self.provider = GatewayProvider(models)
+        self.recovery = RecoveryCoordinator(self.sessions, self.bus, unified_session=unified)
+        self.provider = HoldingProvider(models, hold=hold)
         self.loop = AgentLoop(
             bus=self.bus,
             provider=self.provider,
@@ -116,6 +160,7 @@ class Process:
             recovery_admission=self.recovery,
             memory_index_enabled=False,
             context_window_tokens=200_000,
+            unified_session=unified,
         )
         self.loop.schedule_background = lambda coro: coro.close()  # type: ignore[method-assign]
         cfg = {
@@ -151,6 +196,28 @@ class Process:
         while self.bus.inbound.qsize():
             msg = await self.bus.consume_inbound()
             await self.loop._process_message(msg)  # pyright: ignore[reportPrivateUsage]
+
+    def start_loop(self) -> None:
+        self.run_task = asyncio.create_task(self.loop.run())
+
+    async def reap(self) -> None:
+        """Retire a "killed" process's hanging turn without any shutdown path."""
+        self.loop.preserve_inflight_turns_on_shutdown()
+        await self.stop()
+
+    def session_files_text(self) -> str:
+        root = self.sessions.sessions_dir
+        return "".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in sorted(root.rglob("*"))
+            if path.is_file() and path.suffix in {".jsonl", ".json"}
+        )
+
+    def outbound(self) -> list[Any]:
+        items: list[Any] = []
+        while not self.bus.outbound.empty():
+            items.append(self.bus.outbound.get_nowait())
+        return items
 
     async def start_up(self) -> None:
         """Gateway start-up order: recovery scan, inbox sweep, then the loop."""
