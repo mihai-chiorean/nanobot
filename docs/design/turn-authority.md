@@ -280,7 +280,10 @@ Settled while building step 3 (admission):
 - **Refusal.** A refusal is held on the turn (`DENY_ALL` on `ctx.authority`, the error in
   `ctx.authority_refusal`), so the safe controls still dispatch: `/help`, `/stop`, `/status` and `/restart`, none of
   which sends a model request or runs a tool. Every other command (`/new`, `/compact`, `!cmd`, ...) gets the
-  refusal, on the turn path and beside a running turn. The way out is a new chat, and the refusal sentence says so.
+  refusal, on the turn path and beside a running turn. In a WebUI chat in its own session the way out is a new
+  chat, and the refusal sentence says so. Elsewhere (a direct message on a chat network reaches the same session
+  key every time; unified routing shares one key) there is no new chat: the sentence says the conversation stays
+  blocked until the person who runs the assistant resets it.
   `/new` does not unbind: it keeps the session's binding, so it cannot escape a restriction that is still valid (a
   skill that is only unreadable for a moment refuses too). A skill file that cannot be read or decoded refuses like a
   missing skill. `_build_turn` raises it before anything else. The turn then
@@ -291,6 +294,12 @@ Settled while building step 3 (admission):
   the receipt redelivers the message once, which is refused again with no side effect and then closed. A refused
   journaled follow-up is also taken out of the journal (durably, before the receipt closes), since no history row
   will ever acknowledge it.
+- **Operator recovery for a fixed-key session: open follow-up.** No host command deletes or resets one session by
+  key today. `nanobot sessions` has only `restore-workspace` and `backfill-transcripts`; the WebUI delete route
+  takes WebUI chats only; `SessionManager.delete_session` is reachable from the SDK (`sessions.delete`), but an SDK
+  script is a second process, and the running gateway's cached copy of the session would write the file back. The
+  gap: a `nanobot sessions delete <key>` (or reset) that the running gateway honours (or that requires it stopped),
+  after which the same key is admitted again as a new session. Not built in this step.
 - **User shell commands.** The session's authority limits everything that runs in it. `!cmd` runs `exec` only after
   the registry's authority check, with the same denial sentence and audit row as a call the model makes; a refused
   session refuses it.

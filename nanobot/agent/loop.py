@@ -78,7 +78,6 @@ from nanobot.agent.tools.runtime_control import AgentRuntimeControl
 from nanobot.agent.tools.shell import USER_SHELL_COMMAND_ATTR
 from nanobot.agent.turn_authority import (
     ABSENT,
-    AUTHORITY_REFUSED_MESSAGE,
     DENY_ALL,
     REFUSED_SESSION_COMMANDS,
     TURN_AUTHORITY_METADATA_KEY,
@@ -86,6 +85,7 @@ from nanobot.agent.turn_authority import (
     AuthorityRefused,
     TurnAuthority,
     TurnGrant,
+    authority_refused_message,
     parse_turn_grant,
     resolve,
 )
@@ -1930,7 +1930,7 @@ class AgentLoop:
                     OutboundMessage(
                         channel=msg.channel,
                         chat_id=msg.chat_id,
-                        content=AUTHORITY_REFUSED_MESSAGE,
+                        content=self._authority_refused_message(msg, key),
                         metadata={**dict(msg.metadata or {}), "render_as": "text"},
                     )
                 )
@@ -3711,7 +3711,7 @@ class AgentLoop:
                 # stage, nothing is added to history, and the caller closes the
                 # message's receipt as for a completed turn.
                 ctx.stop_reason = AUTHORITY_REFUSED_STOP_REASON
-                ctx.final_content = AUTHORITY_REFUSED_MESSAGE
+                ctx.final_content = self._authority_refused_message(ctx.msg, ctx.session_key)
                 ctx.streamed_content = False
                 self._acknowledge_refused_followup(ctx)
                 await self._run_turn_stage(ctx, "respond", self._prepare_outbound)
@@ -4005,6 +4005,15 @@ class AgentLoop:
         session = ctx.require_session()
         acknowledge_pending_followups(session, [followup_id])
         self.sessions.save(session, fsync=True)
+
+    @staticmethod
+    def _authority_refused_message(msg: InboundMessage, session_key: str) -> str:
+        """Only a WebUI chat in its own session gets a new session from a new chat."""
+        return authority_refused_message(
+            new_chat_available=(
+                msg.channel == "websocket" and session_key == webui_session_key(msg.chat_id)
+            )
+        )
 
     def _refused_command(self, raw: str) -> bool:
         """Whether *raw* is a command a refused session must not run."""

@@ -1018,3 +1018,32 @@ async def test_a_command_beside_a_turn_in_a_session_refused_meanwhile_gets_the_r
         runner.cancel()
         with contextlib.suppress(BaseException):
             await runner
+
+
+# -- the refusal names a way out that exists where the person is talking --------
+
+
+@pytest.mark.parametrize(
+    ("channel", "key", "chat", "way_out"),
+    [
+        ("websocket", KEY, CHAT, "start a new chat"),
+        ("telegram", "telegram:4711", "4711", "the person who runs this assistant"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_refusal_names_the_way_out_for_the_channel(
+    tmp_path: Path, channel: str, key: str, chat: str, way_out: str
+) -> None:
+    _write_skill(tmp_path)
+    loop, calls = _loop(tmp_path)
+    await loop.process_direct(
+        "hello", session_key=key, channel=channel, chat_id=chat,
+        metadata={TURN_GRANT_METADATA_KEY: {"skill": SKILL}},
+    )
+    shutil.rmtree(tmp_path / "skills" / SKILL)
+    reply = await loop.process_direct("go on", session_key=key, channel=channel, chat_id=chat)
+    assert reply is not None
+    assert way_out in reply.content.lower()
+    if channel != "websocket":
+        assert "new chat" not in reply.content.lower()
+    assert len(calls) == 1

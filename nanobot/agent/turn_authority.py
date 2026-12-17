@@ -451,13 +451,24 @@ DENY_ALL = TurnAuthority(tools=frozenset(), read_only=True)
 REFUSED_SESSION_COMMANDS = frozenset({"/help", "/stop", "/status", "/restart"})
 
 #: What the user sees when admission refuses a turn. Says nothing about the
-#: skill or the stored value, and names the way out.
+#: skill or the stored value, and names the way out: a new chat where one gets
+#: a new session (the WebUI), the operator elsewhere (a direct message on a
+#: chat network always reaches the same session).
 AUTHORITY_REFUSED_MESSAGE = (
-    "This conversation's tool permissions could not be confirmed, so I did not "
-    "run this request. The skill it is bound to may have been removed, disabled "
-    "or changed, or the conversation's saved settings are damaged. "
-    "Start a new chat to continue."
+    "This conversation's permissions could not be confirmed, so I did not run "
+    "this request. Start a new chat to continue."
 )
+AUTHORITY_REFUSED_FIXED_CHAT_MESSAGE = (
+    "This conversation's permissions could not be confirmed, so I did not run "
+    "this request. It stays blocked until the person who runs this assistant "
+    "resets it."
+)
+
+
+def authority_refused_message(*, new_chat_available: bool) -> str:
+    """The refusal sentence, true for where the person is talking."""
+    return AUTHORITY_REFUSED_MESSAGE if new_chat_available else AUTHORITY_REFUSED_FIXED_CHAT_MESSAGE
+
 
 #: Stored when two stored values cannot be merged (two different skills). Not
 #: a mapping, so it refuses like any malformed stored value.
@@ -551,6 +562,7 @@ def intersect_all(authorities: Iterable[TurnAuthority]) -> TurnAuthority:
 
 __all__ = [
     "ABSENT",
+    "AUTHORITY_REFUSED_FIXED_CHAT_MESSAGE",
     "AUTHORITY_REFUSED_MESSAGE",
     "AuthorityRefused",
     "CONFLICTING_STORED_AUTHORITY",
@@ -567,6 +579,7 @@ __all__ = [
     "TurnAuthority",
     "TurnGrant",
     "UNRESTRICTED",
+    "authority_refused_message",
     "definition_name",
     "from_stored",
     "intersect_all",

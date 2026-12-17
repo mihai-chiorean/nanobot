@@ -164,3 +164,125 @@ def test_a_session_built_with_non_mapping_metadata_refuses() -> None:
 def test_a_plain_session_is_untouched() -> None:
     assert Session(key=KEY).metadata == {}
     assert Session(key=KEY, metadata={"title": "x"}).metadata == {"title": "x"}
+
+
+# -- a failed read or save never leaves the restriction unseen ------------------
+
+
+def _narrowed_elsewhere(workspace: Path) -> None:
+    assert SessionManager(workspace).update_session_metadata(
+        KEY, {TURN_AUTHORITY_METADATA_KEY: NARROW}, fsync=True
+    )
+
+
+def _failing_once(target: Any, name: str, error: BaseException) -> None:
+    real = getattr(target, name)
+    state = {"raised": False}
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        if not state["raised"]:
+            state["raised"] = True
+            raise error
+        return real(*args, **kwargs)
+
+    setattr(target, name, call)
+
+
+def test_a_read_that_failed_once_is_tried_again(tmp_path: Path) -> None:
+    manager = _seed(tmp_path)
+    session = manager.get_or_create(KEY)
+    _narrowed_elsewhere(tmp_path)
+    _failing_once(manager._store, "read_metadata", PermissionError("not readable"))  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(PermissionError):
+        manager.refresh_stored_turn_authority(session)
+    manager.refresh_stored_turn_authority(session)
+
+    assert session.metadata[TURN_AUTHORITY_METADATA_KEY] == NARROW
+
+
+def test_a_save_whose_read_failed_does_not_drop_the_restriction_later(tmp_path: Path) -> None:
+    manager = _seed(tmp_path)
+    session = manager.get_or_create(KEY)
+    _narrowed_elsewhere(tmp_path)
+    _failing_once(manager._store, "read_metadata", PermissionError("not readable"))  # pyright: ignore[reportPrivateUsage]
+
+    session.add_message("assistant", "first try")
+    with pytest.raises(PermissionError):
+        manager.save(session)
+    manager.save(session)
+
+    assert _stored(tmp_path) == NARROW
+
+
+@pytest.mark.asyncio
+async def test_a_goal_state_rollback_does_not_drop_the_restriction(tmp_path: Path) -> None:
+    """``_save_goal_state`` restores the old metadata when its save fails."""
+    from nanobot.agent.goal_permission import goal_mutation_permission
+    from nanobot.agent.tools.context import RequestContext, request_context
+    from nanobot.agent.tools.long_task import CreateGoalTool
+
+    manager = _seed(tmp_path)
+    manager.get_or_create(KEY)
+    _narrowed_elsewhere(tmp_path)
+    _failing_once(manager._store, "save", OSError("disk unavailable"))  # pyright: ignore[reportPrivateUsage]
+    tool = CreateGoalTool(sessions=manager)
+    ctx = RequestContext(
+        channel="websocket",
+        chat_id="work-chat",
+        session_key=KEY,
+        original_user_text="/goal watch fares",
+        metadata={
+            "original_command": "/goal",
+            "original_content": "/goal watch fares",
+            "goal_requested": True,
+        },
+    )
+    with request_context(ctx), goal_mutation_permission(True):
+        with pytest.raises(OSError):
+            await tool.execute(objective="Watch fares")
+        assert "Goal recorded" in str(await tool.execute(objective="Watch fares"))
+
+    assert _stored(tmp_path) == NARROW
+
+
+# -- no extra read where nothing else wrote ------------------------------------
+
+
+def _count_metadata_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from nanobot.session.manager import JsonlSessionStore
+
+    reads: list[str] = []
+    real = JsonlSessionStore._read_metadata_unlocked  # pyright: ignore[reportPrivateUsage]
+
+    def read(self: Any, key: str) -> Any:
+        reads.append(key)
+        return real(self, key)
+
+    monkeypatch.setattr(JsonlSessionStore, "_read_metadata_unlocked", read)
+    return reads
+
+
+def test_a_snapshot_records_its_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _seed(tmp_path)
+    manager.invalidate(KEY)
+    snapshot = manager.read_session_snapshot(KEY)
+    assert snapshot is not None
+    reads = _count_metadata_reads(monkeypatch)
+    manager.refresh_stored_turn_authority(snapshot)
+    snapshot.add_message("assistant", "saved from a snapshot")
+    manager.save(snapshot)
+    assert reads == []
+
+
+def test_a_first_checkpoint_records_the_file_it_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create(KEY)
+    session.add_message("user", "hello")
+    manager.save_runtime_checkpoint(session)  # no file yet: writes the whole record
+    reads = _count_metadata_reads(monkeypatch)
+    manager.refresh_stored_turn_authority(session)
+    manager.save(session)
+    assert reads == []

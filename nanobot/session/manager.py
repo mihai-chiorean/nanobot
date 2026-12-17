@@ -1940,8 +1940,8 @@ class SessionManager:
         current = self._file_signature(session.key)
         if current == session.authority_file_signature:
             return
-        session.authority_file_signature = current
         if current is None:
+            session.authority_file_signature = None
             return
         from nanobot.agent.turn_authority import ABSENT, merge_stored
 
@@ -1955,6 +1955,9 @@ class SessionManager:
         merged = merge_stored(memory, disk)
         if merged is not memory:
             session.metadata[_TURN_AUTHORITY_METADATA_KEY] = merged
+        # Only now: a read that raised above leaves the old signature, so the
+        # next admission or save reads the file again.
+        session.authority_file_signature = current
 
     def refresh_stored_turn_authority(self, session: Session) -> None:
         """Before admission: pick up a restriction another writer stored (MIT-1827).
@@ -2004,8 +2007,15 @@ class SessionManager:
                 return
             # MIT-1827: never write back a wider turn authority than the
             # file holds.
-            self._merge_stored_turn_authority_unlocked(session)
-            self._store.save(session, fsync=fsync)
+            try:
+                self._merge_stored_turn_authority_unlocked(session)
+                self._store.save(session, fsync=fsync)
+            except BaseException:
+                # The caller may restore older metadata (a goal-state
+                # rollback does): forget what this object knew of the file,
+                # so the next admission or save reads it again.
+                session.authority_file_signature = None
+                raise
             session.authority_file_signature = self._file_signature(session.key)
             self._remember(session)
             if self._indexer is not None:
@@ -2024,7 +2034,13 @@ class SessionManager:
             if not session.policy.persist or session.deleted:
                 return
             if self._store is self._jsonl_store:
+                created = self._file_signature(session.key) is None
                 self._jsonl_store.save_runtime_checkpoint(session)
+                if created:
+                    # A first checkpoint wrote the whole record: it is this
+                    # object's file (MIT-1827). Sidecar-only writes leave the
+                    # main file, and so the signature, alone.
+                    session.authority_file_signature = self._file_signature(session.key)
                 self._remember(session)
                 checkpoint_only = True
             else:
@@ -2647,7 +2663,8 @@ class SessionManager:
 
     def read_session_snapshot(self, key: str) -> Session | None:
         """Load a detached session snapshot without populating the runtime cache."""
-        return self._store.load(key)
+        # Through ``_load`` so the snapshot records the file it read (MIT-1827).
+        return self._load(key)
 
     def read_session_metadata(self, key: str) -> dict[str, Any] | None:
         """Read session metadata without loading the transcript."""
