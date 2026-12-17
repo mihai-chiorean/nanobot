@@ -386,3 +386,159 @@ async def test_reply_follows_a_recycled_handle(tmp_path: Path) -> None:
     assert result == f"Sent to @{source.name}."
     reply = await bus.consume_inbound()
     assert reply.chat_id == replacement.session_key
+
+
+@pytest.mark.asyncio
+async def test_execute_inherits_the_turn_ceiling_and_work_task_on_the_inbound(
+    tmp_path: Path,
+) -> None:
+    """MIT-1827 round two: a scoped turn's message scopes the turn it starts.
+
+    ``execute`` is what the model calls, so the ceiling and Work task
+    identity on the *request context* must reach the inbound message the
+    recipient session turns into a new turn -- otherwise a skill-scoped
+    turn starts an unrestricted one in another session.
+    """
+    from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+    from nanobot.work.context import current_task_id
+
+    sessions = SessionManager(tmp_path)
+    _persist(sessions, "websocket:source", "websocket:target")
+    bus = MessageBus()
+    tool = SendSessionMessageTool(sessions=sessions, bus=bus)
+    target = _handle(sessions, "websocket:target")
+
+    task_token = current_task_id.set("task-42")
+    try:
+        with request_context(RequestContext(
+            channel="websocket",
+            chat_id="source",
+            session_key="websocket:source",
+            metadata={
+                ALLOWED_TOOLS_META_KEY: ["read_file", "send_session_message"],
+                "work_task_id": "task-42",
+            },
+        )):
+            result = await tool.execute(
+                to=f"@{target.name}",
+                content="Please check this.",
+                expect_reply=False,
+            )
+    finally:
+        current_task_id.reset(task_token)
+
+    assert result == f"Sent to @{target.name}."
+    inbound = await bus.consume_inbound()
+    assert inbound.metadata[ALLOWED_TOOLS_META_KEY] == [
+        "read_file",
+        "send_session_message",
+    ]
+    assert inbound.metadata["work_task_id"] == "task-42"
+
+
+@pytest.mark.asyncio
+async def test_execute_without_scoping_keeps_the_plain_envelope_metadata(
+    tmp_path: Path,
+) -> None:
+    sessions = SessionManager(tmp_path)
+    _persist(sessions, "websocket:source", "websocket:target")
+    bus = MessageBus()
+    tool = SendSessionMessageTool(sessions=sessions, bus=bus)
+    target = _handle(sessions, "websocket:target")
+
+    with request_context(RequestContext(
+        channel="websocket",
+        chat_id="source",
+        session_key="websocket:source",
+    )):
+        await tool.execute(
+            to=f"@{target.name}",
+            content="Unscoped hello.",
+            expect_reply=False,
+        )
+
+    inbound = await bus.consume_inbound()
+    assert "allowed_tools" not in inbound.metadata
+    assert "work_task_id" not in inbound.metadata
+
+
+@pytest.mark.asyncio
+async def test_reply_timeout_replays_the_ceiling_and_work_task_to_the_source(
+    tmp_path: Path,
+) -> None:
+    """MIT-1827 round two: the timeout notice is the follow-up turn starter.
+
+    When no reply arrives, the notice is published back into the source
+    session as user input. It must carry the same ceiling and task identity
+    the sender had, so the turn it starts is scoped like the sender was.
+    """
+    from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+
+    sessions = SessionManager(tmp_path)
+    _persist(sessions, "websocket:source", "websocket:target")
+    bus = MessageBus()
+    scheduler = _Scheduler()
+    tool = SendSessionMessageTool(
+        sessions=sessions,
+        bus=bus,
+        schedule_later=scheduler,
+    )
+    target = _handle(sessions, "websocket:target")
+
+    await tool.enqueue(
+        source_session_key="websocket:source",
+        target_handle=target.name,
+        content="Question",
+        expect_reply=True,
+        reply_timeout_seconds=5,
+        allowed_tools=["read_file", "send_session_message"],
+        work_task_id="task-42",
+    )
+    await bus.consume_inbound()
+    delay, timer = scheduler.calls[0]
+
+    assert delay == 5
+    timer.fire()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    timeout = await bus.consume_inbound()
+    assert timeout.chat_id == "websocket:source"
+    assert timeout.is_user_input
+    assert timeout.content == f"No reply from @{target.name} after 5 seconds."
+    assert timeout.metadata[ALLOWED_TOOLS_META_KEY] == [
+        "read_file",
+        "send_session_message",
+    ]
+    assert timeout.metadata["work_task_id"] == "task-42"
+
+
+@pytest.mark.asyncio
+async def test_reply_timeout_without_scoping_stays_unscoped(tmp_path: Path) -> None:
+    sessions = SessionManager(tmp_path)
+    _persist(sessions, "websocket:source", "websocket:target")
+    bus = MessageBus()
+    scheduler = _Scheduler()
+    tool = SendSessionMessageTool(
+        sessions=sessions,
+        bus=bus,
+        schedule_later=scheduler,
+    )
+    target = _handle(sessions, "websocket:target")
+
+    await tool.enqueue(
+        source_session_key="websocket:source",
+        target_handle=target.name,
+        content="Question",
+        expect_reply=True,
+        reply_timeout_seconds=5,
+    )
+    await bus.consume_inbound()
+    timer = scheduler.calls[0][1]
+    timer.fire()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    timeout = await bus.consume_inbound()
+
+    assert timeout.content == f"No reply from @{target.name} after 5 seconds."
+    assert "allowed_tools" not in timeout.metadata
+    assert "work_task_id" not in timeout.metadata

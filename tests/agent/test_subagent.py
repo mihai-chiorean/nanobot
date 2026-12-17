@@ -372,3 +372,96 @@ async def test_an_unscoped_turns_subagent_keeps_no_allowlist(tmp_path: Path) -> 
 
     assert child_metadata is not None
     assert ALLOWED_TOOLS_META_KEY not in child_metadata
+
+
+# --------------------------------------------------------------------------
+# The result announcement inherits the ceiling and the task (MIT-1827, round 2)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_background_childs_result_announcement_carries_the_ceiling(
+    tmp_path: Path,
+) -> None:
+    """Regression (PR review round two, MIT-1827 finding 7): the announcement
+    a background child publishes after its parent turn has ended must carry
+    the parent turn's ``allowed_tools`` ceiling and its Work task identity.
+
+    Without them the announcement starts a fresh, unrestricted parent turn.
+    The real ``_announce_result`` runs -- the other tests mock it away, which
+    is exactly how the gap survived the first round."""
+    from nanobot.agent.tools.context import RequestContext, request_context
+
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    bus = MessageBus()
+    sm = SubagentManager(workspace=tmp_path, bus=bus, max_tool_result_chars=16_000)
+    sm.runner.run = AsyncMock(
+        return_value=AgentRunResult(final_content="ok", messages=[], stop_reason="completed")
+    )
+
+    with request_context(
+        RequestContext(
+            channel="websocket",
+            chat_id="chat-1",
+            session_key="websocket:chat-1",
+            metadata={"allowed_tools": ["spawn"], "work_task_id": "work_abc"},
+        )
+    ):
+        await sm.spawn(
+            "fan out",
+            session_key="websocket:chat-1",
+            runtime=_runtime(provider),
+        )
+    tasks = list(sm._running_tasks.values())
+    await asyncio.gather(*tasks)
+
+    drained: list[Any] = []
+    while not bus.inbound.empty():
+        drained.append(bus.inbound.get_nowait())
+    announcements = [m for m in drained if m.sender_id == "subagent"]
+    assert announcements, "the background child never announced its result"
+    [announcement] = announcements
+    assert _child_allowlist(announcement.metadata) == frozenset({"spawn"})
+    assert announcement.metadata.get("work_task_id") == "work_abc"
+
+
+@pytest.mark.asyncio
+async def test_an_unscoped_childs_announcement_stays_unscoped(tmp_path: Path) -> None:
+    """The negative case: a parent without scoping produces an announcement
+    without either key, unchanged from before."""
+    from nanobot.agent.tools.allowed_tools import ALLOWED_TOOLS_META_KEY
+    from nanobot.agent.tools.context import RequestContext, request_context
+
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    bus = MessageBus()
+    sm = SubagentManager(workspace=tmp_path, bus=bus, max_tool_result_chars=16_000)
+    sm.runner.run = AsyncMock(
+        return_value=AgentRunResult(final_content="ok", messages=[], stop_reason="completed")
+    )
+
+    with request_context(
+        RequestContext(
+            channel="websocket",
+            chat_id="chat-1",
+            session_key="websocket:chat-1",
+            metadata={},
+        )
+    ):
+        await sm.spawn(
+            "plain task",
+            session_key="websocket:chat-1",
+            runtime=_runtime(provider),
+        )
+    tasks = list(sm._running_tasks.values())
+    await asyncio.gather(*tasks)
+
+    drained: list[Any] = []
+    while not bus.inbound.empty():
+        drained.append(bus.inbound.get_nowait())
+    announcements = [m for m in drained if m.sender_id == "subagent"]
+    assert announcements
+    [announcement] = announcements
+    assert ALLOWED_TOOLS_META_KEY not in announcement.metadata
+    assert "work_task_id" not in announcement.metadata

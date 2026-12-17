@@ -464,6 +464,63 @@ def test_skill_allowed_tools_empty_field_is_an_empty_allowlist(tmp_path: Path) -
     assert _loader(tmp_path).skill_allowed_tools("locked-list") == frozenset()
 
 
+def test_skill_allowed_tools_bare_key_and_yaml_null_are_deny_all(
+    tmp_path: Path,
+) -> None:
+    """A bare ``allowed-tools:`` key and an explicit YAML null are declarations
+    with an empty list, not omissions (PR review round two, MIT-1827).
+
+    Both used to collapse to ``None`` -- the same value an absent key
+    produces -- so a skill that declared an empty restriction ran with the
+    full registry."""
+    _write_skill(tmp_path, "bare", frontmatter=["allowed-tools:"])
+    _write_skill(tmp_path, "nulled", frontmatter=["allowed-tools: null"])
+    loader = _loader(tmp_path)
+
+    for name in ("bare", "nulled"):
+        assert loader.skill_allowed_tools(name) == frozenset(), name
+        metadata = loader.build_skill_turn_metadata(name)
+        assert metadata[ALLOWED_TOOLS_META_KEY] == [], name
+
+    # An absent key is still no filter.
+    _write_skill(tmp_path, "absent", frontmatter=["other: value"])
+    assert _loader(tmp_path).skill_allowed_tools("absent") is None
+
+
+def test_skill_allowed_tools_unterminated_frontmatter_raises(tmp_path: Path) -> None:
+    """Frontmatter that opens with ``---`` but never closes is unreadable:
+    its declared policy (if any) cannot be checked, so it must raise rather
+    than pass as a skill that declares nothing (PR review round two)."""
+    skill_dir = tmp_path / "skills" / "unterminated"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: unterminated\ndescription: Broken.\nallowed-tools: read_file\nbody",
+        encoding="utf-8",
+    )
+    loader = _loader(tmp_path)
+    assert loader.skill_exists("unterminated") is True
+    with pytest.raises(AllowedToolsError):
+        loader.skill_allowed_tools("unterminated")
+    with pytest.raises(AllowedToolsError):
+        loader.build_skill_turn_metadata("unterminated")
+
+
+def test_skill_allowed_tools_non_mapping_frontmatter_raises(tmp_path: Path) -> None:
+    """YAML whose root is a list is not readable metadata; a skill carrying
+    it must fail closed instead of running unscoped (PR review round two)."""
+    skill_dir = tmp_path / "skills" / "list-root"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n- just\n- a\n- list\n---\nbody",
+        encoding="utf-8",
+    )
+    loader = _loader(tmp_path)
+    with pytest.raises(AllowedToolsError):
+        loader.skill_allowed_tools("list-root")
+    with pytest.raises(AllowedToolsError):
+        loader.build_skill_turn_metadata("list-root")
+
+
 def test_skill_allowed_tools_malformed_field_raises(tmp_path: Path) -> None:
     _write_skill(
         tmp_path, "bad", frontmatter=["allowed-tools:", "  - read_file", "  - 7"]
@@ -672,6 +729,160 @@ async def test_a_reopened_store_still_scopes_followups_via_the_row(
 
     [followup] = bus2.inbound
     assert followup.metadata[ALLOWED_TOOLS_META_KEY] == ["message", "read_file"]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_skill_fails_the_followup_instead_of_unscoping_it(
+    tmp_path: Path,
+) -> None:
+    """The one outcome a scoped pipeline must never hit: a follow-up turn
+    admitted with no restriction (PR review round two, MIT-1827).
+
+    The skill is deleted while the task waits; the next ``work.message``
+    must not publish a turn with empty metadata."""
+    store = WorkStore(tmp_path)
+    _write_skill(
+        store.workspace,
+        "fare-watch",
+        frontmatter=["allowed-tools: read_file message"],
+        body="Watch fares like this.",
+    )
+    hub, bus = _make_hub(store)
+    await _create(hub, skill="fare-watch")
+    created = [f for f in hub._transport.frames if f["event"] == "work.created"]
+    task_id = str(created[-1]["task_id"])
+    bus.inbound.clear()
+
+    # Delete the skill while the task waits.
+    import shutil
+
+    shutil.rmtree(store.workspace / "skills" / "fare-watch")
+    store.update_status(task_id, "waiting")
+    await hub.dispatch(
+        _Connection(),
+        "client-2",
+        {"type": "work.message", "task_id": task_id, "content": "keep going"},
+    )
+
+    assert bus.inbound == []
+    errors = [f for f in hub._transport.frames if f["event"] == "error"]
+    assert errors, "the follow-up must fail, not run unscoped"
+    assert "skill" in errors[-1]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_skill_disabled_after_create_fails_the_followup(
+    tmp_path: Path,
+) -> None:
+    """Same fail-closed contract when the skill is disabled rather than
+    deleted: the live loader honors the disabled set, so the follow-up is
+    refused instead of admitted unscoped."""
+    store = WorkStore(tmp_path)
+    _write_skill(
+        store.workspace,
+        "fare-watch",
+        frontmatter=["allowed-tools: read_file message"],
+        body="Watch fares like this.",
+    )
+    hub, bus = _make_hub(store)
+    await _create(hub, skill="fare-watch")
+    created = [f for f in hub._transport.frames if f["event"] == "work.created"]
+    task_id = str(created[-1]["task_id"])
+    bus.inbound.clear()
+
+    from nanobot.agent.skills import SkillsLoader
+
+    hub._transport.skills_loader = SkillsLoader(  # type: ignore[attr-defined]
+        store.workspace,
+        builtin_skills_dir=store.workspace.parent / "builtin",
+        disabled_skills={"fare-watch"},
+    )
+    store.update_status(task_id, "waiting")
+    await hub.dispatch(
+        _Connection(),
+        "client-2",
+        {"type": "work.message", "task_id": task_id, "content": "keep going"},
+    )
+
+    assert bus.inbound == []
+    errors = [f for f in hub._transport.frames if f["event"] == "error"]
+    assert errors
+    assert "skill" in errors[-1]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_skill_broken_after_create_fails_the_followup(
+    tmp_path: Path,
+) -> None:
+    """Unreadable frontmatter discovered at follow-up time fails the turn:
+    the old path rebuilt metadata without re-checking and admitted the turn
+    unscoped when the skill still existed but no longer parsed."""
+    store = WorkStore(tmp_path)
+    _write_skill(
+        store.workspace,
+        "fare-watch",
+        frontmatter=["allowed-tools: read_file message"],
+        body="Watch fares like this.",
+    )
+    hub, bus = _make_hub(store)
+    await _create(hub, skill="fare-watch")
+    created = [f for f in hub._transport.frames if f["event"] == "work.created"]
+    task_id = str(created[-1]["task_id"])
+    bus.inbound.clear()
+
+    skill_file = store.workspace / "skills" / "fare-watch" / "SKILL.md"
+    skill_file.write_text(
+        "---\nname: fare-watch\ndescription: Broken.\nallowed-tools: [unclosed\n---\nbody",
+        encoding="utf-8",
+    )
+    store.update_status(task_id, "waiting")
+    await hub.dispatch(
+        _Connection(),
+        "client-2",
+        {"type": "work.message", "task_id": task_id, "content": "keep going"},
+    )
+
+    assert bus.inbound == []
+    errors = [f for f in hub._transport.frames if f["event"] == "error"]
+    assert errors
+    assert "skill" in errors[-1]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_publishes_stop_even_when_the_skill_no_longer_resolves(
+    tmp_path: Path,
+) -> None:
+    """Cancellation must not depend on skill resolution (PR review round
+    two, MIT-1827 finding 6): the row was already marked cancelled, and
+    without the /stop signal the model and its tools keep running."""
+    store = WorkStore(tmp_path)
+    _write_skill(
+        store.workspace,
+        "fare-watch",
+        frontmatter=["allowed-tools: read_file message"],
+        body="Watch fares like this.",
+    )
+    hub, bus = _make_hub(store)
+    await _create(hub, skill="fare-watch")
+    created = [f for f in hub._transport.frames if f["event"] == "work.created"]
+    task_id = str(created[-1]["task_id"])
+    bus.inbound.clear()
+
+    # The skill becomes unreadable while the task runs.
+    skill_file = store.workspace / "skills" / "fare-watch" / "SKILL.md"
+    skill_file.write_text(
+        "---\nname: fare-watch\ndescription: Broken.\nallowed-tools: [unclosed\n---\nbody",
+        encoding="utf-8",
+    )
+    task = store.get_task(task_id)
+    assert task is not None
+
+    assert await hub.cancel_task(task, sender_id="websocket") is None
+
+    # /stop went out: the loop can close the turn out.
+    stops = [m for m in bus.inbound if m.content == "/stop"]
+    assert stops, "cancel must publish /stop even when the skill is broken"
+    assert store.get_task(task_id)["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
