@@ -421,7 +421,9 @@ async def test_shutdown_does_not_report_the_turn_as_cancelled(rig: _Rig) -> None
     await rig.pump()
 
     assert rig.frames("turn_end") == []
-    assert [record.client_message_id for record in await inbox.recoverable()] == ["cm-turn"]
+    # MIT-2406: the turn is recovery's (checkpoint kept below), so the inbox
+    # holds no open receipt that would replay it as new input at start-up.
+    assert await inbox.recoverable() == []
     metadata = SessionManager(rig.loop.sessions.workspace).get_or_create(KEY).metadata
     assert isinstance(metadata.get(RUNTIME_CHECKPOINT_KEY), dict)
 

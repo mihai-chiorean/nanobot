@@ -2809,6 +2809,7 @@ class AgentLoop:
                         )
                         continue
                 self._enqueue_session_message(routed_msg)
+                await self._close_receipt_held_by_journal(routed_msg)
         finally:
             await self.aclose()
 
@@ -3174,11 +3175,11 @@ class AgentLoop:
                     )
                     completion_published = not continuing
                     await self._mark_chat_message_processed(msg)
-                    # Only reached once the turn has actually completed: a
-                    # crash or cancellation above skips this, leaving an
-                    # absorbed follow-up's receipt enqueued so the next
-                    # gateway start's recovery sweep retries it, exactly like
-                    # the root message on the same failure paths.
+                    # Only reached once the turn has actually completed. A
+                    # follow-up that waited in the session queue was journaled
+                    # and its receipt closed then (MIT-2406); after a crash
+                    # the journal requeues it. This closes any receipt that
+                    # no journal took over.
                     for followup_msg in injected_messages:
                         await self._mark_chat_message_processed(followup_msg)
                     for coordinator in self._automation_turn_coordinators:
@@ -3283,12 +3284,40 @@ class AgentLoop:
             ):
                 recovery_admission.unregister_recovery_task(session_key, current_task)
 
+    async def _close_receipt_held_by_journal(self, msg: InboundMessage) -> None:
+        """Close the receipt of a message the follow-up journal now holds (MIT-2406).
+
+        A message that waits behind a running turn is journaled in the session
+        (``record_pending_followup``) and requeued from there after a restart.
+        Leaving its inbox receipt open as well would deliver it a second time
+        at start-up, as new input next to the journal's copy.
+        """
+        if msg.channel != "websocket":
+            return
+        client_message_id = msg.metadata.get("client_message_id")
+        if not isinstance(client_message_id, str) or not client_message_id:
+            return
+        session = self.sessions.get_cached(self._effective_session_key(msg))
+        if session is None:
+            return
+        if any(
+            journaled.chat_id == msg.chat_id
+            and journaled.metadata.get("client_message_id") == client_message_id
+            for journaled in pending_followups(session)
+        ):
+            await self._mark_chat_message_processed(msg)
+
     async def _mark_chat_message_processed(self, msg: InboundMessage) -> None:
-        """Close the durable receipt of a WebSocket message whose turn completed.
+        """Close the durable receipt of a WebSocket message the session took over.
 
         Ziggy-local (MIT-1402), from production's ``AgentLoop``: the channel
         stores ``client_message_id`` messages in ``ChatInboxStore`` before
-        publishing them; the receipt is marked processed once the turn is done.
+        publishing them, and the start-up sweep redelivers every receipt
+        still open. A receipt is closed once the session holds the message
+        durably (MIT-2406: its user row is saved, or it is journaled as a
+        follow-up), and again, harmlessly, when its turn ends. From then on
+        an interrupted turn belongs to ``RecoveryCoordinator`` and a waiting
+        follow-up to its journal; the inbox must not deliver either again.
         Failures are logged, never raised: the turn has already been delivered.
         """
         if msg.channel != "websocket":
@@ -3958,6 +3987,14 @@ class AgentLoop:
                     session,
                     runtime_context_blocks=ctx.runtime_context_blocks,
                 )
+                if ctx.input_persisted_early and _inbound_identity(ctx.msg).get(
+                    "client_message_id"
+                ):
+                    # MIT-2406: the saved user row and the pending-turn marker
+                    # make this message the session's; after a restart it is
+                    # RecoveryCoordinator's to offer, never the inbox's to
+                    # redeliver as new input.
+                    await self._mark_chat_message_processed(ctx.msg)
                 if staged_provider_state and not ctx.input_persisted_early:
                     session.provider_state = stored_state
             # else: the answer is already stored as the parked call's tool
