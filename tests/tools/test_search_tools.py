@@ -16,10 +16,12 @@ import pytest
 
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.subagent import SubagentManager, SubagentStatus
+from nanobot.agent.tools.context import ToolContext
+from nanobot.agent.tools.filesystem import ReadFileTool
 from nanobot.agent.tools.search import FindFilesTool, GrepTool
 from nanobot.agent.tools.web import WebSearchTool
 from nanobot.bus.queue import MessageBus
-from nanobot.config.schema import WebSearchConfig
+from nanobot.config.schema import ToolsConfig, WebSearchConfig
 from nanobot.providers.base import GenerationSettings
 from nanobot.security.workspace_access import (
     bind_workspace_scope,
@@ -917,6 +919,245 @@ async def test_unrestricted_find_files_still_follows_file_symlink(tmp_path: Path
     result = await tool.execute(path=".", query="leak")
 
     assert "leak" in result
+
+
+# ---------------------------------------------------------------------------
+# MIT-2402 review: the walk must apply the SAME authorization a direct read
+# gets — restriction can come from the bound turn scope or the sandbox, not
+# only the constructor flag; media/attachment and enabled-plugin-skill roots
+# must stay searchable; and the walk must open the path it authorized.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_scope_restricted_grep_skips_file_symlink_without_constructor_flag(
+    tmp_path: Path,
+) -> None:
+    """Restriction from the bound turn scope (constructor flag off) applies."""
+    agent_workspace = tmp_path / "agent"
+    agent_workspace.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside-scope-grep"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (project / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(project / "leak", secret)
+
+    tool = GrepTool(workspace=agent_workspace, restrict_to_workspace=False)
+    token = bind_workspace_scope(default_workspace_scope(project, True))
+    try:
+        result = await tool.execute(pattern="NEEDLE", path=".")
+    finally:
+        reset_workspace_scope(token)
+
+    assert "inside.txt:1" in result
+    assert "NEEDLE-in" in result
+    assert "NEEDLE-out" not in result
+    assert "leak" not in result
+
+
+@pytest.mark.asyncio
+async def test_sandbox_restricted_grep_skips_file_symlink_without_constructor_flag(
+    tmp_path: Path,
+) -> None:
+    """sandbox_restricts_workspace also bounds the walk without the flag."""
+    agent_workspace = tmp_path / "agent"
+    agent_workspace.mkdir()
+    outside = tmp_path / "outside-sandbox-grep"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("NEEDLE-out\n", encoding="utf-8")
+    (agent_workspace / "inside.txt").write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(agent_workspace / "leak", secret)
+
+    tool = GrepTool(
+        workspace=agent_workspace,
+        restrict_to_workspace=False,
+        sandbox_restricts_workspace=True,
+    )
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "inside.txt:1" in result
+    assert "NEEDLE-out" not in result
+    assert "leak" not in result
+
+
+@pytest.mark.asyncio
+async def test_restricted_grep_searches_files_in_media_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restricted grep rooted inside the media dir still finds its matches."""
+    from nanobot.agent.tools import path_utils
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    (media_dir / "note.txt").write_text("NEEDLE-media\n", encoding="utf-8")
+    monkeypatch.setattr(path_utils, "get_media_dir", lambda: media_dir)
+
+    tool = GrepTool(workspace=workspace, allowed_dir=workspace)
+    result = await tool.execute(pattern="NEEDLE", path=str(media_dir))
+
+    assert "note.txt:1" in result
+    assert "NEEDLE-media" in result
+
+
+@pytest.mark.asyncio
+async def test_restricted_grep_searches_enabled_plugin_skill_dir(
+    tmp_path: Path,
+) -> None:
+    """A restricted grep rooted inside an enabled plugin skill dir works."""
+    from nanobot.agent.plugins import set_agent_plugin_enabled
+    from nanobot.config.loader import set_config_path
+
+    agent_workspace = tmp_path / "agent"
+    project = tmp_path / "project"
+    project.mkdir()
+    plugin_root = agent_workspace / "plugins" / "demo"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "plugin.json").write_text(
+        '{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",'
+        ' "name": "demo"}\n',
+        encoding="utf-8",
+    )
+    skill_dir = plugin_root / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Plugin skill.\n---\n\nNEEDLE-plugin\n",
+        encoding="utf-8",
+    )
+    (skill_dir / "reference.md").write_text("NEEDLE-plugin\n", encoding="utf-8")
+
+    set_config_path(tmp_path / "config" / "config.json")
+    set_agent_plugin_enabled(agent_workspace, "demo", True)
+
+    ctx = ToolContext(
+        config=ToolsConfig(restrict_to_workspace=True),
+        workspace=str(agent_workspace),
+    )
+    tool = GrepTool.create(ctx)
+    token = bind_workspace_scope(default_workspace_scope(project, True))
+    try:
+        result = await tool.execute(pattern="NEEDLE", path=str(skill_dir))
+    finally:
+        reset_workspace_scope(token)
+
+    assert "reference.md:1" in result
+    assert "NEEDLE-plugin" in result
+
+
+@pytest.mark.parametrize(
+    "entry_kind",
+    [
+        "inside_file",
+        "symlink_to_inside",
+        "symlink_to_outside",
+        "symlink_chain_out",
+        "file_in_media_dir",
+        "file_in_extra_read_dir",
+    ],
+)
+@pytest.mark.asyncio
+async def test_walk_matches_direct_read_equivalence(
+    tmp_path: Path,
+    entry_kind: str,
+) -> None:
+    """\"direct read_file allowed\" equals \"found by a walking grep\"."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    extra_dir = tmp_path / "extra"
+    extra_dir.mkdir()
+
+    entry: Path
+    if entry_kind == "inside_file":
+        entry = workspace / "inside.txt"
+        entry.write_text("NEEDLE\n", encoding="utf-8")
+    elif entry_kind == "symlink_to_inside":
+        (workspace / "target.txt").write_text("NEEDLE\n", encoding="utf-8")
+        entry = workspace / "alias.txt"
+        _make_file_link(entry, workspace / "target.txt")
+    elif entry_kind == "symlink_to_outside":
+        outside = tmp_path / "outside-equiv"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("NEEDLE\n", encoding="utf-8")
+        entry = workspace / "leak.txt"
+        _make_file_link(entry, outside / "secret.txt")
+    elif entry_kind == "symlink_chain_out":
+        outside = tmp_path / "outside-equiv-chain"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("NEEDLE\n", encoding="utf-8")
+        _make_file_link(workspace / "hop1", outside / "secret.txt")
+        entry = workspace / "hop2"
+        _make_file_link(entry, workspace / "hop1")
+    elif entry_kind == "file_in_media_dir":
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        entry = media_dir / "note.txt"
+        entry.write_text("NEEDLE\n", encoding="utf-8")
+    else:
+        entry = extra_dir / "extra.txt"
+        entry.write_text("NEEDLE\n", encoding="utf-8")
+
+    tool = GrepTool(
+        workspace=workspace,
+        allowed_dir=workspace,
+        extra_read_allowed_dirs=[extra_dir],
+    )
+
+    read_tool = ReadFileTool(
+        workspace=workspace,
+        allowed_dir=workspace,
+        extra_read_allowed_dirs=[extra_dir],
+    )
+    direct = await read_tool.execute(path=str(entry))
+    direct_allowed = "Error" not in direct
+
+    # A walking grep rooted at the entry's directory (the reviewer's scenario:
+    # a restricted grep inside an allowed media/extra directory). The match
+    # line contains both the pattern and the display name; a no-match result
+    # mentions the pattern alone, so requiring both avoids a false positive.
+    walk = await tool.execute(pattern="NEEDLE", path=str(entry.parent))
+    found_by_walk = "NEEDLE" in walk and entry.name in walk
+
+    assert direct_allowed == found_by_walk, (
+        f"{entry_kind}: direct read allowed={direct_allowed}, "
+        f"walk found={found_by_walk} (direct={direct[:120]!r}, walk={walk[:200]!r})"
+    )
+
+
+@pytest.mark.asyncio
+async def test_grep_reads_the_resolved_path_not_the_walked_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The walk opens the path it authorized (resolved), not the walked link."""
+    target = tmp_path / "real.txt"
+    target.write_text("NEEDLE-in\n", encoding="utf-8")
+    _make_file_link(tmp_path / "alias.txt", target)
+
+    opened: list[str] = []
+    original_open = Path.open
+
+    def tracking_open(self: Path, *args: object, **kwargs: object):
+        opened.append(str(self))
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    tool = GrepTool(workspace=tmp_path, allowed_dir=tmp_path)
+    result = await tool.execute(pattern="NEEDLE", path=".")
+
+    assert "NEEDLE-in" in result
+    resolved_opens = [path for path in opened if path.endswith("real.txt")]
+    assert resolved_opens, f"grep never opened the resolved path; opened={opened}"
+    assert not [path for path in opened if path.endswith("alias.txt")], (
+        f"grep opened the walked link instead of its target; opened={opened}"
+    )
+    assert "real.txt:1" in result
 
 
 def test_agent_loop_registers_grep(tmp_path: Path) -> None:
