@@ -1707,6 +1707,7 @@ class Consolidator:
         max_suffix: int = 0,
         events: EventSink = NO_EVENTS,
         defer_on_transient: bool = False,
+        hold: Callable[[Session], bool] | None = None,
     ) -> str | None:
         """Replace archived history with a summary checkpoint.
 
@@ -1714,11 +1715,17 @@ class Consolidator:
         archived messages. All compaction triggers share checkpoint replay.
         ``defer_on_transient`` (the idle sweep) leaves the session untouched on
         a retryable provider error instead of raw-archiving it.
+        ``hold`` (the idle sweep, MIT-2403) is asked about the reloaded
+        session inside the lock, before the range is captured; ``True``
+        leaves the session untouched (returns ``""``). The user's ``/compact``
+        and SDK callers pass none.
         """
         lock = self.get_lock(session_key)
         async with lock:
             self.sessions.invalidate(session_key)
             session = self.sessions.get_or_create(session_key)
+            if hold is not None and hold(session):
+                return ""
 
             archive_start = session.last_archived
             messages_to_archive = list(session.messages[archive_start:])

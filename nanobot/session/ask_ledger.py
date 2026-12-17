@@ -26,6 +26,7 @@ the session store can use it.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import threading
@@ -34,6 +35,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, cast
 
 from loguru import logger
+
+from nanobot.session.summary import is_summary_checkpoint
 
 ASK_USER_TOOL_NAME = "ask_user"
 
@@ -45,6 +48,11 @@ ASK_USER_TOOL_NAME = "ask_user"
 # question parked longer than this is treated as abandoned and the next plain
 # message starts a new turn instead of becoming the tool result.
 ASK_USER_ANSWER_MAX_AGE_S = 24 * 60 * 60
+
+# A pending question stamped up to this far in the future still holds idle
+# compaction (clock skew between writers); further ahead it does not
+# (``holds_idle_compaction``, MIT-2403).
+IDLE_HOLD_CLOCK_SKEW_S = 5 * 60
 
 # Field of the session record's first (``_type: metadata``) line, beside
 # ``metadata``; mirrored in memory as ``Session.ask_ledger``.
@@ -352,7 +360,16 @@ def build_ask_ledger(
     # which is also the one the resume path reads.
     asks: dict[str, dict[str, Any]] = {}
     awaiting: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
-    for message in messages:
+    # Position of each ask, and of each summary checkpoint marker: the first
+    # marker after an ask is the compaction that took it out of the window.
+    positions: dict[int, int] = {}
+    checkpoint_positions: list[int] = []
+    checkpoint_stamps: list[Any] = []
+    for index, message in enumerate(messages):
+        if is_summary_checkpoint(message):
+            checkpoint_positions.append(index)
+            checkpoint_stamps.append(message.get("timestamp"))
+            continue
         role = message.get("role")
         if role == "tool":
             call_id = message.get("tool_call_id")
@@ -377,10 +394,23 @@ def build_ask_ledger(
             }
             asks.pop(call_id, None)
             asks[call_id] = entry
+            positions[id(entry)] = index
             awaiting.setdefault(call_id, []).append((entry, tool_call))
     for pairs in awaiting.values():
         for entry, tool_call in pairs:
             entry["status"] = "open"
+            if not entry["in_window"]:
+                # MIT-2403: record when the question left the window, so the
+                # state can say whether its answer window had ended by then.
+                # Positions are ascending: one binary search per ask.
+                marker = bisect.bisect_right(checkpoint_positions, positions[id(entry)])
+                archived_at = (
+                    _safe_timestamp(checkpoint_stamps[marker])
+                    if marker < len(checkpoint_stamps)
+                    else None
+                )
+                if archived_at is not None:
+                    entry["archived_at"] = _iso(archived_at)
             arguments = _tool_call_arguments(tool_call)
             question = arguments.get("question")
             options = arguments.get("options")
@@ -547,6 +577,57 @@ def _entry_expired(entry: Mapping[str, Any], now: datetime) -> bool:
         return False
 
 
+def _archived_after_expiry(entry: Mapping[str, Any]) -> bool:
+    """Whether *entry* left the window after its own answer window had ended."""
+    archived_at = _safe_timestamp(entry.get("archived_at"))
+    expires_at = _safe_timestamp(entry.get("expires_at"))
+    if archived_at is None or expires_at is None:
+        return False
+    try:
+        return archived_at > expires_at
+    except TypeError:
+        return False
+
+
+def holds_idle_compaction(
+    ledger: Mapping[str, Any] | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Whether idle compaction must leave the session alone for now (MIT-2403).
+
+    True while the session has an open question a reply would answer (the
+    ledger's ``pending_call_id``) that is still inside its own 24-hour answer
+    window. Compaction would move it out of the replay window, after which a
+    reply no longer answers it. ``answer_held`` does not matter: the question
+    is still open and becomes ``waiting`` again once the hold ends. Older
+    parked questions are not the pending call and never hold compaction.
+
+    Nothing may hold a chat without bound, so the hold needs a finite age
+    between ``-IDLE_HOLD_CLOCK_SKEW_S`` and 24 hours. A question with no
+    usable ``asked_at``, with an expiry past the calendar, or stamped further
+    in the future than the clock-skew tolerance (a wrong stamp, or the clock
+    was corrected backwards since) does not hold compaction.
+    """
+    if ledger is None:
+        return False
+    try:
+        pending = ledger.get("pending_call_id")
+        if not isinstance(pending, str):
+            return False
+        entries = cast(list[dict[str, Any]], ledger.get("asks") or [])
+        entry = next((e for e in entries if e.get("call_id") == pending), None)
+        asked_at = _safe_timestamp(entry.get("asked_at")) if entry is not None else None
+        if asked_at is None or _expires_at(asked_at) is None:
+            return False
+        age_s = ((now if now is not None else _utcnow()) - asked_at).total_seconds()
+        return -IDLE_HOLD_CLOCK_SKEW_S <= age_s <= ASK_USER_ANSWER_MAX_AGE_S
+    except Exception as exc:
+        # Derived data: a malformed ledger leaves compaction as it was.
+        logger.warning("Could not read the ask ledger for idle compaction: {}", type(exc).__name__)
+        return False
+
+
 def ask_state(
     ledger: Mapping[str, Any] | None,
     *,
@@ -629,9 +710,12 @@ def _project_ask_state(
             item["state"] = "expired"
             item["reason"] = "age"
         elif not entry.get("in_window"):
-            # Out of the replay window: compaction archived it.
+            # Out of the replay window: compaction archived it, or it had
+            # already expired by age when compaction ran (MIT-2403: idle
+            # compaction waits for a waiting question to be answered or to
+            # expire, so that is how such a question leaves the window).
             item["state"] = "expired"
-            item["reason"] = "archived"
+            item["reason"] = "age" if _archived_after_expiry(entry) else "archived"
         elif pending_mode == "expired":
             item["state"] = "expired"
             item["reason"] = "superseded"
